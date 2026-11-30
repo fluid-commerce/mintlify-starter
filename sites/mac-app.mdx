@@ -1,0 +1,319 @@
+---
+title: "Run a Site as a Mac app"
+sidebarTitle: "Mac app"
+description: "Give a Site its own Mac app: set the menu bar and context menus, style the window and title bar, open pages in new windows and tabs, and ask for the microphone and notifications, with fluid.desktop. The same Site keeps working in a browser."
+---
+
+A published Site can be installed as its own Mac app, with its own window, Dock icon and sign-in. An admin installs it from Mist: see [Install a Site as a Mac app](/help/mist/site-apps). In the app, your Site can use `fluid.desktop` from `@fluid-app/sites`:
+
+| Part | What it does |
+| --- | --- |
+| `fluid.desktop.menu` | Sets the app's menu bar, and opens context menus |
+| `fluid.desktop.window` | Styles the window and title bar, and opens your pages in new windows and tabs |
+| `fluid.desktop.permissions` | Asks the person for the microphone and notifications |
+| `fluid.desktop.notifications` | Shows notifications under the app's name and icon |
+| `fluid.desktop.onMenuClick` | Hears clicks on your menu items |
+
+The app checks and limits everything your Site sends. Everything here is optional: the same Site runs in every browser, where `fluid.desktop` does nothing.
+
+## Before you start
+
+- **The SDK release.** `fluid.desktop` needs `@fluid-app/sites` 0.1.178 or later, and `window.open` and permissions need 0.1.179. Notifications need a release after 0.1.180. In an older SDK, `fluid.desktop` is undefined and reading `fluid.desktop.available` throws, so update the package first.
+- **Publish first.** The app opens your published Site. `fluid sites dev`, Mist's preview and every browser show your Site without `fluid.desktop`, so check these features in the installed app.
+
+## How the app runs your Site
+
+The app opens your Site's published address in its own window, with the storefront around your Site as on the web. Its toolbar has Back, Forward, Site Home and Reload. Each app has its own sign-in, so the person signs in to the storefront once inside the app.
+
+Only your Site's own frame gets `fluid.desktop`. The storefront page around it, embeds, and frames inside your Site don't.
+
+## Detect the app and fall back
+
+`fluid.desktop.available` is `true` only in the app. Everywhere else, every call does nothing and resolves at once:
+
+| Call | In a browser |
+| --- | --- |
+| `menu.setApplicationMenu`, `menu.popup`, `notifications.close` | Resolves with nothing |
+| `window.setOptions`, `window.getOptions` | `null` |
+| `window.open` | `false`, so open the page yourself |
+| `permissions.query` | Every permission `unavailable` |
+| `permissions.request` | `unavailable` |
+| `notifications.show` | `null` |
+| `onMenuClick`, `permissions.onChange`, `notifications.onClick` | The listener never runs |
+
+An app from an older Mist may not have a call yet. `permissions` and `notifications` then answer as in a browser, and any other call it lacks rejects with `ENOSYS`.
+
+- Keep everything a visitor needs in the page. The app adds to your Site; nothing depends on it.
+- Branch on what a call returns (a state, `null` or `false`), never on the user agent.
+- Set your menu and window up on every page load, in `src/main.tsx`. The app forgets the menu when your Site's page loads again. A page change through your router keeps it.
+- A refused call rejects with an `Error` whose message starts with a code, such as `EINVAL: "CmdOrCtrl+R" is reserved…`. See [Errors](#errors).
+
+## Set the menu bar
+
+`fluid.desktop.menu.setApplicationMenu(template)` sets the menu bar for your Site's window, as an Electron menu template. Each call replaces the last menu. `null` puts the app's own menu back. The menu bar shows the menu of the window the person is in.
+
+```ts
+await fluid.desktop.menu.setApplicationMenu([
+  {
+    label: "File",
+    submenu: [
+      { label: "New Note", accelerator: "CmdOrCtrl+N", click: newNote },
+      { label: "Open Archive", id: "archive" },
+    ],
+  },
+  { role: "editMenu" },
+  { role: "windowMenu" },
+  { label: "Help", submenu: [{ label: "Help Center", href: "https://help.example.com" }] },
+]);
+```
+
+Each item may have:
+
+| Field | Value |
+| --- | --- |
+| `label`, `sublabel`, `toolTip` | Text, at most 200 characters |
+| `id` | Reports the item's clicks to `onMenuClick` under this id |
+| `click` | A function the SDK runs when the person picks the item |
+| `type` | `normal`, `separator`, `submenu`, `checkbox` or `radio` |
+| `enabled`, `visible`, `checked` | `true` or `false` |
+| `accelerator` | A keyboard shortcut. See below |
+| `href` | An `http` or `https` link, at most 2,000 characters. A mouse pick opens it in the person's browser; its shortcut doesn't |
+| `submenu` | An array of items |
+| `role` | One of the roles below |
+
+Any other field is dropped.
+
+- **Limits:** at most 500 items in the whole template, and 4 levels deep.
+- **Roles:** `undo`, `redo`, `cut`, `copy`, `paste`, `pasteAndMatchStyle`, `delete`, `selectAll`, `startSpeaking`, `stopSpeaking`, `appMenu`, `fileMenu`, `editMenu`, `windowMenu`, `about`, `hide`, `hideOthers`, `unhide`, `quit`, `minimize`, `zoom`, `close` and `front`. A role item gets the system's label, shortcut and contents, and keeps only its `id`, `type`, `enabled`, `visible` and `checked`.
+- **Shortcuts:** an Electron accelerator, at most 64 characters, with Command or Control in it, such as `CmdOrCtrl+Shift+N`. The app keeps these for itself: any Command+Q, Option+Command+Escape, and its own Command+R (Reload), Command+[ (Back), Command+] (Forward), Shift+Command+H (Site Home) and Shift+Command+T (Show Toolbar).
+- **Clicks:** `fluid.desktop.onMenuClick(({ menu, id, checked }) => …)` hears picks of items with an `id` or a `click`. `menu` is `"application"` or `"context"`, `id` is your id, and `checked` is a checkbox's or radio's state after the click. Roles, separators and submenu headings never report.
+
+### What the app adds
+
+The app keeps a way back to navigation, whatever your menu says:
+
+- The first menu is always the app's: About, **Permissions**, Hide, Hide Others, Show All and Quit. An `appMenu` role you put first is dropped.
+- The app adds its View items to your top-level menu labelled **View**, or adds a View menu before the Window menu: New Window, New Tab, Show Tab Bar, Show All Tabs, Show Toolbar, Reload, Back, Forward and Site Home.
+- The app adds an Edit menu after File when you have none, so Copy, Paste and Undo keep their shortcuts.
+- The app always has its own Window menu: Minimize, Zoom, Bring All to Front, Merge All Windows and Move Tab to New Window. It goes where you put `{ role: "windowMenu" }`, or last. Don't label a menu of your own **Window**, or the bar shows two.
+- New Window and New Tab take Command+N and Command+T unless your menu uses those shortcuts. Then yours win. A menu shortcut runs before your page sees the key, so put Command+N in your menu, not in a `keydown` handler.
+
+## Open a context menu
+
+`fluid.desktop.menu.popup(template)` opens a menu under the pointer and resolves when it closes. It takes the same fields as the menu bar, but its only roles are the Edit roles that don't paste: `undo`, `redo`, `cut`, `copy`, `delete`, `selectAll`, `startSpeaking` and `stopSpeaking`.
+
+```ts
+document.addEventListener("contextmenu", (event) => {
+  if (!fluid.desktop.available) return;
+  event.preventDefault();
+  void fluid.desktop.menu.popup([
+    { label: "Copy link", click: copyLink },
+    { role: "copy" },
+  ]).catch(() => {});
+});
+```
+
+It opens only while the window is focused and under the pointer, not in full screen, and within 2 seconds of the person clicking or typing in your page or picking one of your menu items.
+
+## Style the window and title bar
+
+`fluid.desktop.window.setOptions(options)` styles the window. Each call replaces your last options: send every option you want each time. It resolves with `{ applied, options }`, where `options` is what the app took after limiting it, and `applied` is `"next_open"` when a new title bar style waits for the next window, else `"now"`.
+
+| Option | Values | Notes |
+| --- | --- | --- |
+| `titleBarStyle` | `"hiddenInset"` (the default), `"hidden"` or `"default"` | `hiddenInset` and `hidden` leave the top of the window to your Site, with the traffic lights over it. `default` is the system's title bar. A change reaches the next window the app opens and the next launch. The open window keeps its own |
+| `toolbar` | `true` or `false` | `false` hides the app's toolbar, for a Site that draws its own title bar |
+| `trafficLightPosition` | `{ x, y }`: x from 8 to 40, y from 6 to 40 | Needs a hidden title bar. Applies while the toolbar is hidden |
+| `dragHeight` | 12 to 64, 28 when not set | The strip at the top that drags the window while the toolbar and title bar are hidden. Needs a hidden title bar |
+| `minWidth`, `minHeight` | Numbers | At least 200 by 120. Without them, the window's minimum is 480 by 320 |
+| `maxWidth`, `maxHeight` | Numbers | At most the display's work area |
+| `backgroundColor` | `"#rrggbb"` | Behind your page |
+| `vibrancy` | `under-window`, `under-page`, `sidebar`, `content`, `hud`, `popover`, `window`, `titlebar`, `header`, `menu`, `sheet`, `selection`, `tooltip` or `fullscreen-ui` | A macOS material behind a transparent page |
+
+Values outside a range are moved into it. An option the app doesn't know, a value of the wrong type, or `trafficLightPosition` or `dragHeight` with `"default"` rejects with `EINVAL`.
+
+The app keeps your options, apart from `toolbar`, for every window and the next launch, until you send others. `setOptions({})` clears them. The app forgets `toolbar` when the window loads a new page or relaunches, so send it on every load.
+
+`fluid.desktop.window.getOptions()` resolves with `{ options, titleBarStyle, toolbarVisible }`: the options you last set, the title bar the window has now, and whether the toolbar shows.
+
+### Draw your own title bar
+
+```ts
+await fluid.desktop.window.setOptions({
+  toolbar: false,
+  trafficLightPosition: { x: 16, y: 18 },
+  dragHeight: 52,
+});
+```
+
+```css
+.in-app .title-bar {
+  height: 52px;
+  padding-left: 84px; /* room for the traffic lights */
+  app-region: drag;
+  -webkit-app-region: drag;
+}
+.in-app .title-bar :is(button, a, input) {
+  app-region: no-drag;
+  -webkit-app-region: no-drag;
+}
+```
+
+- Mark your header `app-region: drag`, and its buttons, links and inputs `no-drag`. The app reads `app-region` from your stylesheets and inline styles, up to 64 regions.
+- Add a class such as `in-app` to `<html>` when `fluid.desktop.available` is `true`, so the browser keeps your usual header.
+- The person can always bring the toolbar back from **View** › **Show Toolbar**, or Shift+Command+T. Their choice wins for that window. The toolbar always shows on a page that isn't your Site's, such as sign-in.
+
+## Open new windows and tabs
+
+`fluid.desktop.window.open(path, { tab })` opens a page of your Site in a new window, or with `{ tab: true }` in a new tab of this window. It resolves `true` once the app opened it. In a browser it resolves `false`, so open the page yourself.
+
+```ts
+openButton.addEventListener("click", async () => {
+  if (!(await fluid.desktop.window.open("/archive", { tab: true }))) router.navigate("/archive");
+});
+```
+
+- **The path** is a path on your Site's own address, such as `/archive` or `/orders?status=open`, at most 2,048 characters. Path segments may use letters, digits and `. _ ~ % -` (percent-encode anything else), and the first can't start with `_`. A hash route (`/#/orders/42`) or an element id (`/faq#returns`) is kept.
+- **Call it from the person's input:** within 2 seconds of a click or a key press in your page, or a pick of one of your menu items. One input opens one window.
+- **At most 20** windows and tabs are open at once.
+- **Tabs** use macOS's tab bar, which needs the system's title bar. While a window is a tab, it has the system's title bar, and it gets your style back once it's alone. So a header that draws its own title bar should also look right under the system's. From a minimized or full-screen window, a tab opens as a window.
+- A link with `target="_blank"`, or the page's own `window.open`, opens in the person's browser. `mailto:` and `tel:` links do nothing in the app.
+
+## Ask for permissions
+
+Your Site can ask the person for two permissions: `microphone` and `notifications`.
+
+### Declare them
+
+Declare what your Site may ask for in `index.html`'s `<head>`. Add the tag there, not from a script: the app reads it once, when the page has loaded.
+
+```html index.html
+<meta name="fluid-desktop-manifest" content='{"permissions":["microphone","notifications"]}' />
+```
+
+The tag sets a limit and grants nothing. A permission it doesn't name is `unavailable`, and one it names still needs the person's yes. Its content is JSON of at most 16,000 characters. Only the first 32 names count, and names the app doesn't know are ignored, so you can name a newer permission safely.
+
+### Read and ask
+
+Read permissions through `fluid.desktop.permissions`, not `navigator.permissions`, which can't show `prompt` in the app.
+
+- `query()` resolves with every permission's state: `{ microphone, notifications }`. Read it on every page load.
+- `request(name)` asks the person when the state is `prompt`, and resolves with the state after they answer. In any other state it answers at once. Call it from a click on the control that needs it, never on load.
+- `onChange(({ permission, state }) => …)` hears the person answer, or change an answer from the app menu, while your page is open. It returns a function that stops listening.
+
+| State | What it means | What to do |
+| --- | --- | --- |
+| `granted` | The person allowed it | Use it |
+| `denied` | The person refused it. Asking again shows nothing | Say it's off, and that they can turn it on from the app menu's **Permissions** |
+| `prompt` | Not asked yet, or asked again after a new publish | Offer the control. `request` asks |
+| `unavailable` | Your Site can't have it: the tag doesn't name it, the page is in a browser, the app is older than the permission, or the app can't tell which published version the page is | In a browser, use the browser's own way. In the app, hide the control |
+
+- **The question** is a sheet on your Site's window, in the app's own name, such as "Allow Field Notes to use your microphone?". **Don't Allow** is the default, and Escape counts as Don't Allow.
+- **When it asks:** `request` rejects with `ENOTSUP` while the window is hidden or minimized. While the window is behind other windows, it waits until the window comes to the front.
+- **How long an answer lasts:** a no lasts until the person changes it. A yes to the microphone lasts for the published version of your Site it was given on, so the app asks again after the next publish. A yes to notifications lasts until the person takes it back.
+- **The app menu's Permissions** lists Microphone and Notifications. The person turns either on or off there. Taking a yes to the microphone back reloads your page, which ends a recording.
+
+## Use the microphone
+
+The app gives your Site audio from the microphone, never the camera.
+
+```ts
+async function microphone(): Promise<MediaStream | null> {
+  try {
+    if (fluid.desktop.available) {
+      const state = await fluid.desktop.permissions.request("microphone");
+      if (state !== "granted") return null;
+    }
+    // In the app it's granted; a browser asks the person itself.
+    return await navigator.mediaDevices.getUserMedia({ audio: true });
+  } catch {
+    return null;
+  }
+}
+```
+
+Calling `getUserMedia({ audio: true })` without `request` asks the same question. If the person refused the app the microphone in **System Settings** › **Privacy & Security** › **Microphone**, the state is `denied` and the Permissions item is off: tell them to allow it there. In a browser, the storefront lets your Site ask, and the browser shows its own prompt.
+
+## Show notifications
+
+With `notifications` granted, your Site shows notifications under the app's name and icon.
+
+```ts
+if ((await fluid.desktop.permissions.request("notifications")) === "granted") {
+  const id = await fluid.desktop.notifications.show("Your order shipped", { silent: true });
+}
+
+fluid.desktop.notifications.onClick(({ id }) => {
+  // The app has brought the window forward.
+});
+```
+
+- **`show(text, { silent })`** resolves with the notification's id. The text is plain text: control and invisible characters become spaces, the ends are trimmed, and what's left must be 1 to 300 characters. `silent: true` shows it without a sound. It resolves `null` in a browser or an older app, and rejects with `EPERM` without the permission.
+- **`close(id)`** takes one off the screen and out of Notification Center.
+- **`onClick`** hears a click. The app brings the window that showed it to the front, or the window used last when that one has closed, and tells your Site in it, whatever page it's on. Ignore ids you don't know. With no window open, the app opens one and doesn't report the click.
+- Ids are the app's, new each launch. The app keeps the last 50 and closes older ones. Taking the permission back closes them all.
+- macOS asks the person once more, on the first notification. If they refuse there, or turn the app's notifications off in **System Settings** later, notifications don't appear and the state stays `granted`. Show anything important in your page too.
+- The page's own `Notification` stays denied in the app. Use `fluid.desktop.notifications`, and in a browser show the message in your page.
+
+## Errors
+
+A refused call rejects with an `Error` whose message is the code, a colon and the reason.
+
+| Code | When | What to do |
+| --- | --- | --- |
+| `EINVAL` | The app refused a field, type or value: a reserved shortcut, a role it doesn't allow, too many items, a path off your Site, notification text out of range, or options that don't go together | Fix the call. The reason says what |
+| `ENOSYS` | The app doesn't have this call: it's from an older Mist | Fall back as in a browser |
+| `EPERM` | The call needs a permission your Site doesn't have, or its page changed while it waited | Read the permission first |
+| `ENOTSUP` | Not now: a context menu while the window is unfocused, not under the pointer or in full screen, or a permission question while the window is hidden | Wait for the person's next action |
+| `EBUSY` | A context menu or a new window with no click or key press in the last 2 seconds, or a 21st window | Call it from a click, key press or menu click. At 20 windows, tell the person |
+| `EFAIL` | Something else went wrong in the app | Show a short message, and let the person try again |
+
+## What a Mac app can't do
+
+- Read or write files, or show file pickers
+- Run processes or commands
+- Global shortcuts: shortcuts work from your menu, while the app is in front
+- A menu bar icon, a Dock menu or a badge
+- The camera, location, or USB, HID or serial devices. Copy works; reading the clipboard doesn't
+- Run on Windows or Linux
+
+## Example
+
+A notes Site with its own menus and title bar, and a voice memo that uses the microphone in the app and the browser's prompt elsewhere.
+
+```ts src/desktop.ts
+import { fluid } from "@fluid-app/sites";
+
+export async function setUpDesktop(actions: { newNote: () => void; record: () => void }) {
+  if (!fluid.desktop.available) return;
+  document.documentElement.classList.add("in-app");
+  try {
+    await fluid.desktop.menu.setApplicationMenu([
+      {
+        label: "File",
+        submenu: [
+          { label: "New Note", accelerator: "CmdOrCtrl+N", click: actions.newNote },
+          { label: "Record Memo", accelerator: "CmdOrCtrl+Shift+R", click: actions.record },
+          { label: "Open Archive in New Tab", id: "archive" },
+        ],
+      },
+      { role: "editMenu" },
+      { role: "windowMenu" },
+    ]);
+    await fluid.desktop.window.setOptions({ toolbar: false, trafficLightPosition: { x: 16, y: 18 }, dragHeight: 52 });
+  } catch (error) {
+    console.error(error); // EINVAL: a mistake in the menu or the options
+  }
+  fluid.desktop.onMenuClick(({ id }) => {
+    if (id === "archive") fluid.desktop.window.open("/archive", { tab: true }).catch(console.error);
+  });
+}
+```
+
+Call `setUpDesktop` from `src/main.tsx`, add the `<meta name="fluid-desktop-manifest">` tag for the microphone to `index.html`, and style `.in-app .title-bar` as in [Draw your own title bar](#draw-your-own-title-bar). The Record button calls `microphone()` from [Use the microphone](#use-the-microphone). When it returns `null` in the app, read `query()`: on `denied`, say where to turn it on, and on `unavailable`, hide the button.
+
+## Related pages
+
+- [Install a Site as a Mac app](/help/mist/site-apps): installing, opening and removing the app in Mist
+- [The Sites SDK](/sites/sdk): the rest of `@fluid-app/sites`
+- [Publish a Site](/sites/publishing): the app shows your published Site
