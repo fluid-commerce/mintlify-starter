@@ -2771,10 +2771,10 @@ registration read-back, not on a newly configured feature flag.
 
 The exact HTTP request/response contract belongs to generated API references;
 this guide supplies workflow and security guidance. Evidence:
-[common query backend](https://github.com/fluid-commerce/fluid/pull/26995) and
-[compatible receiver naming](https://github.com/fluid-commerce/fluid/pull/26996).
-[UUID-aware Liquid metadata and loader adoption](https://github.com/fluid-commerce/fluid/pull/27000)
-and [SDK UUID support](https://github.com/fluid-commerce/fluid/pull/27002)
+common query backend (fluid PR 26995) and
+compatible receiver naming (fluid PR 26996).
+UUID-aware Liquid metadata and loader adoption (fluid PR 27000)
+and SDK UUID support (fluid PR 27002)
 are separate browser prerequisites. These links establish intended behavior, not
 deployed availability or publication of the SDK 0.12.0 artifact.
 
