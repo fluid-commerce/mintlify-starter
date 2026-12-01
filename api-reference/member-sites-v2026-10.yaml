@@ -2459,6 +2459,118 @@ components:
             unpublished:
               type: boolean
               description: Whether the recipe was unpublished since.
+    WidgetAudience:
+      type: object
+      description: "One audience of a `people` recipe, as a site share's: `member` with `memberId`, `downline` (the author's), or `segment` with an optional `memberTypeId` and `countryCode`."
+      properties:
+        audienceKind:
+          type: string
+          enum:
+          - member
+          - downline
+          - segment
+          description: Who the audience is.
+        memberId:
+          type: string
+          format: uuid
+          description: The member, for a `member` audience. It must be one the author could share a site with.
+        memberTypeId:
+          type: string
+          format: uuid
+          description: The member type of a `segment`.
+        countryCode:
+          type: string
+          description: The ISO country code of a `segment`.
+      required:
+      - audienceKind
+    WidgetVisibility:
+      type: object
+      description: Who a recipe is shown to. Official is never a visibility; it comes from a company admin.
+      additionalProperties: false
+      properties:
+        kind:
+          type: string
+          description: "`people` or `company`; any other kind is refused with `422` `visibility_not_allowed`."
+        audiences:
+          type: array
+          description: The audiences of a `people` recipe, at most 50. The same audience named twice is kept once.
+          items:
+            "$ref": "#/components/schemas/WidgetAudience"
+      required:
+      - kind
+    PublishWidget:
+      type: object
+      description: A recipe version to publish.
+      additionalProperties: false
+      properties:
+        siteId:
+          type: string
+          format: uuid
+          description: A site the member owns, with a current bundle.
+        widgetId:
+          type: string
+          format: uuid
+          description: The member's own published recipe, to publish its next version. Left out, the publish makes a new recipe.
+        files:
+          type: object
+          description: "By path in the recipe folder: `recipe.json`, `skeleton.html`, `reference/plain.js` and the optional `reference/plain.css`, each `{ content }`, and 1 or 2 `screenshots/<n>.png|jpg|jpeg|webp`, each `{ contentBase64 }`."
+          additionalProperties:
+            type: object
+            additionalProperties: false
+            minProperties: 1
+            maxProperties: 1
+            properties:
+              content:
+                type: string
+                description: A text file's text.
+              contentBase64:
+                type: string
+                description: A screenshot's bytes in base64.
+        visibility:
+          "$ref": "#/components/schemas/WidgetVisibility"
+      required:
+      - siteId
+      - files
+      - visibility
+    PublishedWidgetEnvelope:
+      type: object
+      description: A published recipe version.
+      properties:
+        status:
+          type: integer
+          description: HTTP status code (mirrors the response status line).
+        data:
+          type: object
+          description: The recipe and its new version.
+          additionalProperties: false
+          properties:
+            widget:
+              "$ref": "#/components/schemas/WidgetRecipeSummary"
+            version:
+              type: integer
+              description: The new version's number.
+          required:
+          - widget
+          - version
+        meta:
+          "$ref": "#/components/schemas/ResponseMeta"
+      required:
+      - status
+      - data
+    WidgetRecipeSummaryEnvelope:
+      type: object
+      description: One recipe, as its author sees it.
+      properties:
+        status:
+          type: integer
+          description: HTTP status code (mirrors the response status line).
+        data:
+          "$ref": "#/components/schemas/WidgetRecipeSummary"
+        meta:
+          "$ref": "#/components/schemas/ResponseMeta"
+      required:
+      - status
+      - data
     WidgetRecipeEnvelope:
       type: object
       description: One recipe at one version.
@@ -2655,11 +2767,12 @@ components:
           description: HTTP status code (mirrors the response status line).
         data:
           type: object
-          description: The page's widgets and the cursor of the next page.
+          description: The page's widgets, the cursor of the next page, and whether widget recipes are released.
           additionalProperties: false
           required:
           - widgets
           - nextCursor
+          - recipesReleased
           properties:
             widgets:
               type: array
@@ -2671,6 +2784,9 @@ components:
               - string
               - 'null'
               description: The cursor of the next page, or null on the last page.
+            recipesReleased:
+              type: boolean
+              description: Whether Fluid has turned on widget recipes for the member's company. While it is false, every recipe route (read, import, publish, visibility, unpublish) answers 404, and clients offer no recipe action.
         meta:
           "$ref": "#/components/schemas/ResponseMeta"
       required:
@@ -7029,9 +7145,9 @@ paths:
       description: |
         Points the site back at a bundle that was published before, so its files are served again. Nothing is uploaded: the bundle's blobs and manifest are stored already. A bundle that was published after the current one can be made current the same way, which rolls forward again. The site's `status`, `visibility` and frame label do not change.
 
-        A bundle with server functions has them deployed again with every variable the site holds now, before the site points at it, so a rollback to it can take up to about 20 seconds; a bundle with none asks the sites gateway nothing. A redeploy that fails answers `502`, or `422` (`functions_not_available`) when the sites gateway that answered runs no server functions, and leaves the site on the version it served, so the same rollback can be sent again. A rollback to a bundle with server functions that comes while the site's variables are being changed or a bundle with functions is being published answers `409` (`busy`) and changes nothing; send it again.
+        A bundle with server functions has them deployed again with every variable the site holds now, before the site points at it, so a rollback to it can take up to about 20 seconds; a bundle with none asks the sites gateway nothing. A redeploy that fails answers `502`, or `422` (`functions_not_available`) when the sites gateway that answered runs no server functions, and leaves the site on the version it served, so the same rollback can be sent again. A rollback to any bundle, with server functions or without, that comes while the site's variables are being changed or a bundle is being published answers `409` (`busy`) and changes nothing; send it again.
 
-        Making the site's current bundle current again is safe: it answers the same `200`, with no change, so a request whose answer was lost can be sent again. A bundle that is uploading or failed was never published and is refused with `422` (`not_published`). A published bundle that is older than the site's 25 newest published versions and is not its current one is refused with `422` (`not_retained`), because the daily clean-up deletes the files of older versions. A bundle whose manifest has a database `schema` is refused with `422` (`no_database`), because restoring a site's database is not available yet. A site a company admin took down is refused with `422` (`taken_down`): a rollback never lifts a take-down.
+        Making the site's current bundle current again is safe: it answers the same `200`, with no change, so a request whose answer was lost can be sent again. A bundle that is uploading or failed was never published and is refused with `422` (`not_published`). A published bundle that is older than the site's 25 newest published versions and is not its current one is refused with `422` (`not_retained`), because the daily clean-up deletes the files of older versions. A rollback never changes the site's database, so a bundle whose manifest has a database `schema` is made current only when the site's active database still serves its code: it holds exactly that schema, or got there from it only by additions (a table, an optional column, an index or a search index), which the sites gateway's schema planner decides. Otherwise it is refused with `422` (`no_database` when the site has no active database, `schema_changed` when the database changed in a way the bundle's code cannot run on). A site a company admin took down is refused with `422` (`taken_down`): a rollback never lifts a take-down.
 
         While staging is released to the company, an editor of the site (a member who accepted an invitation to edit) rolls back the site and its branch to any earlier published bundle as its owner does, so the editor who promoted a branch can undo the promote with the bundle it replaced. An editor still never publishes a new bundle to the site itself. While staging is not released an editor is refused with `404`, as on a publish.
 
@@ -7065,7 +7181,7 @@ paths:
         '404':
           "$ref": "#/components/responses/BundleNotFound"
         '422':
-          description: Nothing changed. `details.error` is `not_published` (the bundle is uploading or failed), `not_retained` (the bundle is older than the site's 25 newest published versions and is not its current one), `no_database` (the manifest has a `schema`, which cannot be restored yet), `taken_down` (a company admin took the site down), `blobs_not_verified` (a server function's module is missing from storage, so its functions could not be deployed again; `details.function` names it) or `functions_not_available` (the bundle has server functions and the Fluid server that answered runs none, so they could not be deployed again; send the same request again).
+          description: Nothing changed. `details.error` is `not_published` (the bundle is uploading or failed), `not_retained` (the bundle is older than the site's 25 newest published versions and is not its current one), `no_database` (the manifest has a `schema` and the site has no active database), `schema_changed` (the site's database changed since the bundle in more than additions, such as a table or column removed, renamed, retyped or made required, or a new required column or unique set, and a rollback never changes the database; publish the change wanted as a new version instead), `taken_down` (a company admin took the site down), `blobs_not_verified` (a server function's module is missing from storage, so its functions could not be deployed again; `details.function` names it) or `functions_not_available` (the bundle has server functions and the Fluid server that answered runs none, so they could not be deployed again; send the same request again).
           content:
             application/json:
               schema:
@@ -7080,7 +7196,7 @@ paths:
                   request_uuid: '0192f4c8-5b6c-7d74-a3e8-0f1a2b3c4d5e'
                   timestamp: '2026-11-05T10:00:00Z'
         '409':
-          description: "`busy`. The site's variables are being changed, or a bundle with functions is being published, so nothing changed and the sites gateway was not asked. Send it again."
+          description: "`busy`. The site's variables are being changed, or a bundle is being published, so nothing changed and the sites gateway was not asked. Send it again."
           content:
             application/json:
               schema:
@@ -7095,7 +7211,7 @@ paths:
                   request_uuid: '0192f4c8-5b6c-7d74-a3e8-0f1a2b3c4d5e'
                   timestamp: '2026-11-05T10:00:00Z'
         '502':
-          description: The sites gateway could not deploy the bundle's server functions again, because it was unreachable, refused, ran out of time or answered with something unexpected. `details.error` names which. The site still serves the version it served before; send the same rollback again.
+          description: The sites gateway could not deploy the bundle's server functions again, or could not compare the bundle's database schema with the one the site's database holds, because it was unreachable, refused, ran out of time or answered with something unexpected, or the rollback ran out of time waiting for the site after the deploy. `details.error` names which. The site still serves the version it served before; send the same rollback again.
           content:
             application/json:
               schema:
@@ -8549,6 +8665,14 @@ paths:
         schema:
           type: string
           maxLength: 40
+      - name: filter[role]
+        in: query
+        required: false
+        description: "`edit` keeps the sites whose row reads `role: edit`: the member's own, and those an edit share opens to them."
+        schema:
+          type: string
+          enum:
+          - edit
       - name: page[cursor]
         in: query
         required: false
@@ -10472,6 +10596,7 @@ paths:
                       package: company.acme
                       type: company.acme.product-showcase
                   nextCursor:
+                  recipesReleased: false
                 meta:
                   request_uuid: '0192f4c8-5b6c-7d74-a3e8-0f1a2b3c4d5e'
                   timestamp: '2026-11-24T15:08:21Z'
@@ -10483,6 +10608,106 @@ paths:
           "$ref": "#/components/responses/NotFound"
         '422':
           description: The query holds an unknown parameter, a page limit outside 1 to 100, or a cursor this list did not give or made before the library changed (`error.details.error` is `invalid_cursor`).
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorEnvelope"
+    post:
+      summary: Publish a widget recipe from one of the member's sites
+      description: |
+        Not released yet: every request answers 404 until Fluid turns on the widget library and recipes for the member's company.
+
+        Publishes a recipe from a site the member owns, or, with `widgetId`, a new version of their own published recipe. Every publish is a new version that never changes. Before anything is stored, the files pass the publish checks (no URL to another host, no remote script, no eval-like code or framing element, every Fluid API call's scope declared, the recipe folder's layout and limits) and the secret scan. Each refusal names its code in `details.error`, with `path`, `line` and `fix` where there are any; a secret is named by its file, line and detector, never its value. These checks are a filter, not a sandbox.
+
+        `visibility` is `people` (chosen members, the author's downline, or a segment by member type and country) or `company`. A version a company admin who may edit themes publishes is official at once. A recipe unpublished while a version is being published gets no new version.
+
+        Bearer only: the cookie mount refuses it with `403`.
+      operationId: member_widgets_create
+      tags:
+      - site-widgets
+      x-fluid-audience: member
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              "$ref": "#/components/schemas/PublishWidget"
+            example:
+              siteId: 0199e9c8-2222-7b1e-9f3c-1a2b3c4d5e6f
+              widgetId: 0199e9c8-6d2a-7b1e-9f3c-1a2b3c4d5e6f
+              files:
+                recipe.json:
+                  content: "{\"version\":1,\"name\":\"Event countdown with RSVP\",\"slug\":\"event_countdown\",\"purpose\":\"Counts down to one event and takes RSVPs from signed-in visitors\",\"whenToUse\":\"A page for one dated event\",\"behaviour\":\"Shows days, hours and minutes until startsAt, then 'started'. A signed-in visitor RSVPs once.\",\"states\":[{\"name\":\"counting\",\"description\":\"Before startsAt\"},{\"name\":\"started\",\"description\":\"After startsAt\"},{\"name\":\"rsvp_sent\",\"description\":\"This visitor has RSVPed\"}],\"props\":{\"eventName\":{\"type\":\"text\",\"required\":true,\"description\":\"The event's name\"},\"startsAt\":{\"type\":\"timestamp\",\"required\":true,\"description\":\"When it starts\"}},\"data\":{\"scopes\":[],\"delegated\":[],\"schema\":{\"version\":1,\"tables\":{\"rsvps\":{\"columns\":{\"guests\":{\"type\":\"integer\"}},\"rules\":{\"insert\":\"signed_in\",\"read\":\"owner\"},\"unique\":[[\"created_by\"]]}}}},\"cssProperties\":[{\"name\":\"--countdown-accent\",\"description\":\"Digit colour\"}]}"
+                skeleton.html:
+                  content: <section class="countdown"><p class="digits"></p></section>
+                reference/plain.js:
+                  content: export default class Countdown extends HTMLElement {}
+                screenshots/1.png:
+                  contentBase64: iVBORw0KGgoAAAANSUhEUgAAAyAAAAJYCAIAAAA=
+              visibility:
+                kind: company
+      responses:
+        '201':
+          description: The recipe and the number of its new version.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/PublishedWidgetEnvelope"
+              example:
+                status: 201
+                data:
+                  widget:
+                    id: 0199e9c8-6d2a-7b1e-9f3c-1a2b3c4d5e6f
+                    kind: recipe
+                    name: Event countdown with RSVP
+                    slug: event_countdown
+                    prefix: event_countdown_8f04d3
+                    purpose: Counts down to one event and takes RSVPs from signed-in visitors
+                    publisher:
+                      memberId: 0199e9c8-1111-7b1e-9f3c-1a2b3c4d5e6f
+                      name: Riley Rep
+                    official: false
+                    officialVersion:
+                    readableVersion: 2
+                    visibility: company
+                    latestVersion: 2
+                    screenshots: []
+                    actions:
+                    - adapt
+                    - set_visibility
+                    - unpublish
+                  version: 2
+                meta:
+                  request_uuid: '0192f4c8-5b6c-7d74-a3e8-0f1a2b3c4d5e'
+                  timestamp: '2026-11-30T15:08:21Z'
+        '401':
+          "$ref": "#/components/responses/Unauthorized"
+        '403':
+          description: The valid member credential is read-only (a member JWT, or a portal JWT minted read-only); the credential belongs to a sandbox test company that cannot be reached now; or the request is on the cookie mount, which never serves this operation.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorEnvelope"
+        '404':
+          description: Widget recipes are not released to the member's company, the member does not own the site, or `widgetId` names no published recipe of theirs.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorEnvelope"
+        '409':
+          description: The recipe changed while it was published; send it again.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorEnvelope"
+        '422':
+          description: Nothing was stored. `details.error` is a publish check's code (such as `url_not_allowed`, `remote_script`, `scope_not_declared`, `file_not_allowed`, `recipe_too_large`, `manifest_invalid`), `secret_found`, `scan_failed`, `site_not_published`, `visibility_not_allowed`, `outside_messaging_scope` or `prefix_taken`; or the body is invalid.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorEnvelope"
+        '503':
+          description: The sites gateway could not store the recipe's files right now; try again.
           content:
             application/json:
               schema:
@@ -10564,6 +10789,124 @@ paths:
                 "$ref": "#/components/schemas/ErrorEnvelope"
         '503':
           description: The sites gateway could not read the recipe's files; try again (`error.details.error` is `gateway_unavailable`).
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorEnvelope"
+    delete:
+      summary: Unpublish the member's own widget recipe
+      description: |
+        Not released yet: every request answers 404 until Fluid turns on the widget library and recipes for the member's company.
+
+        Hides the recipe from every list and read at once. Sites that use it keep working. Only its author may; another member's recipe is a `404`. Bearer only.
+      operationId: member_widgets_destroy
+      tags:
+      - site-widgets
+      x-fluid-audience: member
+      parameters:
+      - name: id
+        in: path
+        required: true
+        description: The recipe's id.
+        schema:
+          type: string
+      responses:
+        '204':
+          description: Unpublished.
+        '401':
+          "$ref": "#/components/responses/Unauthorized"
+        '403':
+          description: The valid member credential is read-only (a member JWT, or a portal JWT minted read-only); the credential belongs to a sandbox test company that cannot be reached now; or the request is on the cookie mount, which never serves this operation.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorEnvelope"
+        '404':
+          description: Widget recipes are not released to the member's company, or there is no published recipe of the member's with this id.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorEnvelope"
+  "/api/member/v2026-10/widgets/{id}/visibility":
+    put:
+      summary: Change who the member's widget recipe is shown to
+      description: |
+        Not released yet: every request answers 404 until Fluid turns on the widget library and recipes for the member's company.
+
+        Replaces the recipe's visibility, `people` with its audiences or `company`. Only its author may, while it is published. Official stays as a company admin left it. Bearer only.
+      operationId: member_widgets_visibility_update
+      tags:
+      - site-widgets
+      x-fluid-audience: member
+      parameters:
+      - name: id
+        in: path
+        required: true
+        description: The recipe's id.
+        schema:
+          type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              "$ref": "#/components/schemas/WidgetVisibility"
+            example:
+              kind: people
+              audiences:
+              - audienceKind: downline
+              - audienceKind: member
+                memberId: 0199e9c8-3333-7b1e-9f3c-1a2b3c4d5e6f
+              - audienceKind: segment
+                countryCode: US
+      responses:
+        '200':
+          description: The recipe.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/WidgetRecipeSummaryEnvelope"
+              example:
+                status: 200
+                data:
+                  id: 0199e9c8-6d2a-7b1e-9f3c-1a2b3c4d5e6f
+                  kind: recipe
+                  name: Event countdown with RSVP
+                  slug: event_countdown
+                  prefix: event_countdown_8f04d3
+                  purpose: Counts down to one event and takes RSVPs from signed-in visitors
+                  publisher:
+                    memberId: 0199e9c8-1111-7b1e-9f3c-1a2b3c4d5e6f
+                    name: Riley Rep
+                  official: false
+                  officialVersion:
+                  readableVersion: 2
+                  visibility: people
+                  latestVersion: 2
+                  screenshots: []
+                  actions:
+                  - adapt
+                  - set_visibility
+                  - unpublish
+                meta:
+                  request_uuid: '0192f4c8-5b6c-7d74-a3e8-0f1a2b3c4d5e'
+                  timestamp: '2026-11-30T15:08:21Z'
+        '401':
+          "$ref": "#/components/responses/Unauthorized"
+        '403':
+          description: The valid member credential is read-only (a member JWT, or a portal JWT minted read-only); the credential belongs to a sandbox test company that cannot be reached now; or the request is on the cookie mount, which never serves this operation.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorEnvelope"
+        '404':
+          description: Widget recipes are not released to the member's company, or there is no published recipe of the member's with this id.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorEnvelope"
+        '422':
+          description: "`details.error` is `visibility_not_allowed` (any kind but people or company, more than 50 audiences, or an audience that names nothing of the company) or `outside_messaging_scope`; or the body is invalid."
           content:
             application/json:
               schema:
