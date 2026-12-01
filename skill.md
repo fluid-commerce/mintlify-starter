@@ -113,6 +113,7 @@ A company can host its quick projects on Fluid instead of Vercel, Netlify or Ren
 ## Platform pitfalls
 
 - **Storefront themes already load the FairShare SDK** from a Global Embed that Fluid manages. Never add, move or remove the SDK script in a theme.
+- **Storefront links use the shared credit `home`.** Build them with a resource's URL value (`{{ product.url }}`, `{{ company.shop_page_url }}`) or a `/home/...` path; the FairShare SDK changes the leading `home` to the visit's rep in the browser. Never put `{{ username }}` in a path, never leave the credit out (`/shop`, `/products/x`), link home as `/home`, and write links to the store's own pages as paths, not full `https://` addresses to the store. This applies only to Fluid storefront routes: links to other websites keep their full `https://` address. The cart is always `/cart`: https://docs.fluid.app/themes/supported-paths#build-links-in-liquid
 - **Checkout is a separate app.** A theme renders the storefront and cart; nothing in it can change checkout.
 - **Order totals across currencies:** each order's `amount` is in its own `currency_code`. Sum `amount_in_base`, which is always US dollars, converted at the rate saved on the order: https://docs.fluid.app/concepts/order-currency
 - **Theme facts** that break a storefront without an error (block rendering, which settings Fluid resolves, `localization` instead of `request`, `request.design_mode` to detect the editor): https://docs.fluid.app/themes/common-pitfalls
