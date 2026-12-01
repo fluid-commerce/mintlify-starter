@@ -404,6 +404,8 @@ const ADMIN_V2025_06_PAGES = new Map([
   ["company-transactions/company-transactions-company-transactions", "GET /api/v202506/company_transactions"],
   ["company-transactions/export-csv-export-csv", "GET /api/v202506/company_transactions/export_csv"],
   ["company-transactions/filter-options-filter-options", "GET /api/v202506/company_transactions/filter_options"],
+  ["company-users/get-a-company-user", "GET /api/v2025-06/company-users/{id}"],
+  ["company-users/list-company-users", "GET /api/v2025-06/company-users"],
   ["customer-orders/list-orders-for-a-customer", "GET /api/v202506/customers/{customer_id}/orders"],
   ["customer-orders/list-orders-for-a-member", "GET /api/v202506/members/{member_id}/orders"],
   ["customers/create-a-customer", "POST /api/v2025-06/customers"],
@@ -573,6 +575,7 @@ const ADMIN_V2025_06_PAGES = new Map([
 ]);
 
 const MEMBERS_V2025_06_PAGES = new Map([
+  ["members/append-notes-and-write-metafields-on-a-members-commerce-profile", "PATCH /api/v2025-06/members/{member_id}/commerce-profile"],
   ["members/change-a-members-mysite-theme", "PUT /api/v2025-06/members/{member_id}/mysite-theme"],
   ["members/change-a-members-saved-address", "PATCH /api/v2025-06/members/{member_id}/addresses/{id}"],
   ["members/change-a-members-type", "PUT /api/v2025-06/members/{member_id}/member-type"],
