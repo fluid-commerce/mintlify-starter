@@ -27,7 +27,7 @@ read `eval/guide-truth.md` → **CI wiring** and **Resolving a conflict**.
 
 ## Where pages go
 
-The site has four tabs. Grouping lives only in `docs.json`: a page's URL is its file path, so a restructure changes `docs.json` and never moves files. Every new page ships with its `docs.json` entry.
+The site has five tabs. Grouping lives only in `docs.json`: a page's URL is its file path, so a restructure changes `docs.json` and never moves files. Every new page ships with its `docs.json` entry.
 
 - **Help Center** (`help/**`): help for merchants, admins and reps. The guide-claims gate doesn't cover these pages, so check each one against the current admin UI (the fluid-admin code) before you publish it.
   - The URL mirrors the admin route: `admin.fluid.app/settings/taxes` → `help/admin/settings/taxes.mdx`. A screen without a stable route gets a short noun slug in its admin area, for example the page editor at `help/admin/page-editor`.
@@ -39,6 +39,7 @@ The site has four tabs. Grouping lives only in `docs.json`: a page's URL is its 
   - `introduction.mdx` is the site's landing page. It routes readers to each tab and sits first in the Help Center tab.
 - **Developer Platform**: quickstart, concepts, guides, storefront guides (`storefront/**`), SDKs, and Portal & Widgets. Put a new page in the matching existing folder. Storefront guides are bound to the guide truth gate, like `api/guides/`.
 - **Themes** (`themes/**`): storefront theme development, including the member storefront.
+- **Passport** (`passport/**`): the member's account across Fluid, with an overview of every place it runs. The website guide stays at `themes/member-storefront/passport.mdx` (files don't move) and is listed here, not under Themes. A Passport page doesn't use the words member storefront.
 - **API Reference** (`api/**` and the generated `api-reference/**`): see the guide truth gate above.
 
 **Pinned URLs.** Help Center pages that fluid-admin's in-app help buttons open are pinned in `eval/advertised-docs-links.json`. Each pin's `consumer` names the admin screen that links to it. CI fails if a pinned page moves or leaves the navigation. To move a pinned page, change the pin, add a redirect, and update the admin's link in the fluid monorepo at the same time.
