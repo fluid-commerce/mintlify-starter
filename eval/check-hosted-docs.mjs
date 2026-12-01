@@ -580,6 +580,7 @@ const MEMBERS_V2025_06_PAGES = new Map([
   ["members/change-a-members-saved-address", "PATCH /api/v2025-06/members/{member_id}/addresses/{id}"],
   ["members/change-a-members-type", "PUT /api/v2025-06/members/{member_id}/member-type"],
   ["members/create-a-member", "POST /api/v2025-06/members"],
+  ["members/deactivate-a-member", "POST /api/v2025-06/members/{member_id}/deactivate"],
   ["members/exchange-a-member-for-a-shopper-token", "POST /api/v2025-06/members/{member_id}/customer-token-exchange"],
   ["members/find-a-member-by-a-unique-identifier", "GET /api/v2025-06/members/find"],
   ["members/get-a-member", "GET /api/v2025-06/members/{member_id}"],
@@ -596,6 +597,7 @@ const MEMBERS_V2025_06_PAGES = new Map([
   ["members/read-a-members-commerce-profile-by-legacy-customer-id", "GET /api/v2025-06/members/commerce-profile"],
   ["members/redeem-a-handoff-token-for-a-shopper-session", "POST /api/v2025-06/members/{member_id}/customer-token-exchange/redeem"],
   ["members/remove-a-members-saved-address", "DELETE /api/v2025-06/members/{member_id}/addresses/{id}"],
+  ["members/resolve-a-legacy-customer-id-to-its-member", "GET /api/v2025-06/members/resolve-customer"],
   ["members/save-an-address-for-a-member", "POST /api/v2025-06/members/{member_id}/addresses"],
   ["members/update-a-member", "PATCH /api/v2025-06/members/{member_id}"],
 ]);
