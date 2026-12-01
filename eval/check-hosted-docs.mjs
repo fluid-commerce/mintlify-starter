@@ -386,13 +386,13 @@ const ADMIN_V2025_06_PAGES = new Map([
   ["agent_access_requests/approve-an-agent-access-request", "POST /api/v2025-06/agent_access_requests/{id}/approve"],
   ["agent_access_requests/deny-an-agent-access-request", "POST /api/v2025-06/agent_access_requests/{id}/deny"],
   ["agent_access_requests/list-pending-agent-access-requests", "GET /api/v2025-06/agent_access_requests"],
+  ["amazon/configure-the-companys-amazon-connection", "PATCH /api/v202506/amazon/connection"],
   ["amazon/disconnect-the-companys-amazon-connection", "DELETE /api/v202506/amazon/connection"],
   ["amazon/get-the-companys-amazon-connection", "GET /api/v202506/amazon/connection"],
   ["amazon/list-the-companys-amazon-orders", "GET /api/v202506/amazon/orders"],
   ["amazon/list-the-companys-amazon-product-listings", "GET /api/v202506/amazon/product_listings"],
   ["amazon/publish-fluid-products-as-amazon-offers", "POST /api/v202506/amazon/product_listings"],
   ["amazon/retry-a-failed-amazon-product-listing-publish", "POST /api/v202506/amazon/product_listings/{id}/retry"],
-  ["amazon/select-the-connections-amazon-marketplace", "PATCH /api/v202506/amazon/connection"],
   ["amazon/start-the-amazon-seller-central-consent-flow", "POST /api/v202506/amazon/connection/authorize_url"],
   ["amazon/unpublish-an-amazon-product-listing", "DELETE /api/v202506/amazon/product_listings/{id}"],
   ["company-email-settings/company-email-settings-company-email-settings", "GET /api/v202506/company_email_settings"],
@@ -404,6 +404,8 @@ const ADMIN_V2025_06_PAGES = new Map([
   ["company-transactions/company-transactions-company-transactions", "GET /api/v202506/company_transactions"],
   ["company-transactions/export-csv-export-csv", "GET /api/v202506/company_transactions/export_csv"],
   ["company-transactions/filter-options-filter-options", "GET /api/v202506/company_transactions/filter_options"],
+  ["company-users/get-a-company-user", "GET /api/v2025-06/company-users/{id}"],
+  ["company-users/list-company-users", "GET /api/v2025-06/company-users"],
   ["customer-orders/list-orders-for-a-customer", "GET /api/v202506/customers/{customer_id}/orders"],
   ["customer-orders/list-orders-for-a-member", "GET /api/v202506/members/{member_id}/orders"],
   ["customers/create-a-customer", "POST /api/v2025-06/customers"],
@@ -573,6 +575,7 @@ const ADMIN_V2025_06_PAGES = new Map([
 ]);
 
 const MEMBERS_V2025_06_PAGES = new Map([
+  ["members/append-notes-and-write-metafields-on-a-members-commerce-profile", "PATCH /api/v2025-06/members/{member_id}/commerce-profile"],
   ["members/change-a-members-mysite-theme", "PUT /api/v2025-06/members/{member_id}/mysite-theme"],
   ["members/change-a-members-saved-address", "PATCH /api/v2025-06/members/{member_id}/addresses/{id}"],
   ["members/change-a-members-type", "PUT /api/v2025-06/members/{member_id}/member-type"],
