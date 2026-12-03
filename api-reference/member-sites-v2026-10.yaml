@@ -2172,6 +2172,69 @@ components:
       type: object
       description: The body of a database reset takes no field. The branch is named by the path, and its database is reset to a fresh tables-only copy of the live site's.
       additionalProperties: false
+    SiteBranchSchemaCheck:
+      type: object
+      description: The body of a schema check. `schema` is the folder's `db/schema.json`, which the check validates against the bundle's schema rules. Any other field is refused as an unknown field.
+      additionalProperties: false
+      required:
+      - schema
+      properties:
+        schema:
+          type: object
+          description: The folder's `db/schema.json`, with `version`, `tables` and `migrations`. After an update from live, its `migrations` are live's, then the branch's own.
+          additionalProperties: true
+    SiteBranchSchemaCheckPlan:
+      type: object
+      description: The schema planned on one database.
+      additionalProperties: false
+      properties:
+        status:
+          type: string
+          enum:
+          - ok
+          - error
+          description: "`ok` when the schema plans on the database, `error` when the planner refused it."
+        message:
+          type:
+          - string
+          - 'null'
+          description: The planner's message when `status` is `error`, such as a migration step that drops a column the database does not have. Null when the schema plans.
+        unconfirmed:
+          type: array
+          description: The ids of the destructive migrations a publish would ask the person to confirm. The schema still plans; a promote or publish stops for the confirmation.
+          items:
+            type: string
+      required:
+      - status
+      - message
+      - unconfirmed
+    SiteBranchSchemaCheckResult:
+      type: object
+      description: The schema planned on the branch's database and on the live site's.
+      additionalProperties: false
+      properties:
+        branch:
+          "$ref": "#/components/schemas/SiteBranchSchemaCheckPlan"
+        live:
+          "$ref": "#/components/schemas/SiteBranchSchemaCheckPlan"
+      required:
+      - branch
+      - live
+    SiteBranchSchemaCheckEnvelope:
+      type: object
+      description: The schema planned on the branch's database and on the live site's.
+      properties:
+        status:
+          type: integer
+          description: HTTP status code (mirrors the response status line).
+        data:
+          "$ref": "#/components/schemas/SiteBranchSchemaCheckResult"
+        meta:
+          "$ref": "#/components/schemas/ResponseMeta"
+      required:
+      - status
+      - data
+      - meta
     SiteBranchPromotion:
       type: object
       description: What a promote put live.
@@ -8160,6 +8223,11 @@ paths:
             - `source_changed`: the repository's default branch has commits the branch does not have; update the branch from live, publish it, and promote again.
             - `branch_changed`: `bundle_id` is not the branch's published bundle, which changed since its migrations were shown; promote again without `confirm_migrations` to see the new ones.
             - `promote_incomplete`: the default branch is at the branch's commit (`details.commit`) but the publish did not finish (`details.cause`, such as `live_changed` for a publish that landed meanwhile). Live is unchanged; send the same promote again.
+            - `schema_conflict`: the branch's schema does not plan on the live site's database (`details.message` is the planner's). Only while branches are released to the company (the `SITE_BRANCHES` company flag). Nothing moved. Fix the order or the steps of the migrations, publish the branch, and promote again.
+            - `migration_id_collision`: `details.migration_ids` have different steps in the branch's schema, on the branch's database or on the live site's. Only while branches are released. Nothing moved. Give the branch's migration a new id, publish the branch, and promote again.
+            - `migration_edited`: `details.migration_ids` were run on the live site before their steps were recorded, and the branch changed them, or the live site no longer lists them. Only while branches are released. Nothing moved. Put the steps back as live has them, or take the migration out of the schema, and add any change as a migration with a new id.
+            - `branch_database_legacy`: the branch's database was copied before migration digests were recorded. Only while branches are released. Nothing moved. Reset it from live (`POST /sites/{site_id}/branches/{slug}/database-reset`; it answers `202` and the copy finishes in the background), publish the branch, and promote again.
+            - `database_busy`: a database of the site is being changed or restored. Only while branches are released. Nothing moved. Try again later.
           content:
             application/json:
               schema:
@@ -8195,7 +8263,7 @@ paths:
                   request_uuid: '0192f4c8-5b6c-7d74-a3e8-0f1a2b3c4d5e'
                   timestamp: '2026-11-13T10:00:00Z'
         '502':
-          description: GitHub could not compare or move the site's source (`details.error` is `source_unavailable`). Nothing went live; try again.
+          description: GitHub could not compare or move the site's source (`details.error` is `source_unavailable`), or, while branches are released to the company, the sites gateway could not plan the branch's schema (`details.error` is `gateway_unavailable`, or the gateway's own code when it refused). Nothing went live; try again.
           content:
             application/json:
               schema:
@@ -8364,6 +8432,113 @@ paths:
                   timestamp: '2026-11-13T10:00:00Z'
         '422':
           description: Nothing was changed. The body holds a field, or `details.error` is `no_database` (the branch has no database to reset), `no_source_database` (the live site has no database to copy) or `database_generation_missing` (a database has no generation to fence the reset, so an operator must provision it again).
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorEnvelope"
+  "/api/member/v2026-10/sites/{site_id}/branches/{slug}/schema-check":
+    parameters:
+    - "$ref": "#/components/parameters/SiteIdPath"
+    - "$ref": "#/components/parameters/BranchSlug"
+    post:
+      summary: Check a schema for a site's branch
+      description: |
+        Asks whether a schema holds for the branch, before the branch is published or promoted and before anything moves. Send the folder's `db/schema.json` as `schema`. After a branch is updated from live, its `migrations` are live's migrations in live's order, then the branch's own; the builder sends the merged file here before it publishes.
+
+        The check runs in this order and stops at the first refusal. A database that is being changed, restored or applied to is `database_busy`. A migration id whose steps differ between the branch's database and the live site's, or between the schema and a database, is `migration_id_collision`: each database skips an id it already ran, so one side would never run the other's steps. Give the branch's migration a new id, such as one that carries the branch's name. A branch whose database was copied before migration digests were recorded cannot say which migrations it ran itself, and is refused `branch_database_legacy` until its database is reset from live (`POST /sites/{site_id}/branches/{slug}/database-reset`). A migration the live site ran before digests were recorded, whose steps the branch changed or the live site no longer lists, is `migration_edited`. The same id with the same steps is never a collision.
+
+        When none of these refuses, the sites gateway plans the schema, read-only, from the branch's database and from the live site's, and the answer holds both. A schema that one database cannot apply is an answer, not a refusal: its `status` is `error` with the planner's message, such as a migration that drops a column another migration renamed. A plan that needs a destructive migration confirmed still plans, and lists the ids in `unconfirmed`. Nothing is written.
+
+        Anyone who may edit the branch's drafts may check it. Bearer only, a request on the cookie mount is refused with `403`. It answers `404` while sites are not released to the member's company, and for a site or branch the member may not edit. It answers `404` until branches are released to the company (the `SITE_BRANCHES` company flag). Staging need not be released.
+      operationId: member_site_branches_schema_checks_create
+      tags:
+      - site-branches
+      x-fluid-audience: member
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              "$ref": "#/components/schemas/SiteBranchSchemaCheck"
+            example:
+              schema:
+                version: 1
+                tables:
+                  rsvps:
+                    columns:
+                      event_id:
+                        type: uuid
+                        required: true
+                      name:
+                        type: text
+                        required: true
+                migrations: []
+      responses:
+        '200':
+          description: The schema planned on the branch's database and on the live site's.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/SiteBranchSchemaCheckEnvelope"
+              example:
+                status: 200
+                data:
+                  branch:
+                    status: ok
+                    message:
+                    unconfirmed: []
+                  live:
+                    status: error
+                    message: 'Migration 2026-11-05-drop-notes drops column notes of table rsvps, which does not exist'
+                    unconfirmed: []
+                meta:
+                  request_uuid: '0192f4c8-5b6c-7d74-a3e8-0f1a2b3c4d5e'
+                  timestamp: '2026-11-13T10:00:00Z'
+        '401':
+          "$ref": "#/components/responses/Unauthorized"
+        '403':
+          description: The valid member credential is read-only (a member JWT, or a portal JWT minted read-only), the credential belongs to a sandbox test company that cannot be reached now, or the request is on the cookie mount, which never checks a branch's schema, with or without the `X-Fluid-Member-Site` header.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorEnvelope"
+        '404':
+          description: No site of the member's company has this id or no branch this slug, the member may not edit the branch's drafts, or sites or branches are not released to the member's company.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorEnvelope"
+        '409':
+          description: |
+            The schema was not planned. `details.error` says why and what to do:
+
+            - `migration_id_collision`: `details.migration_ids` have different steps in the schema, on the branch's database or on the live site's. Give the branch's migration a new id.
+            - `branch_database_legacy`: the branch's database was copied before migration digests were recorded. Reset it from live (`details.next_step` is `database-reset`), publish the branch, and check again. The reset answers `202` and its copy finishes in the background, so a check before then is `database_busy`. The branch's own rows are lost.
+            - `migration_edited`: `details.migration_ids` were run on the live site before their steps were recorded, and the branch changed them, or the live site no longer lists them. Put the steps back as live has them, or take the migration out of the schema, and add any change as a migration with a new id.
+            - `database_busy`: a database of the site is being changed or restored. Try again later.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorEnvelope"
+              example:
+                status: 409
+                error:
+                  message: Migration rename-name has different steps in the schema, on the branch's database or on the live site's. Each database skips an id it already ran, so one side would never run the other's steps. Give the branch's migration a new id, such as one that carries the branch's name, then publish the branch and try again.
+                  details:
+                    error: migration_id_collision
+                    migration_ids:
+                    - rename-name
+                meta:
+                  request_uuid: '0192f4c8-5b6c-7d74-a3e8-0f1a2b3c4d5e'
+                  timestamp: '2026-11-13T10:00:00Z'
+        '422':
+          description: The body breaks the contract, or the schema breaks the bundle's schema rules (`details.error` is the rule's code, such as `validation` or `invalid_shape`, with the `path` of the value).
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorEnvelope"
+        '502':
+          description: The sites gateway did not answer or refused the plan for a reason that is not the schema's (`details.error` is `gateway_unavailable`, or the gateway's own error code when it refused). Try again.
           content:
             application/json:
               schema:
