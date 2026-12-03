@@ -1,0 +1,248 @@
+---
+title: "Company Sign-In reference"
+sidebarTitle: "Reference"
+description: "Discovery URL and endpoints, scopes and claims, token lifetimes, silent renewal with prompt=none, errors, and sign-out behavior for Company Sign-In."
+keywords: ["Company Sign-In", "OIDC reference", "openid-configuration", "scopes", "claims", "fluid_member_type", "fluid_rep_id", "fluid_company", "prompt=none", "login_required", "sign-out"]
+---
+
+<Note>
+  **Early access:** Company Sign-In is not live in production yet. Fluid enables it per company. Until it is enabled for your company, discovery and app registration return `404`. Contact your Fluid representative or [Fluid support](/help/getting-help) to request early access.
+</Note>
+
+This page documents the OpenID Connect contract for Company Sign-In: issuer and discovery metadata, endpoints, scopes and claims, token lifetimes, silent renewal, sign-out behavior, and error codes.
+
+## Issuer and discovery
+
+Every company enabled for Company Sign-In has its own path-based OpenID Connect issuer:
+
+```text
+https://identity.fluid.app/c/<company-slug>
+```
+
+`<company-slug>` is created once, when your company registers its first Company Sign-In app. By default it is your company's Fluid subdomain in lowercase, or an optional lowercase DNS label (1 to 63 characters: `a-z`, `0-9`, and inner hyphens `-`) supplied on that first registration. Once created, the slug never changes. Issuer matching is case-sensitive.
+
+### Discovery URL
+
+```text
+https://identity.fluid.app/c/<company-slug>/.well-known/openid-configuration
+```
+
+Always configure your OpenID Connect library with the issuer URL so it discovers endpoints automatically. Discovery responses are cached for 5 minutes (`Cache-Control: public, max-age=300`) and return `404` for an unknown slug or a company where Company Sign-In is not enabled.
+
+### Endpoints
+
+| Endpoint | Method and URL | Notes |
+| --- | --- | --- |
+| Discovery | `GET https://identity.fluid.app/c/<company-slug>/.well-known/openid-configuration` | Returns the OpenID Connect provider metadata. |
+| Authorization | `GET https://identity.fluid.app/c/<company-slug>/authorize` | Browser redirect endpoint for the Authorization Code flow. |
+| Token | `POST https://identity.fluid.app/c/<company-slug>/token` | Server-side code exchange (`application/x-www-form-urlencoded`). |
+| Userinfo | `GET https://identity.fluid.app/c/<company-slug>/userinfo` | Server-side live claims read (`Authorization: Bearer <access_token>`). |
+| JWKS | `GET https://identity.fluid.app/.well-known/jwks.json` | Public `ES256` (P-256) signing keys. Retiring keys remain published for 75 minutes. |
+
+### Discovery metadata
+
+| Field | Value |
+| --- | --- |
+| `issuer` | `https://identity.fluid.app/c/<company-slug>` |
+| `response_types_supported` | `["code"]` |
+| `response_modes_supported` | `["query"]` |
+| `grant_types_supported` | `["authorization_code"]` |
+| `subject_types_supported` | `["pairwise"]` |
+| `id_token_signing_alg_values_supported` | `["ES256"]` |
+| `token_endpoint_auth_methods_supported` | Public apps use `none` (PKCE). Confidential apps (`client_secret_basic`) are not available in early access. |
+| `code_challenge_methods_supported` | `["S256"]` |
+| `scopes_supported` | `["openid", "profile", "email", "fluid"]` |
+| `claims_supported` | `iss`, `sub`, `aud`, `exp`, `iat`, `auth_time`, `nonce`, `name`, `email`, `email_verified`, `fluid_member_type`, `fluid_rep_id`, `fluid_company` |
+| `claims_parameter_supported` | `false` |
+| `request_parameter_supported` | `false` |
+| `request_uri_parameter_supported` | `false` |
+
+Discovery does not advertise `refresh_token`, `end_session_endpoint`, or `revocation_endpoint` in early access.
+
+### Authorization request parameters
+
+| Parameter | Required | Value |
+| --- | --- | --- |
+| `response_type` | Yes | `code` |
+| `client_id` | Yes | Your app's client ID (`fca_...`). |
+| `redirect_uri` | Yes | One of the app's registered redirect URIs, matched byte for byte. |
+| `scope` | Yes | Space-separated list that must include `openid` (recommended: `openid profile email fluid`). |
+| `state` | Yes | Opaque CSRF token generated per request. Missing `state` returns HTTP `400`. |
+| `code_challenge` | Yes | Base64url-encoded SHA-256 hash of your PKCE `code_verifier`. |
+| `code_challenge_method` | Yes | `S256` only. `plain` returns HTTP `400`. |
+| `nonce` | No | Up to 255 printable ASCII characters, echoed verbatim in the ID token. |
+| `prompt` | No | `none` for silent renewal without UI; `login` to force interactive sign-in. |
+| `login_kind` | No | `shopper` to request customer sign-in on a `both` app. Refused on `reps` apps. |
+
+`login_hint` is always ignored for company apps. Each app is bound to one company at registration, so do not send an `org` query parameter; if an `org` value is sent and does not match the app's company UUID, `/authorize` redirects with `invalid_request`.
+
+## Scopes and claims
+
+Claims are released according to the scopes requested and granted:
+
+| Scope | Required | Claims returned |
+| --- | --- | --- |
+| `openid` | Yes | Core OIDC claims (`iss`, `sub`, `aud`, `iat`, `exp`, `auth_time`, and `nonce` if sent) in the ID token; `sub` in `/userinfo`. |
+| `profile` | No | `name` |
+| `email` | No | `email`, `email_verified` |
+| `fluid` | No | `fluid_member_type`, `fluid_rep_id` (reps only), `fluid_company` |
+
+### Claim definitions
+
+Optional claims (`nonce`, `name`, and `fluid_rep_id` for customers) are **omitted** when absent rather than returned as `null` or `""`. ID tokens never include `sid`.
+
+| Claim | Type | Returned in | Description |
+| --- | --- | --- | --- |
+| `iss` | `string` (URI) | ID token | Your company's issuer URL (`https://identity.fluid.app/c/<company-slug>`). |
+| `sub` | `string` (UUIDv4) | ID token, Userinfo | Pairwise lowercase UUIDv4 for this person at your company. Identical across all of your company's apps, different at every other company, and never a global Fluid ID. |
+| `aud` | `string` | ID token | Your app's `client_id` (always a single string, never an array). |
+| `iat` | `integer` | ID token | Unix timestamp when the token was issued. |
+| `exp` | `integer` | ID token | Unix timestamp when the token expires (`iat` plus the access token lifetime). |
+| `auth_time` | `integer` | ID token | Unix timestamp of the session's last interactive authentication. |
+| `nonce` | `string` | ID token | Echoed verbatim from the authorization request. Omitted when not sent. |
+| `name` | `string` | ID token, Userinfo | The person's name at your company. Requires `profile`. Omitted if blank. |
+| `email` | `string` | ID token, Userinfo | The person's account email address. Requires `email`. |
+| `email_verified` | `boolean` | ID token, Userinfo | Whether the current session proved ownership of `email`. Requires `email`. See [`email_verified` rules](#email_verified-rules). |
+| `fluid_member_type` | `string` | ID token, Userinfo | `"rep"` or `"customer"`. Requires `fluid`. |
+| `fluid_rep_id` | `string` (UUID) | ID token, Userinfo | The rep's member ID at your company. Requires `fluid`. Present only when `fluid_member_type` is `"rep"`. |
+| `fluid_company` | `object` | ID token, Userinfo | `{ "id": "<company-uuid>", "name": "<company-name>" }`. Requires `fluid`. |
+
+#### Example ID token payload
+
+```json
+{
+  "iss": "https://identity.fluid.app/c/<company-slug>",
+  "aud": "fca_01J9X7M4K2P8Q6R3S5T1V2W4Y6",
+  "sub": "6b4e9c32-8f1a-4d7e-9b2c-1a3f5e7d8c90",
+  "iat": 1796270400,
+  "exp": 1796271000,
+  "auth_time": 1796269800,
+  "nonce": "n-0S6_WzA2Mj",
+  "name": "Maya Chen",
+  "email": "maya.chen@example.com",
+  "email_verified": true,
+  "fluid_member_type": "rep",
+  "fluid_rep_id": "0193a8f2-7c41-7e2b-9a14-5c8d2e1f3a4b",
+  "fluid_company": {
+    "id": "0192b4c1-1a2b-7c3d-8e4f-5a6b7c8d9e0f",
+    "name": "Northwind Wellness"
+  }
+}
+```
+
+#### Example `/userinfo` response
+
+```json
+{
+  "sub": "6b4e9c32-8f1a-4d7e-9b2c-1a3f5e7d8c90",
+  "name": "Maya Chen",
+  "email": "maya.chen@example.com",
+  "email_verified": true,
+  "fluid_member_type": "rep",
+  "fluid_rep_id": "0193a8f2-7c41-7e2b-9a14-5c8d2e1f3a4b",
+  "fluid_company": {
+    "id": "0192b4c1-1a2b-7c3d-8e4f-5a6b7c8d9e0f",
+    "name": "Northwind Wellness"
+  }
+}
+```
+
+### `email_verified` rules
+
+`email_verified` is `true` only when the current sign-in session proved ownership of the exact email address returned in `email` with an emailed one-time code **and** the account's email address has not changed since that sign-in.
+
+`email_verified` is `false` when:
+
+- The session was opened with a method that did not prove the email address (such as a password, passkey, Google sign-in, or SMS code).
+- A customer signed in with an emailed code sent to a member email address that differs from their account email.
+- The account's email address changed after the session signed in.
+
+Do not automatically link an incoming sign-in to an existing local account by email when `email_verified` is `false`.
+
+## Token lifetimes and silent renewal
+
+| Token or grant | Behavior in early access |
+| --- | --- |
+| Access token | Valid for **10 minutes** (`expires_in: 600` by default). Audience is `company-app` — accepted only by `/userinfo`, refused by the Fluid API, introspection, and token exchange. |
+| ID token | Signed with `ES256`. `exp` matches the access token lifetime (**10 minutes**). |
+| Refresh token | Not issued in early access. Sending `grant_type=refresh_token` returns `400 unauthorized_client`. Rotating refresh tokens are planned after early access. |
+
+### Renewing with `prompt=none`
+
+A 10-minute token lifetime does not mean people have to re-enter their credentials every 10 minutes:
+
+1. Cap your app's own session cookie to no longer than the token response's `expires_in` (**10 minutes at most**).
+2. When the app session expires, send the browser through a full-page redirect to `https://identity.fluid.app/c/<company-slug>/authorize` with `prompt=none` and fresh PKCE, `state`, and `nonce` values.
+3. While the person's Fluid session is still active and valid for your company, Fluid redirects immediately to your `redirect_uri` with a new `code` and no sign-in screen.
+4. If the person signed out of Fluid, their Fluid session expired, or their membership ended, Fluid redirects to your `redirect_uri` with `error=login_required`. Treat the person as signed out.
+
+## Sign-out behavior
+
+<Warning>
+  **Current sign-out limitation:** Early access does not include `end_session_endpoint`, front-channel logout, or back-channel logout notifications. Keep your app's session cookie capped at `expires_in` (10 minutes at most) so a Fluid sign-out ends your app's session at the next `prompt=none` renewal.
+</Warning>
+
+- **Signing out of your app** clears your app's own session cookie. It does not end the person's Fluid session.
+- **Signing out of Fluid (or deactivating a member)** ends their Fluid session immediately. Any call to `/userinfo` with an access token from that session immediately returns `401 invalid_token`.
+- **The sign-out window:** If your app checks only its own session cookie between requests, that session can remain valid after a Fluid sign-out until your app next calls `/userinfo` or renews at `prompt=none`. Capping your app session at `expires_in` bounds this window to **10 minutes at most**.
+- **Planned:** `end_session_endpoint` and sign-out notifications to apps are planned before outside (non-company-owned) apps are supported.
+
+## Errors
+
+### Discovery errors
+
+| HTTP status | Meaning | What to do |
+| --- | --- | --- |
+| `404` | Unknown `<company-slug>`, wrong letter case, or Company Sign-In is not enabled for the company. | Check the issuer URL and confirm Company Sign-In is enabled for your company. |
+| `503` | Temporary provider outage. | Retry shortly. Do not cache failed discovery responses. |
+
+### Authorization endpoint errors
+
+When `client_id` or `redirect_uri` cannot be verified, or when required request security parameters are missing, Fluid returns a direct HTTP `400` page and **never redirects**:
+
+- Unknown or revoked `client_id`
+- Company Sign-In disabled for the app's company
+- Unregistered or mismatched `redirect_uri`
+- Missing `state`
+- Missing `code_challenge` or unsupported `code_challenge_method` (anything other than `S256`)
+
+Once `client_id` and `redirect_uri` are verified, errors redirect to `redirect_uri?error=<code>&error_description=...&state=<state>`:
+
+| `error` | Meaning | What to do |
+| --- | --- | --- |
+| `login_required` | Returned on `prompt=none` when there is no active Fluid session that can reach your company (signed out, signed in only at another company, legacy-bridged session requiring a fresh sign-in, or session past the company's maximum duration). | Treat the person as signed out, or start an interactive sign-in without `prompt=none`. |
+| `invalid_scope` | `scope` did not include `openid`. | Include `openid` in your `scope` parameter. |
+| `invalid_request` | Invalid `nonce` (over 255 bytes or non-printable ASCII), `login_kind=shopper` sent to a `reps`-only app, or mismatched `org` parameter. | Fix the authorization request parameters. |
+| `temporarily_unavailable` | Customer sign-in is not yet enabled for your company (on a `customers` app or a `login_kind=shopper` request on a `both` app), or a temporary provider outage. | Show a temporary unavailability message and let the person try again later. |
+| `server_error` | Unexpected provider error. | Let the person retry sign-in. |
+
+### Token endpoint errors
+
+| HTTP status | `error` | Code consumed? | Meaning and action |
+| --- | --- | --- | --- |
+| `400` | `invalid_grant` | Yes | The authorization code is expired, already used, mismatched (`redirect_uri`, `client_id`, or `code_verifier`), or the person is not permitted for this app (not an active member of the app's `sign_in_audience`, revoked session, or legacy-bridged session). Do not retry the same code; show an error or prompt sign-in again. |
+| `400` | `unauthorized_client` | — | Unsupported `grant_type` (for example, `refresh_token`, which is not enabled in early access). |
+| `401` | `invalid_client` | No | Unknown or revoked client, or Company Sign-In is disabled for the company. |
+| `503` | `temporarily_unavailable` | **No** | Temporary error reading membership claims or session state. The code is still valid; retry briefly before failing. |
+| `500` | `server_error` | — | Token signing or internal error. |
+
+### Userinfo endpoint errors
+
+| HTTP status | `error` | Meaning | What to do |
+| --- | --- | --- | --- |
+| `401` | `invalid_token` | Access token is missing, malformed, expired, or revoked; the Fluid session ended; the app was revoked; Company Sign-In was turned off; or the person is no longer an active member of the app's audience. Includes a `WWW-Authenticate` header. | Clear the app session or attempt silent renewal with `prompt=none`. |
+| `503` | `temporarily_unavailable` | Temporary upstream error reading live claims or session state. | Retry before signing the user out. |
+
+### App registration API errors
+
+| HTTP status | Error code | Meaning |
+| --- | --- | --- |
+| `401` | — | Missing or invalid Bearer token. |
+| `403` | — | Missing `developer.view` / `developer.update` permission, or a machine credential (company, partner, public, or droplet token) was used instead of a signed-in company admin token. |
+| `404` | `client_not_found` or `Not found` | Company Sign-In is not enabled for your company, or the `client_id` does not belong to your company. |
+| `409` | `issuer_slug_taken` | Another company already owns the requested `issuer_slug`. |
+| `422` | `issuer_slug_fixed` | Your company already has an issuer slug; omit `issuer_slug` or pass the existing slug. |
+| `422` | `issuer_slug_invalid` | `issuer_slug` is not a valid 1–63 character lowercase DNS label. |
+| `422` | `confidential_apps_unavailable` | `client_type: "confidential"` is not supported in early access; register a `public` app. |
+| `422` | `cursor_invalid` / `client_refused` | Invalid `page[cursor]` or invalid app fields (such as redirect URI validation failures). |
+| `503` | `client_service_unavailable` | Identity service temporarily unavailable; retry shortly. |
