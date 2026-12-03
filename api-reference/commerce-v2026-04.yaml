@@ -443,6 +443,68 @@ components:
             country_code:
               type: string
               description: ISO country code of the new ship-to country.
+    ChangeShippingMethodOperation:
+      type: object
+      additionalProperties: false
+      required:
+      - type
+      - shipping_method_id
+      properties:
+        type:
+          type: string
+          enum:
+          - change_shipping_method
+          description: Operation discriminator. Admin credential with
+            `admin-order-editing` on only; any other caller gets the HTTP 400
+            an unknown operation type gets. With `order-edit-shipping-method`
+            off for the company it answers HTTP 422
+            `shipping_method_edit_disabled`. Must be the only operation in
+            the request (HTTP 400 otherwise).
+        shipping_method_id:
+          type: string
+          description: The `id` of a method listed by GET
+            `/api/v202604/orders/{order_id}/edits/shipping-methods`. A method
+            the order's ship-to and items are not offered answers HTTP 422
+            `shipping_method_unavailable`. Shipping and tax are re-quoted at
+            the new method's price and the difference is settled on the
+            original payment.
+    OrderEditShippingMethodsResponse:
+      type: object
+      required:
+      - shipping_methods
+      - status
+      - meta
+      properties:
+        shipping_methods:
+          type: array
+          items:
+            type: object
+            required:
+            - id
+            - title
+            - price
+            - current
+            properties:
+              id:
+                type: string
+              title:
+                type: string
+              price:
+                type: string
+                description: What the method charges for this order, before
+                  any free-shipping waiver.
+              delivery_time_estimate:
+                type:
+                - string
+                - 'null'
+              current:
+                type: boolean
+                description: True for the method the order has now.
+        status:
+          type: integer
+          description: HTTP status code, repeated in the body.
+        meta:
+          "$ref": "#/components/schemas/Meta"
     OrderEditRequest:
       type: object
       additionalProperties: false
@@ -504,6 +566,7 @@ components:
             - "$ref": "#/components/schemas/ModifyItemQuantityOperation"
             - "$ref": "#/components/schemas/AddAdjustmentOperation"
             - "$ref": "#/components/schemas/ChangeShipToOperation"
+            - "$ref": "#/components/schemas/ChangeShippingMethodOperation"
             discriminator:
               propertyName: type
               mapping:
@@ -512,6 +575,7 @@ components:
                 modify_item_quantity: "#/components/schemas/ModifyItemQuantityOperation"
                 add_adjustment: "#/components/schemas/AddAdjustmentOperation"
                 change_ship_to: "#/components/schemas/ChangeShipToOperation"
+                change_shipping_method: "#/components/schemas/ChangeShippingMethodOperation"
     Adjustment:
       type: object
       description: A general-purpose order adjustment persisted by an
@@ -1278,6 +1342,7 @@ components:
                 - adjustment_added
                 - ship_to_changed
                 - contact_changed
+                - shipping_method_changed
               description:
                 type:
                 - string
@@ -1463,6 +1528,43 @@ components:
               type: integer
             total_cents:
               type: integer
+        shipping_method_delta:
+          type: object
+          description: What a `change_shipping_method` operation would move,
+            in minor units (after minus before). Present only when the edit
+            has a `change_shipping_method` operation. The charge or refund is
+            in `settlement`.
+          required:
+          - tax_cents
+          - shipping_cents
+          - total_cents
+          properties:
+            tax_cents:
+              type: integer
+            shipping_cents:
+              type: integer
+            total_cents:
+              type: integer
+        discount_not_carried:
+          type: array
+          description: Present only when an inserted line was priced with the
+            carry-order-discount behavior on and the order's discount did not
+            carry to it. `reason` is `none` (the order has no percentage
+            discount) or `mixed_rates` (its subscription lines do not share one
+            single percentage discount).
+          items:
+            type: object
+            required:
+            - variant_id
+            - reason
+            properties:
+              variant_id:
+                type: string
+              reason:
+                type: string
+                enum:
+                - none
+                - mixed_rates
         dry_run:
           type: boolean
           const: true
@@ -2162,11 +2264,12 @@ paths:
         (admin, droplet or system) stores the order's state before and after it.
         The `order_edited` webhook payload then carries `order_edit`, beside
         `order`: `{ id, revision, before, after, changed }`. `before` and `after` are
-        `{ currency_code, totals, lines, contact, ship_to }`: `contact` holds
+        `{ currency_code, totals, lines, contact, ship_to, shipping_method }`: `shipping_method` is
+        the order's `{ id, title, price }` method (null when none), `contact` holds
         `first_name`, `last_name`, `email` and `phone`, `ship_to` is the order's
         shipping address snapshot (null when none), and `changed` lists which
-        of `lines`, `contact` and `ship_to` differ between `before` and `after`.
-        Snapshots stored before this change lack `contact` and `ship_to`, and
+        of `lines`, `contact`, `ship_to` and `shipping_method` differ between `before` and `after`.
+        Snapshots stored before this change lack `contact`, `ship_to` and `shipping_method`, and
         `changed` then never lists them. `totals` holds `amount_cents`,
         `subtotal_cents`, `tax_cents`, `shipping_cents`, `discount_cents`,
         `current_amount_cents`, `current_subtotal_cents`, `current_tax_cents`,
@@ -2316,6 +2419,55 @@ paths:
           "$ref": "#/components/responses/OrderEditUnprocessableEntity"
         '503':
           "$ref": "#/components/responses/ServiceUnavailable"
+  "/api/v202604/orders/{order_id}/edits/shipping-methods":
+    get:
+      operationId: commerce_v2026_04_list_order_edit_shipping_methods
+      summary: List the shipping methods an order may be moved to
+      description: |
+        Returns the methods the order's current ship-to and items are offered,
+        each with the price it would charge, and which one the order has now.
+        Admin credentials only, with `admin-order-editing` and
+        `order-edit-shipping-method` on for the order's company; anything
+        else, or another company's order, answers 404.
+      tags:
+      - order_edits
+      security:
+      - bearer_auth: []
+      x-fluid-audience: company
+      parameters:
+      - "$ref": "#/components/parameters/OrderId"
+      responses:
+        '200':
+          description: The offered shipping methods.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/OrderEditShippingMethodsResponse"
+              examples:
+                offered:
+                  summary: Two methods, the order is on Standard
+                  value:
+                    shipping_methods:
+                    - id: std
+                      title: Standard
+                      price: '5.99'
+                      delivery_time_estimate: 3-5 business days
+                      current: true
+                    - id: exp
+                      title: Expedited
+                      price: '15.00'
+                      delivery_time_estimate:
+                      current: false
+                    status: 200
+                    meta:
+                      request_id: 7d3e6a52-4c1b-4a39-9a54-0f3c1d5b8e21
+                      timestamp: '2026-12-01T12:00:00Z'
+        '401':
+          "$ref": "#/components/responses/Unauthorized"
+        '403':
+          "$ref": "#/components/responses/Forbidden"
+        '404':
+          "$ref": "#/components/responses/NotFound"
   "/api/v202604/orders/{order_id}/edits/preview":
     post:
       operationId: commerce_v2026_04_preview_order_edit
