@@ -1309,6 +1309,7 @@ components:
       - parent_changed
       - created_at
       - created_by
+      - database
       properties:
         slug:
           type: string
@@ -1342,7 +1343,7 @@ components:
           - string
           - 'null'
           format: uri
-          description: The branch site's absolute public address, `https://<storefront>/sites/<branch handle>`. A branch is private, so it opens only for its owner and company admins, and for the site's editors while SITE_STAGING is on for the company. Null when the company's storefront serves no member sites.
+          description: The branch site's absolute public address, `https://<storefront>/sites/<branch handle>`. A branch is private, so it opens only for its owner and company admins, and for the site's editors while SITE_STAGING or SITE_BRANCHES is on for the company. Null when the company's storefront serves no member sites.
         parent_changed:
           type: boolean
           description: Whether the parent's published content is no longer what the branch started from. False when the branch is made, true once the parent publishes a change.
@@ -1376,6 +1377,58 @@ components:
               - 'null'
               description: The creator's display name.
           description: Who made the branch, the member or the user recorded as its creator, as `{ type, id, name }`. `type` is `member` or `user`, `id` is their public id and `name` their display name, which is null when they have none. Null when no creator is recorded, the person who made the branch was deleted, or the caller may not see them, as a site's `creator` is hidden, so a member creator needs `members.view` and an admin creator `company_admins.view`, in a droplet's attached role too, and Fluid staff acting in the company are never shown. An admin or an editor who branches a member's site is the creator, as the branch is the owner's.
+        database:
+          type: object
+          additionalProperties: false
+          required:
+          - reset
+          - live_data_fallback
+          - copy_live_data_confirmation
+          description: The state of the branch's database, for a client to show. A reset or a copy of live's rows is finished by a background sweep that runs every 15 minutes, after a wait of about a minute, so it can take a quarter of an hour or more, and a copy of live's rows can take up to ten minutes more.
+          properties:
+            reset:
+              type:
+              - object
+              - 'null'
+              additionalProperties: false
+              required:
+              - kind
+              - requested_at
+              description: A reset of the branch's database that the sweep has not finished, or null. While it is set, publishing to the branch answers `copy_in_progress`.
+              properties:
+                kind:
+                  type: string
+                  enum:
+                  - tables_only
+                  - live_data
+                  description: "`tables_only` is a reset to live's tables and none of its rows. `live_data` also copies live's current rows, and falls back to `tables_only` when it cannot (see `live_data_fallback`)."
+                requested_at:
+                  type: string
+                  format: date-time
+                  description: When the reset was requested.
+            live_data_fallback:
+              type:
+              - object
+              - 'null'
+              additionalProperties: false
+              required:
+              - reason
+              - message
+              description: Why the last requested copy of live's rows ended as a reset to live's tables only, or null. It stays until the next reset is requested.
+              properties:
+                reason:
+                  type: string
+                  enum:
+                  - live_data_too_large
+                  - copy_overran
+                  - copy_failed
+                  description: "`live_data_too_large` is live's database growing past the size whose rows can be copied while the request waited, `copy_overran` is the copy taking longer than the time allowed, and `copy_failed` is the copy failing twice."
+                message:
+                  type: string
+                  description: A sentence for a person.
+            copy_live_data_confirmation:
+              type: string
+              description: "The text to show a person, and have them confirm, before the request to copy live's rows (`copy_live_data: true`) is sent. It says that anyone with Can edit on the site can open the branch and may see the copied rows."
     MemberSiteBundleFile:
       type: object
       description: One file of a bundle. The blob is stored once, by its SHA-256.
@@ -2278,6 +2331,10 @@ components:
           type: string
           format: uuid
           description: The bundle the site must still serve for the rollback to go ahead, as an undo of a promote names the promote's `bundle_id`. The check is made again under the lock that moves the pointer. When the site serves neither this bundle nor the one being made current, the rollback is refused with 409 (`live_changed`) and changes nothing. A bundle that is already current answers 200 whatever is named. Omit it to roll back whatever the site serves. Honoured only where Fluid has released site branches to the company; elsewhere it is ignored, a malformed value included.
+        confirm_schema_rollback:
+          type: string
+          format: uuid
+          description: The `details.schema_apply_id` of a `422` `schema_rollback_unconfirmed` answer, sent after the admin saw its `details.steps` and agreed to them. It confirms that the undo may put the site's database back as those steps say, and is read with `expected_current_bundle_id`. An id that is not the one the undo asks for is not a confirmation. Honoured only where Fluid has released site branches to the company; elsewhere it is ignored.
     MemberSiteBundleCurrent:
       type: object
       description: The site's current version after a publish, and its public address.
@@ -3423,10 +3480,10 @@ components:
           description: The site's branches.
         staging_enabled:
           type: boolean
-          description: Whether shared staging (SITE_STAGING) is released for the company. While it is false, promoting a branch and reading its base answer 404.
+          description: Whether shared staging (SITE_STAGING or SITE_BRANCHES) is released for the company. While it is false, promoting a branch and reading its base answer 404.
         branch_limit:
           type: integer
-          description: How many branches a site of the company may hold, 5 while the company has `SITE_BRANCHES` and `SITE_STAGING` on, else 1. A site at this many answers 409 `branch_limit` to a create.
+          description: How many branches a site of the company may hold, 15 while the company has `SITE_BRANCHES` on, else 1. A site at this many answers 409 `branch_limit` to a create.
         status:
           type: integer
           description: The HTTP status.
@@ -3456,8 +3513,13 @@ components:
       additionalProperties: false
     MemberSiteBranchDatabaseResetBody:
       type: object
-      description: The body of a database reset takes no field. The branch is named by the path, and its database is reset to a fresh tables-only copy of the live site's.
+      description: The body of a database reset. The branch is named by the path, and its database is reset to a fresh tables-only copy of the live site's, unless `copy_live_data` is true. Any other field is refused.
       additionalProperties: false
+      properties:
+        copy_live_data:
+          type: boolean
+          description: |
+            When true, the reset also copies the live site's current rows into the branch, and replaces the rows the branch has. It needs `member_site_data.view` besides the reset's own permission, because the admin moves live's rows, and it is refused with 403 without it. Show the person `database.copy_live_data_confirmation` of the branch before sending it. A copied row can be read by anyone who can publish to the branch, which includes everyone with Can edit on the site. Omit it, or send false, for a reset to live's tables and none of its rows. A live database over 100,000 rows or 256 MiB (by its cached usage) is refused with 422 `live_data_too_large`.
     MemberSiteBranchSchemaCheckBody:
       type: object
       description: The body of a schema check, sent unwrapped. `schema` is the folder's `db/schema.json`, which the check validates against the bundle's schema rules. Any other field is refused.
@@ -6023,7 +6085,7 @@ paths:
       operationId: companyMemberSiteBranchesList
       x-fluid-audience: company
       summary: List a site's branches
-      description: The branches of one site, company-owned or member-owned, `staging` first and then the oldest. A site holds at most five branches, or one while the company does not have `SITE_BRANCHES` and `SITE_STAGING` on, so the list is not paged. A credential with no user, such as a company API token, can read. Needs `application_themes.view`. Once member sites are enabled, a droplet installation token and an OAuth client token are refused with 403 whatever their scopes; while they are not, one with the scope the route needs gets 404 first.
+      description: The branches of one site, company-owned or member-owned, `staging` first and then the oldest. A site holds at most fifteen branches, or one while the company does not have `SITE_BRANCHES` on, so the list is not paged. A credential with no user, such as a company API token, can read. Needs `application_themes.view`. Once member sites are enabled, a droplet installation token and an OAuth client token are refused with 403 whatever their scopes; while they are not, one with the scope the route needs gets 404 first.
       tags:
       - member-site-branches
       parameters:
@@ -6051,8 +6113,12 @@ paths:
                     type: member
                     id: 019a1b2c-3d4e-7f5a-8b6c-7d8e9f0a1b2c
                     name: Riley Kim
+                  database:
+                    reset: null
+                    live_data_fallback: null
+                    copy_live_data_confirmation: This copies live's current rows into this branch and replaces the rows it has. Anyone with Can edit on this site can open the branch and may be able to see the copied rows.
                 staging_enabled: true
-                branch_limit: 5
+                branch_limit: 15
                 status: 200
                 meta:
                   request_uuid: 3b8f1d27-6c4e-4a91-8e5d-2f7c9a1b0e64
@@ -6076,7 +6142,7 @@ paths:
       description: |
         For an older Liquid site, makes a branch of a published site: a second site, owned as its parent is, cloned from the parent's published layouts, sections, snippets, pages, settings, text assets and menus, and published at once, so its `frame_path` renders what the parent renders. Nothing the parent holds in draft is copied, and the parent is never changed. The branch is private and cannot be shared or made public, and it is left out of the site list. It has no Git repository.
 
-        A member's site is branched by a company admin who holds a kept admin row as its owner would: the branch is the owner's, counts against the owner's site limit unless the company has `SITE_BRANCHES` on, and records the admin as its creator. It is refused with 404 to a root admin who holds none, when its owner was discarded and while the site is locked. A draft site, a taken-down site and a branch cannot be branched, and a site holding a binary asset cannot be branched. A site holds one branch, or up to five while the company has `SITE_BRANCHES` and `SITE_STAGING` on; at the limit, delete a branch to make another. The slug `main` is reserved, and with `SITE_BRANCHES` on so are `live`, `production` and `master`. Needs `application_themes.update` and a signed-in admin. The body is optional.
+        A member's site is branched by a company admin who holds a kept admin row as its owner would: the branch is the owner's, counts against the owner's site limit unless the company has `SITE_BRANCHES` on, and records the admin as its creator. It is refused with 404 to a root admin who holds none, when its owner was discarded and while the site is locked. A draft site, a taken-down site and a branch cannot be branched, and a site holding a binary asset cannot be branched. A site holds one branch, or up to fifteen while the company has `SITE_BRANCHES` on; at the limit, delete a branch to make another. The slug `main` is reserved, and with `SITE_BRANCHES` on so are `live`, `production` and `master`. Needs `application_themes.update` and a signed-in admin. The body is optional.
 
         For a gateway-served V1 parent, the branch is made with an independent prepared bundle and, while branches are released to the company (the `SITE_BRANCHES` company flag), is ready when the request answers. Before it responds, the branch's database is given the parent's tables and indexes (no rows, because a branch's rows are its own, written by using the branch), the files are copied and the branch is published, so the answer's status is published. Only a gateway failure or timeout in that request leaves the branch a private draft; the background sweep then copies what is left and the normal bundle publisher makes it current, and until then the branch's status is draft. If the parent's schema advances incompatibly during copying, the captured bundle is refused and remains unserved; inspect its failed bundle before rebuilding. V1 branches are edited and published through app bundles rather than older Liquid files.
       tags:
@@ -6115,6 +6181,10 @@ paths:
                     type: member
                     id: 019a1b2c-3d4e-7f5a-8b6c-7d8e9f0a1b2c
                     name: Riley Kim
+                  database:
+                    reset: null
+                    live_data_fallback: null
+                    copy_live_data_confirmation: This copies live's current rows into this branch and replaces the rows it has. Anyone with Can edit on this site can open the branch and may be able to see the copied rows.
                 status: 201
                 meta:
                   request_uuid: 3b8f1d27-6c4e-4a91-8e5d-2f7c9a1b0e64
@@ -6541,7 +6611,9 @@ paths:
 
         After the site points at the bundle, a site that is not a branch, of a company that has site branches released, has its repository follow the rollback, so the undone change does not come back through Git: when the repository's default branch (`main`) is still at the commit of the version that was replaced, Fluid adds one commit on top of it whose files are the restored version's source, never forced. `source_restore` says what happened. A GitHub failure never fails the rollback; the restore is tried again in the background. A resent rollback to the bundle that is already current answers the outcome recorded for it.
 
-        Making the site's current bundle current again is safe: it answers the same `200`, with no change, so a request whose answer was lost can be sent again, with `expected_current_bundle_id` or without it. A bundle that is uploading or failed was never published and is refused with `422` (`not_published`). A published bundle that is older than the site's 25 newest published versions and is not its current one is refused with `422` (`not_retained`), because the daily clean-up deletes the files of older versions. A rollback never changes the site's database, so a bundle whose manifest has a database `schema` is made current only when the site's active database still serves its code: it holds exactly that schema, or got there from it only by additions (a table, an optional column, an index or a search index), which the sites gateway's schema planner decides. Otherwise it is refused with `422` (`no_database` when the site has no active database, `schema_changed` when the database changed in a way the bundle's code cannot run on). A site that was taken down is refused with `422` (`taken_down`): a rollback never lifts a take-down.
+        An undo that has to put the database back, where the promote renamed a table or column, made a column required, added a unique set, or dropped or retyped data that Fluid saved, is confirmed first. Send `expected_current_bundle_id` as above. Where the latest change to the site's database is that promote's, the request answers `422` (`schema_rollback_unconfirmed`) with `details.schema_apply_id`, `details.steps` (what going back changes, newest change first) and `details.data_lost` (`none`, or what the newer rows lose: the rows added since the promote get no value in a restored column, a retyped column gives the rows that existed their saved values back and converts the rest, and the values that cannot be converted are counted by column, never shown), and changes nothing. When the undo would leave values empty, `details.schema_apply_id` is not the apply log's id but one that also names those values: a value written after the person looked, even in the milliseconds before the change, makes the request answer `schema_rollback_unconfirmed` again with a new id and changes nothing. Show the steps to the admin and, after they say yes, send the same request with `confirm_schema_rollback` set to `details.schema_apply_id`. Fluid then puts the database back in one transaction, and moves the site to the bundle only after that. If the move then fails or runs out of time (`busy`, `502` or a timeout), the database stays put back and the site still serves the version it served; send the same request again and it only moves the site. The tables, columns, indexes and search the promote added stay. Promoting the same change again runs the renames and rules again. A promote that dropped a column or table or retyped a column is undone from the data Fluid saved when it ran: the column comes back optional, filled by row, and the table comes back with its rows. One with no saved data (it ran before saving, a branch's database copy or an archive restore has none), or whose restore is too big for one database call (`details.reason` `restore_too_big`), is refused `schema_changed`, with `details.step` naming the step. The saved data is dropped once the undo is done, and when the promote's version is no longer one of the 25 newest. This is read only where Fluid has released site branches to the company; elsewhere the field is ignored and such an undo is refused `schema_changed`. If the database change runs out of time, the answer is `409` (`rollback_incomplete`); send the same request again, and Fluid asks the database what it holds and finishes.
+
+        Making the site's current bundle current again is safe: it answers the same `200`, with no change, so a request whose answer was lost can be sent again, with `expected_current_bundle_id` or without it. A bundle that is uploading or failed was never published and is refused with `422` (`not_published`). A published bundle that is older than the site's 25 newest published versions and is not its current one is refused with `422` (`not_retained`), because the daily clean-up deletes the files of older versions. A rollback changes the site's database only to undo the renames and rules of the promote it replaces, as set out in the next paragraph. Otherwise a bundle whose manifest has a database `schema` is made current only when the site's active database still serves its code: it holds exactly that schema, or got there from it only by additions (a table, an optional column, an index or a search index), which the sites gateway's schema planner decides. Otherwise it is refused with `422` (`no_database` when the site has no active database, `schema_changed` when the database changed in a way the bundle's code cannot run on). A site that was taken down is refused with `422` (`taken_down`): a rollback never lifts a take-down.
 
         Needs `application_themes.update` and a signed-in admin. A member's site is served to a company admin who holds a kept admin row, and refused with 404 to a root admin who holds none. It answers 404 for every caller that passes those checks until the sites gateway is released to the company, and for a bundle that is not the site's. An OAuth client token is refused with 403, and so is a droplet installation token unless its attached role holds the permission.
 
@@ -6602,7 +6674,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
         '422':
-          description: Nothing changed. The body breaks the contract (`expected_current_bundle_id` is not a bundle id), with the field's message in `details`; or `details.error` is `not_published` (the bundle is uploading or failed), `not_retained` (the bundle is older than the site's 25 newest published versions and is not its current one), `no_database` (the manifest has a `schema` and the site has no active database), `schema_changed` (the site's database changed since the bundle in more than additions, such as a table or column removed, renamed, retyped or made required, or a new required column or unique set, and a rollback never changes the database; publish the change wanted as a new version instead), `taken_down` (the site was taken down), `blobs_not_verified` (a server function's module is missing from storage, so its functions could not be deployed again; `details.function` names it) or `functions_not_available` (the bundle has server functions and the Fluid server that answered runs none, so they could not be deployed again; send the same request again).
+          description: Nothing changed. The body breaks the contract (`expected_current_bundle_id` is not a bundle id, or `confirm_schema_rollback` is not an id), with the field's message in `details`; or `details.error` is `not_published` (the bundle is uploading or failed), `not_retained` (the bundle is older than the site's 25 newest published versions and is not its current one), `no_database` (the manifest has a `schema` and the site has no active database), `schema_changed` (the site's database changed since the bundle in more than additions, such as a table or column removed, renamed, retyped or made required, or a new required column or unique set, and the promote it replaces cannot be undone in the database; `details.reason` says why, and `details.step` names the step of a promote that dropped or retyped data; publish the change wanted as a new version instead), `schema_rollback_unconfirmed` (the undo has to put the database back and was not confirmed, and `details.schema_apply_id`, `details.steps` and `details.data_lost` say what it changes; send the request again with `confirm_schema_rollback` set to the id), or another `details.error` of the database refusing the change, such as `unique_violation` (rows break a unique set the undo would add back), `taken_down` (the site was taken down), `blobs_not_verified` (a server function's module is missing from storage, so its functions could not be deployed again; `details.function` names it) or `functions_not_available` (the bundle has server functions and the Fluid server that answered runs none, so they could not be deployed again; send the same request again).
           content:
             application/json:
               schema:
@@ -6618,10 +6690,12 @@ paths:
                   timestamp: '2026-11-05T10:00:00Z'
         '409':
           description: |
-            Nothing changed. `details.error` is:
+            The site still serves the version it served, and the database is unchanged unless `details.error` is `rollback_incomplete` or the request is a resend of a confirmed undo whose database change was made. `details.error` is:
 
             - `busy`: the site's variables are being changed, or a bundle is being published, and the sites gateway was not asked. Send it again.
             - `live_changed`: the request named `expected_current_bundle_id` and the site serves neither that bundle nor the one being made current, so the rollback would remove the version that went live since. Publish the change you want as a new version instead; do not send it again.
+            - `rollback_incomplete`: the database change of a confirmed undo ran out of time and may have been made, so the site still serves the version it served. Send the same request again, with `confirm_schema_rollback`: Fluid asks the database what it holds and finishes. `details.schema_apply_id` names the change.
+            - `superseded` or `schema_change_pending`: another publish changed the site's database meanwhile, or its database change may have run; send the undo again, or the bundle `details.pendingBundle` names, as it says.
           content:
             application/json:
               schema:
@@ -6636,7 +6710,7 @@ paths:
                   request_uuid: 3b8f1d27-6c4e-4a91-8e5d-2f7c9a1b0e64
                   timestamp: '2026-11-05T10:00:00Z'
         '502':
-          description: The sites gateway could not deploy the bundle's server functions again, or could not compare the bundle's database schema with the one the site's database holds, because it was unreachable, refused, ran out of time or answered with something unexpected, or the rollback ran out of time waiting for the site after the deploy. `details.error` names which. The site still serves the version it served before; send the same rollback again.
+          description: The sites gateway could not deploy the bundle's server functions again, or could not compare the bundle's database schema with the one the site's database holds, because it was unreachable, refused, ran out of time or answered with something unexpected, or the rollback ran out of time waiting for the site after the deploy. `details.error` names which. The site still serves the version it served before; send the same rollback again. A confirmed undo's database change that was already made stays made, and the same request only moves the site.
           content:
             application/json:
               schema:
@@ -7707,6 +7781,10 @@ paths:
                     type: member
                     id: 019a1b2c-3d4e-7f5a-8b6c-7d8e9f0a1b2c
                     name: Riley Kim
+                  database:
+                    reset: null
+                    live_data_fallback: null
+                    copy_live_data_confirmation: This copies live's current rows into this branch and replaces the rows it has. Anyone with Can edit on this site can open the branch and may be able to see the copied rows.
                 status: 200
                 meta:
                   request_uuid: 3b8f1d27-6c4e-4a91-8e5d-2f7c9a1b0e64
@@ -7965,6 +8043,10 @@ paths:
                     type: member
                     id: 019a1b2c-3d4e-7f5a-8b6c-7d8e9f0a1b2c
                     name: Riley Kim
+                  database:
+                    reset: null
+                    live_data_fallback: null
+                    copy_live_data_confirmation: This copies live's current rows into this branch and replaces the rows it has. Anyone with Can edit on this site can open the branch and may be able to see the copied rows.
                 status: 200
                 meta:
                   request_uuid: 3b8f1d27-6c4e-4a91-8e5d-2f7c9a1b0e64
@@ -8009,13 +8091,15 @@ paths:
       x-fluid-audience: company
       summary: Give a site's branch a fresh copy of the live database
       description: |
-        Replaces the branch's database with a fresh copy of the live site's, made as a new branch's is. It has the live site's tables and indexes and no rows, the live site's applied migrations and the digests of those the live site applied itself. The branch's own rows are lost, which is the point, because a branch's rows are test data. The body is empty. The answer is the branch.
+        Replaces the branch's database with a fresh copy of the live site's, made as a new branch's is. It has the live site's tables and indexes and no rows, the live site's applied migrations and the digests of those the live site applied itself. The branch's own rows are lost, which is the point, because a branch's rows are test data. The body is empty, or holds `copy_live_data: true` to copy live's current rows too. The answer is the branch.
+
+        With `copy_live_data: true` the sweep copies live's rows into the branch after its tables, so the branch holds a copy of live's data as it is when the copy runs. A copy is limited to a live database of 100,000 rows and 256 MiB, by its cached usage, so that it finishes well inside the ten minutes the gateway allows it, and the sweep starts one at a time. A copy that fails once is tried again by the next run, and one that overruns, fails twice or meets a live database that has since grown past the limit ends as a reset to live's tables only: the branch's `database.live_data_fallback` says why. A copied row can be read by anyone who can publish a schema or a function to the branch, which includes everyone with Can edit on the site; show `database.copy_live_data_confirmation` and have the person confirm it before sending the request.
 
         Use it for a branch whose database was copied before migration digests were recorded. Such a database cannot tell which migrations it applied itself, and a reset gives it a fresh copy that can. A branch made after digests were recorded has no need of it.
 
-        The request only fences the branch's database, so nothing serves from it from then on, and answers `202`. The sites gateway can keep allowing queries to the old database for a short time, and a request it admitted can run for a few seconds after that, and what they serve is usage to be billed, so the background sweep finishes the reset after that time (65 seconds). It measures the usage the old database has not been billed for, destroys it, takes a new one from the gateway and copies the live tables into it. Until then publishing to the branch answers `copy_in_progress`. A request for a reset that is already in flight answers `202` again, and one left unfinished for an hour is started again by the next request.
+        The request only fences the branch's database, so nothing serves from it from then on, and answers `202`. The sites gateway can keep allowing queries to the old database for a short time, and a request it admitted can run for a few seconds after that, and what they serve is usage to be billed, so the background sweep finishes the reset after that time (65 seconds). It measures the usage the old database has not been billed for, destroys it, takes a new one from the gateway and copies the live tables into it. Until then publishing to the branch answers `copy_in_progress`. A request for a reset that is already in flight answers `202` again when it asks for the same mode, and `409` `reset_mode_conflict` when it asks for the other (with or without live's rows). One left unfinished for an hour is started again by the next request. The branch's `database.reset` shows a reset that is pending, with its `kind` and when it was requested.
 
-        Needs `application_themes.update` and a signed-in admin who may edit the branch's drafts. It answers `404` until branches are released to the company (the `SITE_BRANCHES` company flag). Staging need not be released. A droplet installation token and an OAuth client token are refused with 403.
+        Needs `application_themes.update` and a signed-in admin who may edit the branch's drafts, and `member_site_data.view` for `copy_live_data`. It answers `404` until branches are released to the company (the `SITE_BRANCHES` company flag). Staging need not be released. A droplet installation token and an OAuth client token are refused with 403.
       tags:
       - member-site-branches
       parameters:
@@ -8051,6 +8135,12 @@ paths:
                     type: member
                     id: 019a1b2c-3d4e-7f5a-8b6c-7d8e9f0a1b2c
                     name: Riley Kim
+                  database:
+                    reset:
+                      kind: live_data
+                      requested_at: '2026-11-13T10:00:00.000000Z'
+                    live_data_fallback: null
+                    copy_live_data_confirmation: This copies live's current rows into this branch and replaces the rows it has. Anyone with Can edit on this site can open the branch and may be able to see the copied rows.
                 status: 202
                 meta:
                   request_uuid: 3b8f1d27-6c4e-4a91-8e5d-2f7c9a1b0e64
@@ -8058,7 +8148,7 @@ paths:
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':
-          description: The caller lacks the permission, has no signed-in admin, or is a droplet installation token or an OAuth client token, which are refused whatever their scopes once member sites are enabled.
+          description: The caller lacks the permission, has no signed-in admin, or is a droplet installation token or an OAuth client token, which are refused whatever their scopes once member sites are enabled. A request with `copy_live_data` set to true from an admin without `member_site_data.view` is refused too, and nothing is changed.
           content:
             application/json:
               schema:
@@ -8072,13 +8162,13 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
         '409':
-          description: Nothing was changed. `details.error` is `database_busy` (the branch's database or the live site's is being changed or restored, or has a schema apply in flight, or the background sweep or an operator holds it, so try again later).
+          description: Nothing was changed. `details.error` is `database_busy` (the branch's database or the live site's is being changed or restored, or has a schema apply in flight, or the background sweep or an operator holds it, so try again later), or `reset_mode_conflict` (a reset in the other mode, with or without live's rows, is already in flight; wait for it to finish, which `database.reset` shows), or `live_data_shared_with_editors` (live's rows are not copied while the site is shared with people who can edit it; the product may turn this refusal on).
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
         '422':
-          description: Nothing was changed. The body holds a field, or `details.error` is `no_database` (the branch has no database to reset), `no_source_database` (the live site has no database to copy) or `database_generation_missing` (a database has no generation to fence the reset, so an operator must provision it again).
+          description: Nothing was changed. The body holds a field, or `copy_live_data` is not a boolean, or `details.error` is `no_database` (the branch has no database to reset), `no_source_database` (the live site has no database to copy), `database_generation_missing` (a database has no generation to fence the reset, so an operator must provision it again) or `live_data_too_large` (live's cached usage is over 100,000 rows or 256 MiB, so its rows are not copied; `details` holds `rows`, `bytes`, `max_rows` and `max_bytes`).
           content:
             application/json:
               schema:
