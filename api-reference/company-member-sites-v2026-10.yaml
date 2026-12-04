@@ -1346,7 +1346,7 @@ components:
           description: The branch site's absolute public address, `https://<storefront>/sites/<branch handle>`. A branch is private, so it opens only for its owner and company admins, and for the site's editors while SITE_STAGING or SITE_BRANCHES is on for the company. Null when the company's storefront serves no member sites.
         parent_changed:
           type: boolean
-          description: Whether the parent's published content is no longer what the branch started from. False when the branch is made, true once the parent publishes a change.
+          description: Whether the parent's published content is no longer what the branch started from. False when a branch is made from live, true once the parent publishes a change. A branch made from another branch starts as that branch is, so it is true when that branch was already behind live.
         created_at:
           type: string
           format: date-time
@@ -3635,6 +3635,14 @@ components:
               maxLength: 40
               pattern: '^[a-z0-9]+(-[a-z0-9]+)*$'
               description: Lowercase letters and digits separated by single hyphens. Omit it to name the branch `staging`.
+            source_branch:
+              type:
+              - string
+              - 'null'
+              minLength: 1
+              maxLength: 40
+              pattern: '^[a-z0-9]+(-[a-z0-9]+)*$'
+              description: 'The slug of a branch of the same site to start the new branch from. Omit it, or send null, to start from live, which is the default; `live` is not a value, because it names no branch. The new branch is a copy of that branch''s latest published version: its files, its database tables with no rows, and a Git ref that starts at the commit that version was built from. Edits in a folder that were not published to the source are not included, so publish it first. The source''s own variables and secrets are not copied. The new branch is still a branch of the site, and promote still goes to live. Needs `SITE_BRANCHES` on for the company: without it the field is refused as an unknown field. A slug that names no branch of the site, or one the caller may not open, is a 404.'
     MemberSiteVersion:
       type: object
       description: One version of a site, a commit of its Git history. Who made it is in its message, which names an admin by name and a member by their public id. A droplet reading a sandbox test company gets `Admin` in place of an admin's name.
@@ -4771,7 +4779,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
         '409':
-          description: Another request is changing the site. Retry.
+          description: 'The site is a branch that another branch is being made from, which is not finished yet (`source_branch_in_use`): wait for that branch to finish, or delete it first. Or another request is changing the site. Retry.'
           content:
             application/json:
               schema:
@@ -6145,6 +6153,8 @@ paths:
         A member's site is branched by a company admin who holds a kept admin row as its owner would: the branch is the owner's, counts against the owner's site limit unless the company has `SITE_BRANCHES` on, and records the admin as its creator. It is refused with 404 to a root admin who holds none, when its owner was discarded and while the site is locked. A draft site, a taken-down site and a branch cannot be branched, and a site holding a binary asset cannot be branched. A site holds one branch, or up to fifteen while the company has `SITE_BRANCHES` on; at the limit, delete a branch to make another. The slug `main` is reserved, and with `SITE_BRANCHES` on so are `live`, `production` and `master`. Needs `application_themes.update` and a signed-in admin. The body is optional.
 
         For a gateway-served V1 parent, the branch is made with an independent prepared bundle and, while branches are released to the company (the `SITE_BRANCHES` company flag), is ready when the request answers. Before it responds, the branch's database is given the parent's tables and indexes (no rows, because a branch's rows are its own, written by using the branch), the files are copied and the branch is published, so the answer's status is published. Only a gateway failure or timeout in that request leaves the branch a private draft; the background sweep then copies what is left and the normal bundle publisher makes it current, and until then the branch's status is draft. If the parent's schema advances incompatibly during copying, the captured bundle is refused and remains unserved; inspect its failed bundle before rebuilding. V1 branches are edited and published through app bundles rather than older Liquid files.
+
+        Start from another branch. With `source_branch` the branch starts from that branch's latest published version instead of from live (see the field). A branch that is not usable as a source is refused with its own `error`: `source_branch_deleted` (409, it was deleted while the request ran), `source_branch_not_ready` (409, it is a draft or has nothing published yet), `source_branch_unsourced` (422, its published version records no source commit; publish it from its source files), `source_branch_ref_pending` (409, its Git ref is not created yet), `source_branch_database_busy` (409, its database is being copied, reset, restored or changed; try again shortly), `source_branch_database_legacy` (422, its database was copied before migration digests were recorded; reset it with `next_step` `database-reset`, then try again), `source_branch_unsupported` (422, the site is not a gateway site; branch from live) and `source_branch_not_shared` (403, it was made before branches had a Git ref, so nothing can start from it for anyone; start from live, or make that branch again from live so it gets one). A branch made from a source that is behind live starts with `parent_changed` true, and promote is refused with `live_changed` until it is updated from live.
       tags:
       - member-site-branches
       parameters:
@@ -6157,7 +6167,8 @@ paths:
               $ref: '#/components/schemas/MemberSiteBranchCreateBody'
             example:
               branch:
-                slug: staging
+                slug: qa-fix
+                source_branch: qa
       responses:
         '201':
           description: The new private branch. A Liquid branch is published immediately, and so is a V1 branch unless a gateway failure or timeout interrupted the copy in the request, which leaves a draft that the background sweep finishes. A failed database provisioning attempt keeps the accepted draft for automatic retry.
@@ -6192,7 +6203,7 @@ paths:
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':
-          description: The caller lacks the permission, has no signed-in admin, or is a droplet installation token or an OAuth client token, which are refused on every branch route whatever their scopes once member sites are enabled. While they are not, a token with the scope the route needs gets 404 instead.
+          description: The caller lacks the permission, has no signed-in admin, or is a droplet installation token or an OAuth client token, which are refused on every branch route whatever their scopes once member sites are enabled. While they are not, a token with the scope the route needs gets 404 instead. Also `source_branch_not_shared`, when the branch to start from was made before branches had a Git ref. Start from live, or make that branch again from live so it gets one.
           content:
             application/json:
               schema:
@@ -6200,19 +6211,19 @@ paths:
                 - $ref: '#/components/schemas/AuthorizationError'
                 - $ref: '#/components/schemas/ErrorResponse'
         '404':
-          description: No such site in this company, the site is a member's and the caller is a root admin with no kept admin row or its owner was discarded, or member sites are not enabled for this company.
+          description: No such site in this company, the site is a member's and the caller is a root admin with no kept admin row or its owner was discarded, no such branch named by `source_branch`, or member sites are not enabled for this company.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
         '409':
-          description: The site already holds as many branches as it may (`branch_limit`, with the limit in `error.details.limit`), or the slug is taken (`branch_exists`), or the site was being changed and the branch was not made. Delete a branch or choose another slug, or read the site again and retry. While `SITE_BRANCHES` is off for the company, a second branch answers `branch_exists` with "The site already has a branch".
+          description: The site already holds as many branches as it may (`branch_limit`, with the limit in `error.details.limit`), or the slug is taken (`branch_exists`), or the site was being changed and the branch was not made. Delete a branch or choose another slug, or read the site again and retry. Also a branch to start from that is not ready, with `error.details.error` `source_branch_deleted`, `source_branch_not_ready`, `source_branch_ref_pending` or `source_branch_database_busy` (try again shortly, or choose another branch). While `SITE_BRANCHES` is off for the company, a second branch answers `branch_exists` with "The site already has a branch".
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
         '422':
-          description: The site is a draft, was taken down, or is a branch; the site holds a file that cannot be copied (such as a binary asset) or more pages than a site may; the slug is malformed or reserved; or the body holds an unknown field.
+          description: The site is a draft, was taken down, or is a branch; the site holds a file that cannot be copied (such as a binary asset) or more pages than a site may; the slug is malformed or reserved; or the body holds an unknown field, which includes `source_branch` while `SITE_BRANCHES` is off. Also a branch to start from that cannot be used, with `error.details.error` `source_branch_unsourced`, `source_branch_database_legacy` (with `next_step` `database-reset`) or `source_branch_unsupported`; or a malformed `source_branch`.
           content:
             application/json:
               schema:
@@ -7835,7 +7846,11 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
         '409':
-          $ref: '#/components/responses/Conflict'
+          description: 'The branch is the source of a branch that is not finished yet (`source_branch_in_use`): its files, tables or Git ref are still being copied from it. Wait for that branch to finish, or delete it first. Or the site changed since it was read, or another request is changing it: read it again and retry.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
   /api/company/v2026-10/member-sites/{id}/branches/{slug}/source-commits:
     post:
       operationId: companyMemberSiteBranchSourceCommitsCreate
