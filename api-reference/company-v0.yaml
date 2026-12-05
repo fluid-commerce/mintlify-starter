@@ -1076,6 +1076,19 @@ components:
       example:
         title: translated
         description: outdated
+    IdentityBearerUseBrokerResponse:
+      description: The refusal of an identity bearer at an endpoint that mints a legacy token, answered while the identity-legacy-mint-refuse flag is on for the company.
+      type: object
+      required:
+        - message
+        - error_code
+      properties:
+        message:
+          type: string
+        error_code:
+          type: string
+          enum:
+            - identity_bearer_use_broker
     SandboxTwinUnreachableResponse:
       type: object
       description: The refusal for a credential whose sandbox test company cannot be reached now.
@@ -5343,6 +5356,10 @@ components:
         coded_recovery:
           type: boolean
           description: Present and true when the company routes checkout refusals by `error_details` (CHECKOUT_CODED_REFUSALS). Temporary; removed with that flag.
+        subscription_id:
+          type: integer
+          format: int64
+          description: Present with the `409` of `POST /api/subscriptions` for a used subscription-terms acceptance line. The subscription that holds the line.
     CheckoutErrorDetail:
       description: One refusal reason, in the same vocabulary as `checkout_blockers`, with where to send the shopper and what happened to the payment.
       type: object
@@ -10918,6 +10935,12 @@ components:
             - integer
             - 'null'
           description: Bundle identifier
+        push_sound:
+          type:
+            - string
+            - 'null'
+          maxLength: 64
+          description: The sound Mist mobile plays for a Mist chat push, a sound name or `off` for none. Omitted or blank keeps the stored value.
     DeleteDeviceByTokenResponse200ApplicationJsonSchema:
       type:
         - object
@@ -17202,6 +17225,77 @@ components:
         - acceptance_context
         - acceptance_method
         - order_id
+    OrderSubscriptionIntent:
+      type: object
+      description: A subscription a droplet starts after the order, with the terms the shopper accepted for it at checkout. Only the cart subscription intents this order stamped are listed; an intent left unaccepted on the same cart is not.
+      properties:
+        id:
+          type: integer
+          description: The intent's ID, as the cart listed it before checkout.
+        uuid_v7:
+          type: string
+          format: uuid
+          description: The intent's stable reference. Use it to start each subscription once, for example when the same order event arrives twice.
+        droplet_installation_uuid:
+          type:
+            - string
+            - 'null'
+          description: The droplet installation that wrote the intent, by the dri_ id the droplet knows it by (its droplet_installation_uuid). A droplet starts only its own intents. Null when that installation no longer exists.
+        variant_id:
+          type: integer
+          description: The variant the subscription is for.
+        subscription_plan_id:
+          type: integer
+          description: The subscription plan the droplet named for it.
+        product_title:
+          type: string
+          description: The product's title as the shopper saw it.
+        variant_title:
+          type:
+            - string
+            - 'null'
+          description: The variant's title as the shopper saw it, or null when it has none.
+        quantity:
+          type: integer
+          minimum: 1
+          description: How many units each billing charges.
+        price:
+          type: string
+          description: The price of each billing, as a decimal string.
+        currency_code:
+          type: string
+          description: ISO 4217 code of the price.
+        billing_interval:
+          type: integer
+          minimum: 1
+          description: How many billing_interval_unit pass between charges.
+        billing_interval_unit:
+          type: string
+          enum:
+            - day
+            - week
+            - month
+            - year
+          description: The unit of billing_interval.
+        first_bill_on:
+          type: string
+          format: date
+          description: The first billing date the shopper was shown.
+      required:
+        - id
+        - uuid_v7
+        - droplet_installation_uuid
+        - variant_id
+        - subscription_plan_id
+        - product_title
+        - variant_title
+        - quantity
+        - price
+        - currency_code
+        - billing_interval
+        - billing_interval_unit
+        - first_bill_on
+      additionalProperties: false
     CompanyOrderDetailResponse:
       type: object
       additionalProperties: false
@@ -17439,14 +17533,14 @@ components:
           type:
             - object
             - 'null'
-          description: Null when the order has no payment method and no recorded cash payment. Cash an admin recorded serves payment_type "cash", payment_title and details with the transaction_id and receipt_number. A stored card serves the flat card keys, id through logo_url. Every other integration (PayPal, Affirm, Bread, Klarna, wallets and the rest) serves payment_type, payment_title and details instead; Apple Pay, Google Pay and a card without a stored card also serve source.
+          description: Null when the order has no payment method and no recorded cash payment. Cash an admin recorded serves payment_type "cash", payment_title and details with the transaction_id and receipt_number. A stored card serves the flat card keys, id through logo_url. Every other integration (PayPal, Affirm, Bread, Klarna, wallets and the rest) serves payment_type, payment_title and details instead, with id; Apple Pay, Google Pay and a card without a stored card also serve source.
           additionalProperties: true
           properties:
             id:
               type:
                 - integer
                 - 'null'
-              description: The order's payment method id. Card only.
+              description: The id of the payment method the order was paid with. Served by every shape except recorded cash, which has no payment method.
             card_id:
               type: integer
               description: Card only.
@@ -17625,6 +17719,11 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/AgreementAcceptance'
+        subscription_intents:
+          type: array
+          description: The droplet subscriptions the shopper accepted with this order, oldest first. Empty when the order stamped none, as for a draft order. Served to the company and its droplets; the admin order detail serves it to a company admin only, never to the shopper or a rep.
+          items:
+            $ref: '#/components/schemas/OrderSubscriptionIntent'
         status:
           type:
             - string
@@ -17754,7 +17853,12 @@ components:
             points_restored:
               type: integer
               minimum: 0
-              description: Redeemed points this refund returned to the customer. Zero when it returned none.
+              description: Redeemed points this refund returned to the customer. Zero when it returned none. Rounded down. See `points_restored_decimal`.
+            points_restored_decimal:
+              type: string
+              pattern: ^\d+\.\d{4}$
+              description: The redeemed points this refund returned, with four decimal places. Exact for a company that uses fractional points, else the whole figure, such as `500.0000`.
+              example: '500.0000'
             points_reclaim_shortfall:
               type: integer
               minimum: 0
@@ -18152,6 +18256,12 @@ components:
                 - 'null'
               format: date
               description: Date the subscription's paid history began, in `YYYY-MM-DD`, from which months subscribed count. It must not be in the future in the subscription's timezone. Null or omitted means the creation date. After a later reactivation of the cancelled subscription, months count from the reactivation date instead. Only a company admin, a root admin or a server token may set it; any other caller gets a `422`.
+            subscription_terms_acceptance_id:
+              type:
+                - string
+                - 'null'
+              format: uuid
+              description: The `id` of the subscription-terms acceptance the member gave for this subscription outside checkout (`POST /api/subscription_terms_acceptances`). Optional; null or omitted creates the subscription as before. The subscription uses one line of the acceptance with the same `subscription_plan_id`, `variant_id` and `quantity` that no other subscription uses. An acceptance that is unknown, of another company or of another customer, or that has no such line, is a `422`. When every such line already backs a subscription, the response is `409`.
     GetAgreementResponse200ApplicationJsonSchema:
       type:
         - object
@@ -18286,6 +18396,15 @@ components:
                   - integer
                   - string
                   - number
+                  - 'null'
+              uuid:
+                type:
+                  - string
+                  - 'null'
+                format: uuid
+              slug:
+                type:
+                  - string
                   - 'null'
               name:
                 type:
@@ -24156,6 +24275,7 @@ components:
         - billing_interval_unit
         - members
         - can_skip
+        - can_undo_skip
         - can_pause
         - can_change_bill_date
       properties:
@@ -24176,6 +24296,9 @@ components:
             - year
         can_skip:
           description: Whether the whole profile can skip its next shipment. It is false when any member cannot, because its plan does not allow skipping, its skips are used up or its bill date has passed. The skip write refuses then, so hide the control.
+          type: boolean
+        can_undo_skip:
+          description: Whether the whole profile can undo its pending skip, so every member goes back to the date it skipped together. It is false unless every member holds a pending skip of one date. The undo write refuses then with undo_skip_refused, so hide the control.
           type: boolean
         can_pause:
           description: Whether the whole profile can pause. It is false when any member's plan does not allow pausing (allow_pausing). The pause write refuses then with pausing_not_allowed, so hide the control.
@@ -24604,6 +24727,7 @@ components:
         - next_bill_date
         - address
         - can_skip
+        - can_undo_skip
         - can_pause
         - members
       properties:
@@ -24632,6 +24756,9 @@ components:
             - type: 'null'
         can_skip:
           description: Whether the whole profile can skip its next shipment. It is false when any member cannot, because its plan does not allow skipping, its skips are used up or its bill date has passed. The skip write refuses then, so hide the control.
+          type: boolean
+        can_undo_skip:
+          description: Whether the whole profile can undo its pending skip, so every member goes back to the date it skipped together. It is false unless every member holds a pending skip of one date. The undo write refuses then with undo_skip_refused, so hide the control.
           type: boolean
         can_pause:
           description: Whether the whole profile can pause. It is false when any member's plan does not allow pausing (allow_pausing). The pause write refuses then with pausing_not_allowed, so hide the control.
@@ -25005,6 +25132,230 @@ components:
           description: The consent ledger, newest first, at most 50.
           items:
             $ref: '#/components/schemas/SubscriptionSmsConsentEvent'
+    SubscriptionTermsAcceptanceLineRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - subscription_plan_id
+        - variant_id
+        - quantity
+        - product_title
+        - price
+        - currency_code
+        - billing_interval
+        - billing_interval_unit
+        - first_bill_on
+      properties:
+        subscription_plan_id:
+          type: integer
+          format: int64
+          minimum: 1
+          description: The subscription plan the member saw. It must belong to the company.
+        variant_id:
+          type: integer
+          format: int64
+          minimum: 1
+          description: The variant the member saw. It must belong to the company.
+        quantity:
+          type: integer
+          minimum: 1
+          maximum: 2147483647
+        product_title:
+          type: string
+          minLength: 1
+          maxLength: 1024
+          description: The product name as shown. No NUL character.
+        variant_title:
+          type:
+            - string
+            - 'null'
+          maxLength: 1024
+          description: The variant name as shown, or null when it has none. No NUL character.
+        price:
+          type: string
+          description: A decimal string, zero or more and under 10000000000, with at most 5 decimal places.
+        currency_code:
+          type: string
+          pattern: ^[A-Za-z]{3}$
+          description: A 3-letter currency code. Stored in upper case.
+        billing_interval:
+          type: integer
+          minimum: 1
+          maximum: 2147483647
+        billing_interval_unit:
+          type: string
+          enum:
+            - day
+            - week
+            - month
+            - year
+        first_bill_on:
+          type: string
+          format: date
+          description: The first billing date the member saw, as YYYY-MM-DD.
+    SubscriptionTermsAcceptanceRequestBody:
+      type: object
+      additionalProperties: false
+      required:
+        - customer_id
+        - agreement_id
+        - content_digest
+        - surface
+        - ip_address
+        - user_agent
+        - lines
+      properties:
+        customer_id:
+          type: integer
+          format: int64
+          minimum: 1
+          description: The customer who gave the consent. It must belong to the company.
+        agreement_id:
+          type: integer
+          format: int64
+          minimum: 1
+          description: The agreement the member accepted. It must belong to the company, have kind subscription_terms and be active.
+        content_digest:
+          type: string
+          pattern: ^[0-9a-fA-F]{64}$
+          description: The SHA-256 hex digest of the text the member saw, from `GET /api/agreements/:id`. The digest of any live translation is accepted; core stores the text that matches it.
+        surface:
+          type: string
+          enum:
+            - subscriptions_widget
+            - move_my_profile
+        ip_address:
+          type: string
+          maxLength: 64
+          description: The IP address of the member's browser, not the droplet server's.
+        user_agent:
+          type: string
+          maxLength: 2048
+          description: The user agent of the member's browser. No NUL character.
+        lines:
+          type: array
+          minItems: 1
+          maxItems: 50
+          description: The subscriptions the member saw, one entry for each subscription the droplet will create.
+          items:
+            $ref: '#/components/schemas/SubscriptionTermsAcceptanceLineRequest'
+    SubscriptionTermsAcceptanceCreateRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - subscription_terms_acceptance
+      properties:
+        subscription_terms_acceptance:
+          $ref: '#/components/schemas/SubscriptionTermsAcceptanceRequestBody'
+    SubscriptionTermsAcceptanceLine:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - subscription_plan_id
+        - variant_id
+        - quantity
+        - product_title
+        - variant_title
+        - price
+        - currency_code
+        - billing_interval
+        - billing_interval_unit
+        - first_bill_on
+        - subscription_id
+      properties:
+        id:
+          type: string
+          format: uuid
+          description: The line's stable public id.
+        subscription_plan_id:
+          type: integer
+          format: int64
+        variant_id:
+          type: integer
+          format: int64
+        quantity:
+          type: integer
+        product_title:
+          type: string
+        variant_title:
+          type:
+            - string
+            - 'null'
+        price:
+          type: string
+          description: A decimal string.
+        currency_code:
+          type: string
+        billing_interval:
+          type: integer
+        billing_interval_unit:
+          type: string
+          enum:
+            - day
+            - week
+            - month
+            - year
+        first_bill_on:
+          type: string
+          format: date
+        subscription_id:
+          type:
+            - integer
+            - 'null'
+          description: The subscription created from this line with `POST /api/subscriptions` and the acceptance's `id`, or null while no subscription uses the line.
+    SubscriptionTermsAcceptance:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - customer_id
+        - agreement_id
+        - content_digest
+        - content_snapshot
+        - surface
+        - accepted_at
+        - lines
+      properties:
+        id:
+          type: string
+          format: uuid
+          description: The public id to send when creating each subscription.
+        customer_id:
+          type: integer
+          format: int64
+        agreement_id:
+          type: integer
+          format: int64
+        content_digest:
+          type: string
+          description: The lower-case SHA-256 hex digest of the stored text.
+        content_snapshot:
+          type: string
+          description: The exact text, as HTML, that the member saw and the digest matched. It cannot change afterward.
+        surface:
+          type: string
+          enum:
+            - subscriptions_widget
+            - move_my_profile
+        accepted_at:
+          type: string
+          format: date-time
+        lines:
+          type: array
+          items:
+            $ref: '#/components/schemas/SubscriptionTermsAcceptanceLine'
+    SubscriptionTermsAcceptanceResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - subscription_terms_acceptance
+        - meta
+      properties:
+        subscription_terms_acceptance:
+          $ref: '#/components/schemas/SubscriptionTermsAcceptance'
+        meta:
+          $ref: '#/components/schemas/Meta'
     SubscriptionSmsConsentResponse:
       type: object
       additionalProperties: false
@@ -25454,6 +25805,13 @@ components:
               format: date-time
             id:
               type: integer
+            uuid:
+              type: string
+              format: uuid
+            slug:
+              type:
+                - string
+                - 'null'
             name:
               type: string
             permission_keys:
@@ -26152,6 +26510,9 @@ components:
         agent_access_enabled:
           type: boolean
           description: Whether agents may ask this company's administrators for access, which they answer from the developer tokens screen.
+        mobile_dynamic_bundles_enabled:
+          type: boolean
+          description: Whether the mobile app sells bundles built with groups in the app instead of sending members to the website. Fluid turns it on per company.
         display_activities:
           type: boolean
         display_analytics:
@@ -26294,6 +26655,12 @@ components:
           properties:
             bundle_subscriptions:
               type: boolean
+            default_schedule_time:
+              type:
+                - string
+                - 'null'
+              pattern: ^([01]\d|2[0-3]):[0-5]\d$
+              description: The 24 hour HH:MM time that schedule pickers open at when no time is stored. Absent or null when no default is set.
             reward_points_apply_to:
               type: string
               enum:
@@ -29353,6 +29720,15 @@ components:
         id:
           type: integer
           description: Role ID
+        uuid:
+          type: string
+          format: uuid
+          description: Role UUID. Droplet installation access lists (`access_role_uuids`) name roles by it.
+        slug:
+          type:
+            - string
+            - 'null'
+          description: Role slug, unique within the company; null on roles saved before it was set. Service roles that no person holds use `droplet`, `partner-token`, `company-api-token`, `ticket-seat` and `agent-setup`.
         name:
           type: string
           description: Role name, unique within the company
@@ -29441,14 +29817,14 @@ components:
             - number
             - 'null'
         payload:
-          description: The full event envelope stored on the record — id, identifier, name, the inner resource payload, and timestamp — as sent to the webhook. The resource data is nested under the inner `payload` key. For a webhook whose `points_format` is `whole`, a points figure with a fraction is stored exact, though the webhook received its floor.
+          description: The full event envelope stored on the record — id, identifier, name, the inner resource payload, and timestamp — as sent to the webhook. The resource data is nested under the inner `payload` key. For a webhook whose `points_format` is `whole`, a points figure with a fraction is stored exact, though the webhook received its floor. A caller without `points.view` reads a member balance as its floor.
           type:
             - object
             - 'null'
           additionalProperties:
             $ref: '#/components/schemas/JsonValue'
         response:
-          description: The response received from the webhook
+          description: The response received from the webhook. For a member event, a caller without `points.view` does not read the body the receiver sent.
           type:
             - object
             - 'null'
@@ -29746,6 +30122,9 @@ components:
         can_delete_any_message:
           type: boolean
           description: Whether you may delete other people's messages here. True for the company's own admins in a channel; false in direct and group conversations and for guests from a company the channel is shared with.
+        can_delete_for_everyone:
+          type: boolean
+          description: Whether you may delete this conversation for every member with DELETE /api/v1/messaging/conversations/{id}. True in an initiated channel, or in an open one you're still a member of and haven't archived or deleted, for root admins and the company's admins who can manage messaging, and in the announcement channel only for root admins. False in every other case, including for guests from a company the channel is shared with.
         purpose:
           type:
             - string
@@ -32011,7 +32390,9 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/SandboxTwinUnreachableResponse'
+                anyOf:
+                  - $ref: '#/components/schemas/SandboxTwinUnreachableResponse'
+                  - $ref: '#/components/schemas/IdentityBearerUseBrokerResponse'
       security:
         - bearer_auth: []
   /api/authentication/customer/company/{company_id}/switch:
@@ -32040,11 +32421,13 @@ paths:
               schema:
                 $ref: '#/components/schemas/UnauthorizedResponse'
         '403':
-          description: The target company signs in through the identity service, so no legacy session token is issued for it; `errors.sign_in_path` is `identity` and the shopper signs in there instead.
+          description: Refused, in one of three shapes. When the target company signs in through the identity service, no legacy session token is issued for it and the body carries `errors.sign_in_path` set to `identity`. When the bearer is an identity token and the `identity-legacy-mint-refuse` flag is on for the bearer's company or the target company, the body carries `message` and `error_code` `identity_bearer_use_broker`. When the session is sid-bound, `errors` is empty.
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/StandardErrorResponse'
+                anyOf:
+                  - $ref: '#/components/schemas/StandardErrorResponse'
+                  - $ref: '#/components/schemas/IdentityBearerUseBrokerResponse'
       security:
         - bearer_auth: []
   /api/business_types:
@@ -32846,7 +33229,7 @@ paths:
     post:
       operationId: commerce_v0_catch_ups_catch_up_actions_execute_post
       summary: Execute a catch-up action
-      description: 'Carries out the action and marks it `executed`. What the action does, and what the response contains, depends on its `type`: for example, a to-do action creates a task from the `task` object in the body, and a message action sends the `message` in the body and returns the conversation. Actions with nothing to create return `true`. Requires a user Bearer token for a company admin or rep; admin callers also need the `catchup` update permission.'
+      description: Carries out the action and marks it `executed`. What the action does, and what the response contains, depends on its `type`. Of the body fields, only `group_ids` (the contact group action) is read so far; other actions run without body fields. Actions with nothing to create return `true`. A link action is marked `resolved`, not `executed`. Requires a user Bearer token for a company admin or rep; admin callers also need the `catchup` update permission.
       tags:
         - catch-ups
       parameters:
@@ -32860,13 +33243,27 @@ paths:
           required: true
           schema:
             type: string
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                group_ids:
+                  type: array
+                  description: Contact group action. The member's own groups the contact should belong to. Groups the member does not own are ignored, and the contact keeps any groups other users own.
+                  items:
+                    type: integer
+                  example:
+                    - 2365910
       responses:
         '200':
           description: Action executed
           content:
             application/json:
               schema:
-                description: '`true`, or what the action created, depending on its type: a task, a conversation, a comment, a contact, or a share link.'
+                description: '`true`, or what the action created, depending on its type: a task, a conversation, a comment or a share link. The contact group action returns only the contact''s `id`.'
                 anyOf:
                   - type: boolean
                   - type: string
@@ -32881,6 +33278,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/UnauthorizedResponse'
+        '422':
+          description: '`group_ids` is not an array of integers, or the action could not be carried out; `error_message` says why. The action stays pending; work done before the failure is not rolled back.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StandardErrorResponse'
       security:
         - bearer_auth: []
   /api/catch_ups/{catch_up_id}/catch_up_actions/{id}/mark_as_executed:
@@ -41360,6 +41763,7 @@ paths:
         - bearer_auth: []
   /api/customer_notes:
     get:
+      deprecated: true
       summary: List customer notes
       tags:
         - customernotes
@@ -41434,6 +41838,7 @@ paths:
                 $ref: '#/components/schemas/StandardUnauthorizedResponse'
       description: Lists notes recorded against a customer, newest first, optionally narrowed to notes attached to a specific resource such as an order or subscription. Page-number paginated with `page` and `per_page` (default 10). Requires a company admin token with the `members.view` permission.
     post:
+      deprecated: true
       summary: Create a customer note
       tags:
         - customernotes
@@ -41483,6 +41888,7 @@ paths:
         schema:
           type: integer
     patch:
+      deprecated: true
       summary: Update a customer note
       description: Replaces the body of a customer note belonging to the authenticated company. Requires a company admin token with the `members.manage` (or `customers.update`) permission; rep tokens receive 403.
       tags:
@@ -41506,6 +41912,7 @@ paths:
       requestBody:
         $ref: '#/components/requestBodies/UpdateCustomerNote'
     put:
+      deprecated: true
       summary: Update a customer note (PUT)
       description: |-
         The PUT form of `PATCH /api/customer_notes/{id}`. Both methods reach one
@@ -41533,6 +41940,7 @@ paths:
       requestBody:
         $ref: '#/components/requestBodies/UpdateCustomerNote'
     delete:
+      deprecated: true
       summary: Delete a customer note
       description: Permanently removes a customer note belonging to the authenticated company. Requires a company admin token with the `members.manage` (or `customers.update`) permission; rep tokens receive 403.
       tags:
@@ -42009,6 +42417,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/StandardUnauthorizedResponse'
+        '409':
+          description: The member changed while it was being created, so nothing was written. Retry the request.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StandardErrorResponse'
       requestBody:
         content:
           application/json:
@@ -42076,12 +42490,41 @@ paths:
     post:
       deprecated: true
       summary: Export customers data in a CSV file
-      description: Export customers data in a CSV file
+      description: Export the company's customers in a CSV file and return its download URL. Without parameters every customer is exported. `start_date` and `end_date` keep customers created within those calendar days, and `countries` keeps customers whose default address is in one of those countries.
       tags:
         - customers
       operationId: commerce_v0_export_customersin_csv
       security:
         - bearer_auth: []
+      parameters:
+        - name: start_date
+          in: query
+          required: false
+          description: First customer creation date to include, as an inclusive calendar day in `timezone` in MM/DD/YYYY format. Uses UTC when `timezone` is omitted.
+          example: 09/01/2026
+          schema:
+            type: string
+        - name: end_date
+          in: query
+          required: false
+          description: Last customer creation date to include, as an inclusive calendar day in `timezone` in MM/DD/YYYY format. Uses UTC when `timezone` is omitted.
+          example: 09/30/2026
+          schema:
+            type: string
+        - name: countries
+          in: query
+          required: false
+          description: Comma-separated ISO alpha-2 country codes. Keeps customers whose default address is in one of them; at most 250 are used, and codes that match no customer give a CSV with only its header row.
+          example: US,CA
+          schema:
+            type: string
+        - name: timezone
+          in: query
+          required: false
+          description: IANA time zone for the date filter day boundaries. An omitted or unrecognised value uses UTC.
+          example: America/Los_Angeles
+          schema:
+            type: string
       responses:
         '200':
           description: Success
@@ -42100,6 +42543,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/StandardUnauthorizedResponse'
+        '422':
+          description: The export failed, or `start_date` or `end_date` is not a readable MM/DD/YYYY date.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StandardErrorResponse'
   /api/customers/import_csv:
     post:
       deprecated: true
@@ -42139,6 +42588,7 @@ paths:
               url: https://storage.googleapis.com/fluid-uploads/uploads/20260930/7d2f9a14-6b3e-4c81-a0f5-19e8c2b7d634/customers_20260930.csv
   /api/customers/lookup:
     get:
+      x-successor: /api/v2025-06/members/lookup
       deprecated: true
       summary: Look up customers for a picker
       description: 'Finds customers whose email, first name, last name or external id contains the term, and returns only the fields a picker renders. Unlike the customer index this endpoint does not paginate and does not count the match set, so it stays cheap enough to call on every keystroke. The term must carry at least three characters: shorter terms carry no trigram, the indexes behind the search cannot serve them, and the query would degrade to a scan of the whole tenant.'
@@ -42224,6 +42674,7 @@ paths:
                 $ref: '#/components/schemas/StandardUnauthorizedResponse'
   /api/customers/stats:
     get:
+      x-successor: /api/v2025-06/members/stats
       deprecated: true
       summary: Get customers' stats
       description: 'Returns headline customer numbers for the company: total customers, active subscriptions, repeat customers and their share, and the cart abandonment rate. Rates are fractions between 0 and 1. Requires a company admin Bearer token with permission to view members.'
@@ -42256,6 +42707,7 @@ paths:
                 $ref: '#/components/schemas/StandardUnauthorizedResponse'
   /api/customers/{customer_id}/address/{address_id}:
     patch:
+      x-successor: /api/v2025-06/members/:member_id/addresses
       deprecated: true
       summary: Update specific fields of customer address
       description: Updates fields of one of the customer's saved addresses. Send only the fields to change under `customer.address_details`; set `default` to true to make it the default address. When the address is shared with another customer, a copy is updated for this customer and the other customer keeps the original. Returns the updated customer. Requires a company admin Bearer token with permission to manage members.
@@ -42285,6 +42737,7 @@ paths:
       requestBody:
         $ref: '#/components/requestBodies/UpdateCustomerAddress'
     put:
+      x-successor: /api/v2025-06/members/:member_id/addresses
       deprecated: true
       summary: Update specific fields of customer address (PUT)
       description: |-
@@ -42318,6 +42771,7 @@ paths:
       requestBody:
         $ref: '#/components/requestBodies/UpdateCustomerAddress'
     delete:
+      x-successor: /api/v2025-06/members/:member_id/addresses
       deprecated: true
       summary: Delete customer address
       description: Removes an address from the customer's address book and returns the updated customer. The request is refused with 422 while the address is the customer's default, is used by a subscription that is not cancelled, or is still referenced elsewhere, such as by a saved card or a Fluid Pay wallet default; change those first. Requires a company admin Bearer token with permission to manage members.
@@ -42431,6 +42885,7 @@ paths:
                 $ref: '#/components/schemas/StandardUnauthorizedResponse'
   /api/customers/{customer_id}/address/{address_id}/default:
     patch:
+      x-successor: /api/v2025-06/members/:member_id/addresses
       deprecated: true
       summary: Set default address for customer
       description: Makes one of the customer's saved addresses their default address and returns the updated customer. The address must belong to the customer, or the request returns 422. Requires a company admin Bearer token with permission to manage members.
@@ -42557,6 +43012,8 @@ paths:
                 $ref: '#/components/schemas/StandardUnauthorizedResponse'
   /api/customers/{customer_id}/payment_methods:
     get:
+      x-successor: /api/v2025-06/members/:member_id/payment_methods
+      deprecated: true
       summary: List customer payment methods
       tags:
         - admin-payment-methods
@@ -42648,6 +43105,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/UnauthorizedResponse'
     post:
+      deprecated: true
       summary: Create customer payment method
       tags:
         - admin-payment-methods
@@ -42755,6 +43213,7 @@ paths:
               default_payment_method: true
   /api/customers/{customer_id}/payment_methods/vault:
     get:
+      deprecated: true
       operationId: commerce_v0_customers_payment_methods_vault_get
       summary: Get payment vault credentials
       description: Returns the card vault settings an admin client needs to collect a customer's card details securely before creating a payment method for them with `POST /api/customers/{customer_id}/payment_methods`. Requires a company admin Bearer token with permission to create payment methods.
@@ -42824,6 +43283,7 @@ paths:
         - bearer_auth: []
   /api/customers/{customer_id}/payment_methods/{id}:
     patch:
+      deprecated: true
       summary: Update customer payment method
       tags:
         - admin-payment-methods
@@ -42854,6 +43314,7 @@ paths:
       requestBody:
         $ref: '#/components/requestBodies/UpdateCustomerPaymentMethod'
     put:
+      deprecated: true
       summary: Update customer payment method (PUT)
       tags:
         - admin-payment-methods
@@ -42888,6 +43349,7 @@ paths:
       requestBody:
         $ref: '#/components/requestBodies/UpdateCustomerPaymentMethod'
     delete:
+      deprecated: true
       summary: Delete customer payment method
       tags:
         - admin-payment-methods
@@ -42936,6 +43398,7 @@ paths:
                 $ref: '#/components/schemas/PaymentMethodInUseErrorResponse'
   /api/customers/{id}:
     get:
+      x-successor: /api/v2025-06/members/:member_id/commerce-profile
       deprecated: true
       summary: Get a customer
       description: Returns one customer with their addresses, payment methods, notes, attributable rep, sponsor, rank and accepted agreements. Company admins also receive subscription counts, metafields and the member id. Returns 404 when the customer does not belong to the company. Requires a company admin Bearer token with permission to view members.
@@ -43081,6 +43544,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/StandardUnauthorizedResponse'
     patch:
+      x-successor: /api/v2025-06/members/:member_id
       deprecated: true
       summary: Update a customer
       description: Updates a customer. Send only the fields to change. `metadata` replaces the stored metadata; use `PATCH /api/customers/{id}/append_metadata` to merge instead. `default_address_attributes` updates the default address, or creates one when the customer has none. Sending null for `phone`, `notes` or `account_id` clears it. Returns the customer in the same shape as `GET /api/customers/{id}`. While email-change approval is on, `email` does not rename the account, so an address equal to the account's is ignored, and a different one is held until the person confirms it, or refused with 409 and `errors.email`. Requires a company admin Bearer token with permission to manage members.
@@ -43106,6 +43570,7 @@ paths:
       requestBody:
         $ref: '#/components/requestBodies/UpdateCustomer'
     put:
+      x-successor: /api/v2025-06/members/:member_id
       deprecated: true
       summary: Update a customer (PUT)
       description: |-
@@ -43289,6 +43754,7 @@ paths:
                 account_manager: jim-halpert
   /api/customers/{id}/update_addresses:
     patch:
+      x-successor: /api/v2025-06/members/:member_id/addresses
       deprecated: true
       summary: Add customer addresses
       description: Adds a new saved address to the customer. Send the address under `customer.addresses_attributes`; set `default` to true to make it the default address. Returns the updated customer. Requires a company admin Bearer token with permission to manage members.
@@ -43430,6 +43896,7 @@ paths:
                   default: false
   /api/customers/{id}/update_attributable_rep:
     patch:
+      x-successor: /api/v2025-06/members/:member_id
       deprecated: true
       summary: Update attributable rep for customer
       description: Sets the rep credited with the customer's future orders. Pass the rep's member id as `customer.user_company_id`, or null to remove the attributable rep. Returns 404 when the rep is not a member of the company. The response adds the customer's `points`, `points_decimal` and `attributable_rep`. Requires a company admin Bearer token with permission to manage members.
@@ -48329,6 +48796,8 @@ paths:
         - bearer_auth: []
   /api/mysite:
     put:
+      x-successor: /api/member/v2026-10/mysite/settings
+      deprecated: true
       operationId: commerce_v0_mysite_put
       summary: Update MySite settings
       tags:
@@ -54129,8 +54598,23 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/StandardUnauthorizedResponse'
+        '409':
+          description: Every line of the `subscription_terms_acceptance_id` with the subscription's plan, variant and quantity already backs a subscription. `meta.subscription_id` names the subscription that holds the line. No subscription is created.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StandardErrorResponse'
+              example:
+                error_message: The subscription terms acceptance line is already used
+                errors:
+                  subscription_terms_acceptance_id:
+                    - has no unused line for this subscription; its line is already used by subscription 184305
+                meta:
+                  request_id: 2e8c5a19-6f3d-4b70-9d41-a7c3e1b5f862
+                  timestamp: '2026-12-01T12:00:00Z'
+                  subscription_id: 184305
         '422':
-          description: Validation failure, including `subscription.metadata` containing platform-reserved keys (the error names them), a `tenure_started_on` in the future, a negative `tenure_offset_orders`, and a tenure seed sent by a caller that may not set one (a shopper, a rep or a public token). `meta.code` is `tax_quote_unavailable` when the country of the `address_id` the request sends uses a tax mode that cannot calculate tax at renewal (Sovos) and the customer is not tax exempt. No subscription is created.
+          description: Validation failure, including `subscription.metadata` containing platform-reserved keys (the error names them), a `tenure_started_on` in the future, a negative `tenure_offset_orders`, and a tenure seed sent by a caller that may not set one (a shopper, a rep or a public token). `meta.code` is `tax_quote_unavailable` when the country of the `address_id` the request sends uses a tax mode that cannot calculate tax at renewal (Sovos) and the customer is not tax exempt. Also a `subscription_terms_acceptance_id` that is unknown, of another company or of another customer, or that has no line with the subscription's plan, variant and quantity. No subscription is created.
           content:
             application/json:
               schema:
@@ -54585,6 +55069,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/StandardUnauthorizedResponse'
+        '404':
+          description: Cart not found or not owned by the authenticated actor, or no customer or subscription plan matches
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StandardErrorResponse'
       requestBody:
         content:
           application/json:
@@ -54616,7 +55106,9 @@ paths:
             type: integer
       responses:
         '200':
-          description: Success
+          description: |-
+            Success. For a caller that is not the customer (an admin, a droplet or another server token), `subscription.subscription_terms_acceptance_id` is the `id` of the subscription-terms acceptance the subscription was created with, or null.
+            For a signed-in admin (not a rep, a shopper, a droplet or another server token), `subscription.renewal_bundle` lists every subscription that renews together with this one, because the points are spent against one renewal order; a subscription that renews alone reports itself as the single member. The key is optional and left out for any other caller. `renewal_bundle.auto_apply_points_state` is `all`, `none` or `mixed` across the members, and a `bundle`-scoped `auto_apply_points` write resolves `mixed`. Each member's `auto_apply_points_available` is sent only to a caller that may read the product's settings (admin tier with products.view), as on the subscription itself.
           content:
             application/json:
               schema:
@@ -54797,6 +55289,14 @@ paths:
                   quantity: 1
                   qv: '40.0'
                   qv_total: '40.0'
+                  renewal_bundle:
+                    auto_apply_points_state: none
+                    members:
+                      - subscription_token: sb_3f9a1c7e5b2d4086
+                        label: Dunder Mifflin 20lb Copy Paper
+                        status: active
+                        auto_apply_points: false
+                        auto_apply_points_available: true
                   renewal_discount_total: 0
                   shipping_fee: 7.5
                   shipping_fee_for_display: $7.50
@@ -54882,6 +55382,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/StandardUnauthorizedResponse'
+        '404':
+          description: Subscription not found or not owned by the authenticated actor
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StandardErrorResponse'
     put:
       summary: Update a subscription
       description: |-
@@ -55244,6 +55750,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/StandardUnauthorizedResponse'
+        '404':
+          description: Subscription not found or not owned by the authenticated actor. Nothing is cancelled.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StandardErrorResponse'
         '422':
           description: The reason is invalid for the caller. Nothing is cancelled.
           content:
@@ -55357,6 +55869,141 @@ paths:
                 $ref: '#/components/schemas/StandardForbiddenResponse'
         '404':
           description: Subscription not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StandardErrorResponse'
+  /api/subscription_terms_acceptances:
+    post:
+      x-fluid-audience: company
+      x-fluid-lint-exempt: Droplets call it beside the unversioned POST /api/subscriptions it feeds; a dated path would need a dated subscriptions controller, a separate change (ENG-5386).
+      summary: Record a member's consent to subscription terms
+      description: 'Droplet-only. Records a member''s consent to a company''s subscription terms given outside checkout, once for the whole screen: one entry in `lines` for each subscription the droplet will create. The company is the installation''s. Returns the acceptance and the `id` to send when creating each subscription. The row stores the exact text whose digest matched and the terms each line showed, and it cannot change afterward. Requires a droplet installation token with the `orders` scope; any other token is refused with 403, even an admin one. Customer, agreement and acceptance of another company are 404. A plan or variant of another company, an agreement that is not an active `subscription_terms` agreement, a digest that matches no live text of the agreement, a key the request does not declare, and every malformed field are 422, and nothing is written.'
+      tags:
+        - subscriptions
+      operationId: commerce_v0_create_subscription_terms_acceptance
+      security:
+        - bearer_auth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SubscriptionTermsAcceptanceCreateRequest'
+            example:
+              subscription_terms_acceptance:
+                customer_id: 123
+                agreement_id: 572567
+                content_digest: 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08
+                surface: subscriptions_widget
+                ip_address: 203.0.113.7
+                user_agent: Mozilla/5.0 (Macintosh)
+                lines:
+                  - subscription_plan_id: 55
+                    variant_id: 789
+                    quantity: 1
+                    product_title: Daily Greens
+                    variant_title: 30 servings
+                    price: '29.99'
+                    currency_code: USD
+                    billing_interval: 1
+                    billing_interval_unit: month
+                    first_bill_on: '2026-12-15'
+      responses:
+        '201':
+          description: The acceptance
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SubscriptionTermsAcceptanceResponse'
+              example:
+                subscription_terms_acceptance:
+                  id: 019e0b2c-7a41-7c3e-9d52-1f6a8b30c4d7
+                  customer_id: 123
+                  agreement_id: 572567
+                  content_digest: 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08
+                  content_snapshot: <p>You authorize recurring charges until you cancel.</p>
+                  surface: subscriptions_widget
+                  accepted_at: '2026-12-01T17:00:00Z'
+                  lines:
+                    - id: 019e0b2c-7a45-7b10-8c2e-5d3f9a41b6e8
+                      subscription_plan_id: 55
+                      variant_id: 789
+                      quantity: 1
+                      product_title: Daily Greens
+                      variant_title: 30 servings
+                      price: '29.99'
+                      currency_code: USD
+                      billing_interval: 1
+                      billing_interval_unit: month
+                      first_bill_on: '2026-12-15'
+                      subscription_id: null
+                meta:
+                  request_id: 3e8b1f2a-6c4d-4a7e-9b10-2d5f8c3a1e67
+                  timestamp: '2026-12-01T17:00:00Z'
+        '401':
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StandardUnauthorizedResponse'
+        '403':
+          description: Not a droplet installation token, or the token lacks the `orders` scope. A droplet installation guard answers with `error` only.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StandardErrorResponse'
+        '404':
+          description: The customer or the agreement is unknown or belongs to another company (errors.customer or errors.agreement).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StandardErrorResponse'
+        '422':
+          description: The agreement is not an active `subscription_terms` agreement, the digest matches no live text, a plan or variant belongs to another company, a key is not declared (`is not allowed`), or a field is missing or malformed. `errors` names the fields; line errors are keyed by line index.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StandardErrorResponse'
+  /api/subscription_terms_acceptances/{id}:
+    get:
+      x-fluid-audience: company
+      x-fluid-lint-exempt: Droplets call it beside the unversioned POST /api/subscriptions it feeds; a dated path would need a dated subscriptions controller, a separate change (ENG-5386).
+      summary: Show a subscription terms acceptance
+      description: 'Droplet-only. Reads back an acceptance by the `id` the create returned, with its lines. It is the proof of what the member accepted. Each line carries `subscription_id`: the subscription created from it, or null while none uses it. Requires a droplet installation token with the `orders` scope; any other token is refused with 403. An id that is malformed, unknown or of another company is 404.'
+      tags:
+        - subscriptions
+      operationId: commerce_v0_show_subscription_terms_acceptance
+      security:
+        - bearer_auth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: The acceptance's public id.
+          schema:
+            type: string
+      responses:
+        '200':
+          description: The acceptance
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SubscriptionTermsAcceptanceResponse'
+        '401':
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StandardUnauthorizedResponse'
+        '403':
+          description: Not a droplet installation token, or the token lacks the `orders` scope.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StandardErrorResponse'
+        '404':
+          description: The acceptance is unknown, malformed, or belongs to another company.
           content:
             application/json:
               schema:
@@ -55533,6 +56180,7 @@ paths:
                       country_num_code: 840
                       default: true
                     can_skip: true
+                    can_undo_skip: false
                     can_pause: true
                     can_change_bill_date: true
                     members:
@@ -55634,6 +56282,7 @@ paths:
                     country_num_code: 840
                     default: true
                   can_skip: true
+                  can_undo_skip: false
                   can_pause: true
                   can_change_bill_date: true
                   members:
@@ -55764,6 +56413,7 @@ paths:
                   billing_interval: 1
                   billing_interval_unit: month
                   can_skip: true
+                  can_undo_skip: false
                   can_pause: true
                   can_change_bill_date: true
                   members:
@@ -55883,6 +56533,7 @@ paths:
                   billing_interval: 1
                   billing_interval_unit: month
                   can_skip: true
+                  can_undo_skip: false
                   can_pause: true
                   can_change_bill_date: true
                   members:
@@ -56001,6 +56652,7 @@ paths:
                   billing_interval: 1
                   billing_interval_unit: month
                   can_skip: true
+                  can_undo_skip: false
                   can_pause: true
                   can_change_bill_date: true
                   members:
@@ -56120,6 +56772,7 @@ paths:
                   billing_interval: 2
                   billing_interval_unit: month
                   can_skip: true
+                  can_undo_skip: false
                   can_pause: true
                   can_change_bill_date: true
                   members:
@@ -56354,6 +57007,7 @@ paths:
                   billing_interval: 2
                   billing_interval_unit: month
                   can_skip: true
+                  can_undo_skip: false
                   can_pause: true
                   can_change_bill_date: true
                   members:
@@ -56467,6 +57121,124 @@ paths:
                   billing_interval: 1
                   billing_interval_unit: month
                   can_skip: true
+                  can_undo_skip: true
+                  can_pause: true
+                  can_change_bill_date: true
+                  members:
+                    - subscription_token: sb_7Qm2VxK9pRtL4wNc8HzJdF
+                      label: Dunder Mifflin 20lb Copy Paper
+                      status: active
+                      can_skip: true
+                      can_pause: true
+                      can_change_bill_date: true
+                    - subscription_token: sb_4Mw9Tc2Kd7Rx5Hb8Lq3Pn
+                      label: Dunder Mifflin Toner Cartridge
+                      status: active
+                      can_skip: true
+                      can_pause: true
+                      can_change_bill_date: true
+                meta:
+                  request_id: 0d6c3f92-8b1e-4a75-9d2c-4f7e1a5b8c30
+                  timestamp: '2026-09-30T14:05:22Z'
+        '401':
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StandardUnauthorizedResponse'
+        '403':
+          description: 'Not an admin or a droplet, missing the subscriptions update permission, or the autoship_profiles feature does not work for the company. A closed feature names the failed check in errors.error: subscription_pro_inactive, setting_off or bundle_subscriptions_off.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StandardErrorResponse'
+        '404':
+          description: The subscription is not the company's, or a token is not its customer's.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SubscriptionProfileErrorResponse'
+        '409':
+          description: The profile changed since the client read it. Nothing was written; reload the profile and try again.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SubscriptionProfileErrorResponse'
+        '422':
+          description: Invalid parameters, or the change was refused. Nothing was written.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SubscriptionProfileErrorResponse'
+  /api/subscriptions/{token}/profile/undo-skip:
+    post:
+      x-fluid-audience: company
+      x-fluid-lint-exempt: Nested under the existing unversioned /api/subscriptions/{token} routes beside /discounts, which the fluid-admin subscription detail page calls; a dated path would need a dated subscriptions controller, a separate change (doc/plans/subscription-pro.md, section 4.8).
+      summary: Undo an autoship profile's skip
+      tags:
+        - subscriptions
+      operationId: commerce_v0_undo_skip_subscription_profile
+      description: |
+        Undoes the profile's pending skip: every member goes back to the date it
+        skipped, so the profile stays together. Offered when the profile's
+        `can_undo_skip` is true. When any member cannot go back
+        (`undo_skip_refused`: no pending skip of one date, or billing holds or
+        already billed that date), nothing is undone.
+
+        Requires the `subscriptions` update permission and an admin, and the
+        autoship_profiles feature to work for the company. The profile is the
+        one whose members are exactly `subscription_tokens`, among the
+        subscriptions of the customer who owns `{token}`. An address or card
+        must be that customer's. The lifecycle notes credit the admin. Returns
+        `403` naming the failed check in `errors.error` when the feature is off,
+        `404` when the subscription is not the company's or a token is not the
+        customer's, `409` with `meta.code` `profile_changed` when the profile's
+        members changed since the client read them, `422` when the change is
+        refused (the reason is in `meta.code`), and `401` when unauthenticated.
+        Responses are not cached.
+      security:
+        - bearer_auth: []
+      parameters:
+        - name: token
+          in: path
+          required: true
+          description: A subscription of the customer whose profile changes.
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            example:
+              subscription_tokens:
+                - sb_7Qm2VxK9pRtL4wNc8HzJdF
+                - sb_4Mw9Tc2Kd7Rx5Hb8Lq3Pn
+            schema:
+              type: object
+              additionalProperties: false
+              required:
+                - subscription_tokens
+              properties:
+                subscription_tokens:
+                  description: The member tokens of the profile, as the client last read them.
+                  type: array
+                  minItems: 2
+                  items:
+                    type: string
+      responses:
+        '200':
+          description: The profile after the change.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SubscriptionProfileWriteResponse'
+              example:
+                profile:
+                  next_bill_date: '2026-11-14'
+                  billing_interval: 1
+                  billing_interval_unit: month
+                  can_skip: true
+                  can_undo_skip: false
                   can_pause: true
                   can_change_bill_date: true
                   members:
@@ -56690,6 +57462,7 @@ paths:
                   billing_interval: 1
                   billing_interval_unit: month
                   can_skip: true
+                  can_undo_skip: false
                   can_pause: true
                   can_change_bill_date: true
                   members:
@@ -56803,6 +57576,7 @@ paths:
                   billing_interval: 1
                   billing_interval_unit: month
                   can_skip: true
+                  can_undo_skip: false
                   can_pause: true
                   can_change_bill_date: true
                   members:
@@ -57100,6 +57874,7 @@ paths:
                   billing_interval: 1
                   billing_interval_unit: month
                   can_skip: true
+                  can_undo_skip: false
                   can_pause: true
                   can_change_bill_date: true
                   members:
@@ -59361,6 +60136,69 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/StandardErrorResponse'
+  /api/subscriptions/{token}/process-now:
+    post:
+      x-fluid-audience: company
+      x-fluid-lint-exempt: Nested under the existing unversioned /api/subscriptions routes beside /retry and /reprocess, which the fluid-admin subscription page calls; a dated path would need a dated subscriptions controller, a separate change, and the legacy company v0 spec has no top-level tags.
+      summary: Process a subscription now
+      description: 'Queues a bill of the subscription''s current cycle now, ahead of its next bill date, and records who asked in the customer audit trail. The early run replaces the current cycle: with a next bill date of 11/8, processing on 11/6 places the order now, the 11/8 run does not happen, and the next bill date becomes 12/8. The billing anchor does not move. A subscription that bills together with siblings (a bundle or autoship profile) bills the whole unit in one order; the response lists every subscription in it. The request is queued, so the order, the new next bill date and the outcome note follow in the background. If the charge declines, or the renewal cannot be priced or created, nothing changes on the subscription: it stays active on its original bill date with no past-due state or dunning, a customer note records why, and the regular run on that date bills it. Refused with 422 when the subscription is not active (a past-due subscription needs reprocess), is disabled or has no next bill date, a billing run already holds it, a subscription that bills with it is paused (resume it first or wait for the bill date), the unit already billed today, or the plan''s billing-cycle limit is reached. Requires a Bearer token with the `subscriptions` retry permission; a customer or rep token is refused.'
+      tags:
+        - subscriptions
+      operationId: commerce_v0_process_subscription_now
+      security:
+        - bearer_auth: []
+      parameters:
+        - name: token
+          in: path
+          required: true
+          description: The subscription token.
+          schema:
+            type: string
+      responses:
+        '202':
+          description: The run was queued. process_now.subscription_ids lists every subscription that bills in the order, sorted by id.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JsonValue'
+              example:
+                subscription:
+                  id: 184305
+                  status: active
+                  next_bill_date: '2026-11-08T14:00:00Z'
+                  subscription_token: sb_3f9a1c7e5b2d4086
+                process_now:
+                  queued: true
+                  subscription_ids:
+                    - 184305
+                    - 184306
+                meta:
+                  request_id: f24c7a19-6d3e-4b80-8e52-1c9a5d7f3b06
+                  timestamp: '2026-11-06T13:38:55Z'
+        '401':
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StandardUnauthorizedResponse'
+        '403':
+          description: Authenticated actor lacks permission to retry subscriptions, or is a customer or a rep
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StandardForbiddenResponse'
+        '404':
+          description: Subscription not found or not owned by the authenticated actor
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StandardErrorResponse'
+        '422':
+          description: The subscription cannot be processed now (not active, past due, disabled, no next bill date, a billing run holds it, a sibling is paused, already billed today, or the billing-cycle limit is reached)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StandardErrorResponse'
   /api/subscriptions/{token}/skip_next_billing:
     post:
       summary: Skip next billing
@@ -60961,6 +61799,7 @@ paths:
     get:
       deprecated: true
       operationId: commerce_v0_user_companies_favorites_get
+      x-successor: /api/member/v2026-10/favorites
       summary: List favorites
       description: Lists your favorites, the items pinned to your personal site, in display order. Favorites always belong to the membership of the token's user in the current company; the `{user_company_id}` segment does not select another member. Filter by item type with `by_type` (for example `product` or `medium`); product prices use `country_id`, falling back to your country. Requires permission to view users.
       tags:
@@ -61029,6 +61868,7 @@ paths:
     post:
       deprecated: true
       operationId: commerce_v0_user_companies_favorites_post
+      x-successor: /api/member/v2026-10/favorites
       summary: Create a favorite
       description: Adds an item to your favorites. Favorites always belong to the membership of the token's user in the current company; the `{user_company_id}` segment does not select another member. `favoriteable_type` must be a shareable type such as `Product`, `Medium`, `Page`, `EnrollmentPack`, `Library`, `Promotion`, `Category`, `Collection`, or `Post`. Returns 400 with validation errors when the type is not shareable or the item is already a favorite. Requires permission to update users.
       tags:
@@ -61095,6 +61935,7 @@ paths:
     patch:
       deprecated: true
       operationId: commerce_v0_user_companies_favorites_bulk_reorder_patch
+      x-successor: /api/member/v2026-10/favorites
       summary: Bulk reorder favorites
       description: Moves several of your favorites to new positions in one call and returns your full favorites list in its new order. Favorites that are not yours are ignored. Favorites always belong to the membership of the token's user in the current company; the `{user_company_id}` segment does not select another member. Requires permission to update users.
       tags:
@@ -61186,6 +62027,7 @@ paths:
     delete:
       deprecated: true
       operationId: commerce_v0_user_companies_favorites_delete
+      x-successor: /api/member/v2026-10/favorites
       summary: Delete favorites
       description: Removes one of your favorites. Favorites always belong to the membership of the token's user in the current company; the `{user_company_id}` segment does not select another member. Returns 404 when the favorite is not yours. Requires permission to update users. Returns a confirmation message as a JSON string.
       tags:
@@ -61477,6 +62319,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/StandardErrorResponse'
+        '409':
+          description: The member changed while it was being created, so nothing was written. Retry the request.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StandardErrorResponse'
         '422':
           description: The request was refused and nothing was written, except for `invite_failed`. Causes are an invalid role (including an archived custom member type or an admin role ID that is not one of the company's roles), an invalid `address` (missing required key, unknown key, or unknown country), a `sponsor_id` that is not found or that is sent with `roles` `admin`, a `rank_id` that is not one of the company's ranks, or `invite_failed`, where the member was created but the invitation failed and `errors.member_id` holds the member's ID.
           content:
@@ -61761,6 +62609,8 @@ paths:
         - bearer_auth: []
   /api/users/{user_id}/links:
     get:
+      x-successor: /api/member/v2026-10/mysite/links
+      deprecated: true
       operationId: commerce_v0_users_links_get
       summary: List user links
       tags:
@@ -61787,6 +62637,8 @@ paths:
       security:
         - bearer_auth: []
     post:
+      x-successor: /api/member/v2026-10/mysite/links
+      deprecated: true
       operationId: commerce_v0_users_links_post
       summary: Create a user link
       tags:
@@ -61814,6 +62666,8 @@ paths:
         - bearer_auth: []
   /api/users/{user_id}/links/bulk_reorder:
     patch:
+      x-successor: /api/member/v2026-10/mysite/links/reorder
+      deprecated: true
       operationId: commerce_v0_users_links_bulk_reorder_patch
       summary: Bulk reorder user links
       tags:
@@ -61853,6 +62707,8 @@ paths:
         - bearer_auth: []
   /api/users/{user_id}/links/{id}:
     patch:
+      x-successor: /api/member/v2026-10/mysite/links/:id
+      deprecated: true
       operationId: commerce_v0_users_links_patch
       summary: Update links
       tags:
@@ -61884,6 +62740,8 @@ paths:
       security:
         - bearer_auth: []
     delete:
+      x-successor: /api/member/v2026-10/mysite/links/:id
+      deprecated: true
       operationId: commerce_v0_users_links_delete
       summary: Delete links
       tags:

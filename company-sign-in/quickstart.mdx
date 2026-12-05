@@ -1,0 +1,186 @@
+---
+title: "Company Sign-In quickstart"
+sidebarTitle: "Quickstart"
+description: "Register a Company Sign-In app, configure openid-client with discovery, run the Authorization Code flow with PKCE, state, and nonce, and read userinfo."
+keywords: ["Company Sign-In", "quickstart", "openid-client", "OpenID Connect", "OIDC", "PKCE", "state", "nonce", "userinfo", "prompt=none"]
+---
+
+<Note>
+  **Early access:** Company Sign-In is not live in production yet. Fluid enables it per company. Fluid registers your app during early access. Contact your Fluid representative or [Fluid support](/help/getting-help) to request early access.
+</Note>
+
+This guide walks you through registering a Company Sign-In app, configuring a stock OpenID Connect library (`openid-client`), running the Authorization Code flow with PKCE (`S256`), `state`, and `nonce`, reading `/userinfo`, and renewing sessions with `prompt=none`.
+
+## Before you start
+
+- Confirm that Fluid has enabled Company Sign-In for your company.
+- Have your app name, app type, and intended audience ready to share with Fluid.
+- Decide on your app's callback URL (for example, `https://portal.northwind.example/callback` in production or `http://localhost:3000/callback` locally).
+
+<Steps>
+  <Step title="Register your app">
+    During early access, Fluid registers the app for your company. Send your Fluid representative or [Fluid support](/help/getting-help):
+
+    - Your app's name and app type (for example, a server-rendered web app).
+    - Your production and local-development redirect URIs.
+    - Who should sign in: reps, customers, or both. See [Who can sign in](/company-sign-in/overview#who-can-sign-in).
+
+    Only public PKCE apps are supported during early access. Your app receives no client secret, including when it runs on a server.
+
+    **Redirect URI rules:**
+
+    - Use `https://`, except `http://localhost:<port>/...` or `http://127.0.0.1:<port>/...` with an explicit port for local development.
+    - Do not include wildcards (`*`), fragments (`#`), user info (`user:pass@`), backslashes, or whitespace.
+    - Use the same URI **byte for byte** at both `/authorize` and `/token`, including the local-development port.
+
+    For example, send `https://portal.northwind.example/callback` for production and `http://localhost:3000/callback` for local development.
+
+    Fluid gives you your app's `client_id` and your company's `issuer` URL. Store both in your app's environment configuration.
+
+    To request changes to your app's redirect URIs or audience, or to revoke the app, contact your Fluid representative or [Fluid support](/help/getting-help).
+
+    **Where `<company-slug>` comes from:** Fluid confirms the slug in the issuer URL it gives you (`https://identity.fluid.app/c/<company-slug>`). It defaults to your company's Fluid subdomain in lowercase and stays the same across your company's apps. Use the supplied issuer URL exactly.
+  </Step>
+
+  <Step title="Configure a stock OpenID Connect library">
+    Install [`openid-client`](https://www.npmjs.com/package/openid-client) (v6 or later):
+
+    ```bash
+    npm install openid-client
+    ```
+
+    Configure discovery using your company's issuer URL and your app's `client_id`. Because discovery advertises `ES256` signing, PKCE `S256`, and your company's endpoints under `/c/<company-slug>/`, stock library defaults work with no algorithm overrides:
+
+    ```ts lib/oidc.ts
+    import * as oidc from "openid-client";
+
+    export const SCOPE = "openid profile email fluid";
+
+    export type OidcSettings = {
+      issuer: string;      // e.g. "https://identity.fluid.app/c/<company-slug>"
+      clientId: string;    // e.g. "fca_kq3vx7m2n9p4r6t8w1y5z0b2c4"
+      redirectUri: string; // must match a registered redirect URI byte for byte
+    };
+
+    export async function discover(settings: OidcSettings): Promise<oidc.Configuration> {
+      return oidc.discovery(
+        new URL(settings.issuer),
+        settings.clientId,
+        undefined,
+        oidc.None(),
+      );
+    }
+    ```
+
+    Other stock OpenID Connect libraries — such as `oauth4webapi` (Auth.js v5) and `go-oidc` — also work with standard discovery from `https://identity.fluid.app/c/<company-slug>`. Always rely on discovery rather than hard-coding endpoint URLs.
+  </Step>
+
+  <Step title="Start the sign-in flow with PKCE, state, and nonce">
+    Generate a fresh PKCE `code_verifier`, `S256` `code_challenge`, `state`, and `nonce` on your server before redirecting the browser. Both `state` and PKCE `S256` are required; omitting `state` or sending `plain` returns HTTP `400`.
+
+    ```ts lib/oidc.ts
+    export async function startSignIn(
+      settings: OidcSettings,
+      opts?: { prompt?: "none" | "login"; loginKind?: "shopper" },
+    ) {
+      const config = await discover(settings);
+      const codeVerifier = oidc.randomPKCECodeVerifier();
+      const state = oidc.randomState();
+      const nonce = oidc.randomNonce();
+
+      const parameters: Record<string, string> = {
+        redirect_uri: settings.redirectUri,
+        scope: SCOPE,
+        code_challenge: await oidc.calculatePKCECodeChallenge(codeVerifier),
+        code_challenge_method: "S256",
+        state,
+        nonce,
+      };
+
+      if (opts?.prompt) parameters.prompt = opts.prompt;
+      if (opts?.loginKind) parameters.login_kind = opts.loginKind;
+
+      return {
+        url: oidc.buildAuthorizationUrl(config, parameters),
+        flow: { codeVerifier, state, nonce },
+      };
+    }
+    ```
+
+    Save `flow` (`{ codeVerifier, state, nonce }`) in a short-lived (for example, 10-minute), encrypted, `HttpOnly`, `Secure` cookie with `SameSite=Lax`, then redirect the browser to `url`.
+
+    <Tip>
+      Use `SameSite=Lax`, not `SameSite=Strict`, on your flow cookie. The browser returns to your callback route via a cross-site redirect from Fluid's sign-in page, and browsers do not send `Strict` cookies on cross-site redirects.
+    </Tip>
+  </Step>
+
+  <Step title="Handle the callback and read userinfo">
+    The authorization code is single-use and expires after 60 seconds. Exchange it promptly when Fluid redirects back to your `redirect_uri`:
+
+    1. Read and clear the flow cookie. If it is missing or expired, show a timeout message and let the person sign in again.
+    2. Check whether the query string carries an `error` parameter (such as `login_required` after a silent renewal or `temporarily_unavailable`).
+    3. Build the callback URL from your configured `redirectUri` plus the incoming query string so the `redirect_uri` sent to `/token` matches the registered URI byte for byte.
+    4. Exchange the code with `authorizationCodeGrant`, which authenticates the token endpoint over HTTPS and validates `iss`, `aud`, `exp`, `state`, and `nonce`. (Pass `oidc.enableNonRepudiationChecks` in `discovery` options if you also want `openid-client` to verify the `ES256` signature against JWKS on back-channel token responses.)
+    5. Call `fetchUserInfo` on your server to read the person's live profile and Fluid membership claims.
+
+    ```ts lib/oidc.ts
+    export async function finishSignIn(
+      settings: OidcSettings,
+      search: string,
+      flow: { codeVerifier: string; state: string; nonce: string },
+    ) {
+      const config = await discover(settings);
+      const currentUrl = new URL(settings.redirectUri);
+      currentUrl.search = search;
+
+      const tokens = await oidc.authorizationCodeGrant(config, currentUrl, {
+        pkceCodeVerifier: flow.codeVerifier,
+        expectedState: flow.state,
+        expectedNonce: flow.nonce,
+        idTokenExpected: true,
+      });
+
+      const claims = tokens.claims();
+      if (!claims) {
+        throw new Error("Token response did not include an ID token");
+      }
+
+      // openid-client checks that userinfo.sub matches claims.sub.
+      const userinfo = await oidc.fetchUserInfo(config, tokens.access_token, claims.sub);
+
+      return {
+        issuer: claims.iss,
+        subject: claims.sub,
+        authTime: typeof claims.auth_time === "number" ? claims.auth_time : null,
+        userinfo: userinfo as Record<string, unknown>,
+        accessToken: tokens.access_token,
+        expiresIn: tokens.expiresIn() ?? 600,
+      };
+    }
+    ```
+
+    Create your app's own encrypted `HttpOnly` session cookie using the returned claims:
+
+    - **Key users by `(issuer, subject)`.** Never key users by `email`, because email addresses can change. Never link an existing local account by `email` unless `email_verified` is `true`.
+    - **Cap your session cookie lifetime to `expiresIn` (at most 10 minutes).** Because early access has no refresh tokens or sign-out notifications yet, capping your app session to `expiresIn` keeps your app in sync with Fluid sign-outs.
+    - **Keep `accessToken` on your server.** Never expose it to browser JavaScript, and never send it to the Fluid API.
+  </Step>
+
+  <Step title="Renew sessions silently with prompt=none">
+    Access tokens and ID tokens expire after 10 minutes (`expires_in: 600` by default). People do **not** have to sign in again every 10 minutes.
+
+    When your app's session cookie expires on a page navigation, redirect the browser to your authorization endpoint with `prompt: "none"`:
+
+    ```ts
+    const { url, flow } = await startSignIn(settings, { prompt: "none" });
+    // Store flow in your short-lived SameSite=Lax cookie, then redirect to url.
+    ```
+
+    - If the person's Fluid session is still active and valid for your company, Fluid redirects straight back to your callback with a fresh `code` and no sign-in screen.
+    - If the person signed out of Fluid or lost membership at your company, Fluid redirects back with `error=login_required`. Clear any local state and treat the person as signed out.
+  </Step>
+</Steps>
+
+## Next steps
+
+Read the [Company Sign-In reference](/company-sign-in/reference) for the full list of endpoints, scopes, claims, `email_verified` rules, error codes, and sign-out behavior.
