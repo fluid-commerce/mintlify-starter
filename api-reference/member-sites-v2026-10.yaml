@@ -2108,7 +2108,7 @@ components:
           description: The branch site's absolute public address, `https://<storefront>/sites/<branch handle>`. A branch is private, so it opens only for its owner and company admins, and for the site's editors while SITE_STAGING or SITE_BRANCHES is on for the company. Null when the company's storefront serves no member sites.
         parent_changed:
           type: boolean
-          description: Whether the parent's published content is no longer what the branch started from. False when the branch is made, true once the parent publishes a change.
+          description: Whether the parent's published content is no longer what the branch started from. False when a branch is made from live, true once the parent publishes a change. A branch made from another branch starts as that branch is, so it is true when that branch was already behind live.
         created_at:
           type: string
           format: date-time
@@ -2215,6 +2215,14 @@ components:
           maxLength: 40
           pattern: '^[a-z0-9]+(-[a-z0-9]+)*$'
           description: Lowercase letters and digits separated by single hyphens. Omit it to name the branch `staging`.
+        source_branch:
+          type:
+          - string
+          - 'null'
+          minLength: 1
+          maxLength: 40
+          pattern: '^[a-z0-9]+(-[a-z0-9]+)*$'
+          description: 'The slug of a branch of the same site to start the new branch from. Omit it, or send null, to start from live, which is the default; `live` is not a value, because it names no branch. The new branch is a copy of that branch''''s latest published version: its files, its database tables with no rows, and a Git ref that starts at the commit that version was built from. Edits in a folder that were not published to the source are not included, so publish it first. The source''''s own variables and secrets are not copied. The new branch is still a branch of the site, and promote still goes to live. Needs `SITE_BRANCHES` on for the company: without it the field is refused as an unknown field. A slug that names no branch of the site, or one the caller may not open, is a 404.'
     SiteBranchEnvelope:
       type: object
       description: One branch.
@@ -2232,7 +2240,7 @@ components:
       - meta
     SiteBranchPromote:
       type: object
-      description: The optional confirmation of a promote. Send `confirm_migrations`, from a `422` `destructive_change_unconfirmed` refusal, after the person said yes, with the refusal's `bundle_id` when you have it; omit both otherwise. Any other field is refused as an unknown field.
+      description: The optional confirmation of a promote. Send `confirm_migrations`, from a `422` `destructive_change_unconfirmed` refusal, after the person said yes, with the refusal's `bundle_id` when you have it; omit both otherwise. Send `confirm_unsourced_live` as `true` with the refusal's `live_bundle_id`, from a `409` `live_unsourced` refusal with `details.confirmable`, after the person said yes, to promote over a live version published without its source. Any other field is refused as an unknown field.
       additionalProperties: false
       properties:
         confirm_migrations:
@@ -2248,6 +2256,13 @@ components:
           type: string
           format: uuid
           description: The branch's bundle the refusal named (`details.bundle_id`), taken only with `confirm_migrations`. When the branch has published another since, the promote is refused with `409` `branch_changed`. Without it, the confirmation is for the bundle the branch serves now.
+        confirm_unsourced_live:
+          type: boolean
+          description: 'Promote although the live version was published without its source (with `--no-source`, or by an inline deploy), so the branch cannot be checked against it: changes made straight to live that the branch lacks are not detected and are replaced. Send `true` only after the person said yes to a `409` `live_unsourced` refusal whose `details.confirmable` is `true`, with that refusal''s `details.live_bundle_id` as `live_bundle_id`. It changes nothing when the live version has a source, and `false` is the same as leaving it out. The branch''s own source commit, the default branch, the schema and `confirm_migrations` are still checked, so a promote that also holds destructive migrations needs both confirmations. The undo is the same as for any promote: `replaced_bundle_id` is the unsourced version it replaced.'
+        live_bundle_id:
+          type: string
+          format: uuid
+          description: The live bundle the refusal showed (`details.live_bundle_id`), taken only with `confirm_unsourced_live` set to `true`, which needs it. The promote goes ahead only while that bundle is still the live one; when another version went live since, it is refused again with `409` `live_unsourced` naming the new `details.live_bundle_id` (or `live_changed` if the new version has a source the branch lacks), so the person confirms what is live now.
     SiteBranchBase:
       type: object
       description: The body of a base record takes no field; the base is always the parent's live bundle.
@@ -2379,7 +2394,7 @@ components:
           description: Whether shared staging (SITE_STAGING or SITE_BRANCHES) is released for the company. While it is false, promoting a branch and reading its base answer 404.
         branch_limit:
           type: integer
-          description: How many branches a site of the company may hold, 15 while the company has `SITE_BRANCHES` on, else 1. A site at this many answers 409 `branch_limit` to a create.
+          description: How many branches a site of the company may hold, 10 while the company has `SITE_BRANCHES` on, else 1. A create on a site that holds this many or more answers 409, `branch_limit` while the company has `SITE_BRANCHES` on and `branch_exists` while it does not; a site that already holds more keeps its branches.
         meta:
           "$ref": "#/components/schemas/ResponseMeta"
       required:
@@ -5724,7 +5739,11 @@ paths:
         '404':
           "$ref": "#/components/responses/NotFound"
         '409':
-          "$ref": "#/components/responses/Conflict"
+          description: 'The branch is the source of a branch that is not finished yet (`source_branch_in_use`): its files, tables or Git ref are still being copied from it. Wait for that branch to finish, or delete it first. Or the site changed since it was read, or another request is changing it: read it again and retry.'
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorEnvelope"
   "/api/member/v2026-10/sites/{id}/publish":
     parameters:
     - "$ref": "#/components/parameters/SiteId"
@@ -7979,7 +7998,7 @@ paths:
     - "$ref": "#/components/parameters/SiteIdPath"
     get:
       summary: List a site's branches
-      description: The branches of one of the member's sites, or of a site the member is an editor of, `staging` first and then the oldest. An editor is not shown a branch closed to share holders (inactive, locked by a company admin or taken down), since it could not open it. An editor edits a branch's drafts through `/sites/{site_id}/files` with the branch's `site_id`. While `SITE_STAGING` or `SITE_BRANCHES` is on for the company, an editor of a member's site also makes and deletes its branches, as the site's owner does; otherwise an editor cannot make or delete a branch, and an editor of a company site never can. A site holds at most fifteen branches, or one while the company does not have `SITE_BRANCHES` on, so the list is not paged. The list is not cached (`max-age=0`) and can be revalidated with an ETag.
+      description: The branches of one of the member's sites, or of a site the member is an editor of, `staging` first and then the oldest. An editor is not shown a branch closed to share holders (inactive, locked by a company admin or taken down), since it could not open it. An editor edits a branch's drafts through `/sites/{site_id}/files` with the branch's `site_id`. While `SITE_STAGING` or `SITE_BRANCHES` is on for the company, an editor of a member's site also makes and deletes its branches, as the site's owner does; otherwise an editor cannot make or delete a branch, and an editor of a company site never can. A site holds at most ten branches, or one while the company does not have `SITE_BRANCHES` on, so the list is not paged. A site made under the earlier limit of fifteen keeps the branches it has, so its list can hold more than ten; only a create is refused. The list is not cached (`max-age=0`) and can be revalidated with an ETag.
       operationId: member_site_branches_index
       tags:
       - site-branches
@@ -8020,7 +8039,7 @@ paths:
                     live_data_fallback: null
                     copy_live_data_confirmation: This copies live's current rows into this branch and replaces the rows it has. Anyone with Can edit on this site can open the branch and may be able to see the copied rows.
                 staging_enabled: true
-                branch_limit: 15
+                branch_limit: 10
                 meta:
                   request_uuid: '0192f4c8-5b6c-7d74-a3e8-0f1a2b3c4d5e'
                   timestamp: '2026-09-30T15:08:21Z'
@@ -8044,10 +8063,11 @@ paths:
 
         While `SITE_STAGING` or `SITE_BRANCHES` is on for the company, an editor of a member's site (a member with an `edit` share) branches it too, as the site's owner does: the branch is the owner's, and the editor is recorded as its creator. An editor of a company site cannot, and without either flag an editor cannot branch a site.
 
-        Edit the branch with the files and pages operations and publish it with the publish operation, using `site_id` as the site id. A site holds one branch, or up to fifteen while the company has `SITE_BRANCHES` on; at the limit, delete a branch to make another. The slug `main` is reserved, and with `SITE_BRANCHES` on so are `live`, `production` and `master`. A draft site, a taken-down site and a branch cannot be branched, and a site holding a binary asset cannot be branched. The body is optional.
+        Edit the branch with the files and pages operations and publish it with the publish operation, using `site_id` as the site id. A site holds one branch, or up to ten while the company has `SITE_BRANCHES` on; at the limit, delete a branch to make another. A site that already holds more than ten branches, from the earlier limit of fifteen, keeps them and cannot make another until it holds fewer than ten. The slug `main` is reserved, and with `SITE_BRANCHES` on so are `live`, `production` and `master`. A draft site, a taken-down site and a branch cannot be branched, and a site holding a binary asset cannot be branched. The body is optional.
 
         For a gateway-served V1 parent, prepares an independent copy of its current bundle. While branches are released to the company (the `SITE_BRANCHES` company flag), the branch is ready when the request answers. Before it responds, the branch's database is given the parent's tables and indexes (no rows, because a branch's rows are its own, written by using the branch), the files are copied and the branch is published, so the answer's `status` is `published`. Only a gateway failure or timeout in that request leaves the branch a private draft (`status` `draft`); the background sweep then copies what is left and publishes it through the normal bundle publisher, and reading the branch's status shows when it is published. A database schema change on the parent during copying can prevent publication of the captured bundle; the branch remains unserved and its failed bundle is visible through the bundle list. Editing a V1 branch uses its app files and bundle operations, rather than the older Liquid file operations.
 
+        Start from another branch. With `source_branch` the branch starts from that branch's latest published version instead of from live (see the field). A branch that is not usable as a source is refused with its own `error`: `source_branch_deleted` (409, it was deleted while the request ran), `source_branch_not_ready` (409, it is a draft or has nothing published yet), `source_branch_unsourced` (422, its published version records no source commit; publish it from its source files), `source_branch_ref_pending` (409, its Git ref is not created yet), `source_branch_database_busy` (409, its database is being copied, reset, restored or changed; try again shortly), `source_branch_database_legacy` (422, its database was copied before migration digests were recorded; reset it with `next_step` `database-reset`, then try again), `source_branch_unsupported` (422, the site is not a gateway site; branch from live) and `source_branch_not_shared` (403, it was made before branches had a Git ref, so nothing can start from it for anyone; start from live, or make that branch again from live so it gets one). A branch made from a source that is behind live starts with `parent_changed` true, and promote is refused with `live_changed` until it is updated from live.
       operationId: member_site_branches_create
       tags:
       - site-branches
@@ -8059,7 +8079,8 @@ paths:
             schema:
               "$ref": "#/components/schemas/SiteBranchCreate"
             example:
-              slug: staging
+              slug: qa-fix
+              source_branch: qa
       responses:
         '201':
           description: The new private branch. A V1 branch is published when this answers (`status` `published`) unless a gateway failure or timeout interrupted the copy, in which case it is a draft that the background sweep finishes (`status` `draft`). A failed database provisioning attempt keeps the accepted draft for automatic retry; publication waits until its database is ready.
@@ -8094,17 +8115,21 @@ paths:
         '401':
           "$ref": "#/components/responses/Unauthorized"
         '403':
-          "$ref": "#/components/responses/ReadOnlyCredential"
+          description: 'The valid member credential is read-only (a member JWT, or a portal JWT minted read-only), or belongs to a sandbox test company that cannot be reached now, because sandbox access is turned off for its live company or the live company was deleted. Also `source_branch_not_shared`: the branch to start from was made before branches had a Git ref. Start from live, or make that branch again from live so it gets one.'
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorEnvelope"
         '404':
           "$ref": "#/components/responses/NotFound"
         '409':
-          description: The site already holds as many branches as it may (`branch_limit`, with the limit in `error.details.limit`), or the slug is taken (`branch_exists`), or the site was being changed and the branch was not made. Delete a branch or choose another slug, or read the site again and retry. While `SITE_BRANCHES` is off for the company, a second branch answers `branch_exists` with "The site already has a branch".
+          description: The site already holds as many branches as it may (`branch_limit`, with the limit in `error.details.limit`), or the slug is taken (`branch_exists`), or the site was being changed and the branch was not made. Delete a branch or choose another slug, or read the site again and retry. Also a branch to start from that is not ready, with `error.details.error` `source_branch_deleted`, `source_branch_not_ready`, `source_branch_ref_pending` or `source_branch_database_busy` (try again shortly, or choose another branch). While `SITE_BRANCHES` is off for the company, a second branch answers `branch_exists` with "The site already has a branch".
           content:
             application/json:
               schema:
                 "$ref": "#/components/schemas/ErrorEnvelope"
         '422':
-          description: The site is a draft, was taken down, or is a branch; the member already owns 25 sites, a branch included unless the company has `SITE_BRANCHES` on; the site holds a file that cannot be copied (such as a binary asset) or more pages than a site may; the slug is malformed or reserved; or the body holds an unknown field.
+          description: The site is a draft, was taken down, or is a branch; the member already owns 25 sites, a branch included unless the company has `SITE_BRANCHES` on; the site holds a file that cannot be copied (such as a binary asset) or more pages than a site may; the slug is malformed or reserved; or the body holds an unknown field, which includes `source_branch` while `SITE_BRANCHES` is off. Also a branch to start from that cannot be used, with `error.details.error` `source_branch_unsourced`, `source_branch_database_legacy` (with `next_step` `database-reset`) or `source_branch_unsupported`; or a malformed `source_branch`.
           content:
             application/json:
               schema:
@@ -8173,7 +8198,7 @@ paths:
           "$ref": "#/components/responses/NotFound"
     delete:
       summary: Delete a site's branch
-      description: Deletes the branch and its own site, with its pages, files and menus. The parent does not change. Deleting the parent, or the branch's site, deletes the branch too. While `SITE_STAGING` or `SITE_BRANCHES` is on for the company, an editor of a member's site deletes its branches as the site's owner does; an editor of a company site cannot.
+      description: Deletes the branch and its own site, with its pages, files and menus. The parent does not change. Deleting the parent, or the branch's site, deletes the branch too. A branch that another branch is being made from cannot be deleted until that branch is finished (`source_branch_in_use`, 409); deleting the parent is never refused for it. While `SITE_STAGING` or `SITE_BRANCHES` is on for the company, an editor of a member's site deletes its branches as the site's owner does; an editor of a company site cannot.
       operationId: member_site_branches_destroy
       tags:
       - site-branches
@@ -8188,7 +8213,11 @@ paths:
         '404':
           "$ref": "#/components/responses/NotFound"
         '409':
-          "$ref": "#/components/responses/Conflict"
+          description: 'The branch is the source of a branch that is not finished yet (`source_branch_in_use`): its files, tables or Git ref are still being copied from it. Wait for that branch to finish, or delete it first. Or the site changed since it was read, or another request is changing it: read it again and retry.'
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorEnvelope"
   "/api/member/v2026-10/sites/{site_id}/branches/{slug}/source-commits":
     parameters:
     - "$ref": "#/components/parameters/SiteIdPath"
@@ -8287,7 +8316,7 @@ paths:
     post:
       summary: Promote a site's branch
       description: |
-        Makes the branch's published version the site's live one. The branch's published bundle records the source commit it was built from, and the site's live bundle the commit it was built from. The promote goes ahead only when the branch's commit contains the live commit and the site repository's default branch: it moves the default branch to the branch's commit (never forced), then publishes the branch's bundle on the site, holding it to every rule of a bundle publish. So a promote never replaces a live version the branch does not have. When the site already serves the branch's version, nothing changes and the answer has no `replaced_bundle_id`. Undo a promote by making `replaced_bundle_id` current again (`POST /sites/{site_id}/bundles/{bundle_id}/current`), sending `expected_current_bundle_id` set to the promote's `bundle_id`: the undo then goes ahead only while the site still serves the version the promote made, and is refused with `409` (`live_changed`) once another version went live, because it would remove that version too. Publish the change you want as a new version instead.
+        Makes the branch's published version the site's live one. The branch's published bundle records the source commit it was built from, and the site's live bundle the commit it was built from. The promote goes ahead only when the branch's commit contains the live commit and the site repository's default branch: it moves the default branch to the branch's commit (never forced), then publishes the branch's bundle on the site, holding it to every rule of a bundle publish. So a promote never replaces a live version the branch does not have. The one exception is a live version published without its source (with `--no-source`, or by an inline deploy), which has no commit to compare: that promote is refused with `409` `live_unsourced`, and, once the person accepts that changes made straight to live are not compared and will be replaced, sent again with `confirm_unsourced_live: true` and the refusal's `live_bundle_id` it goes ahead while that version is still live. When the site already serves the branch's version, nothing changes and the answer has no `replaced_bundle_id`. Undo a promote by making `replaced_bundle_id` current again (`POST /sites/{site_id}/bundles/{bundle_id}/current`), sending `expected_current_bundle_id` set to the promote's `bundle_id`: the undo then goes ahead only while the site still serves the version the promote made, and is refused with `409` (`live_changed`) once another version went live, because it would remove that version too. Publish the change you want as a new version instead.
 
         Anyone who may edit the site's drafts promotes: its owner, and a member with an edit share, who on the branch has the owner's rights. When the branch's schema holds destructive migrations, the first promote is refused with `422` naming them; promote again with `confirm_migrations` once the person said yes.
 
@@ -8342,7 +8371,7 @@ paths:
 
             - `nothing_to_promote`: the branch has published nothing; publish to it first.
             - `staging_unsourced`: the branch's published version records no source commit GitHub knows, or the site's repository is not connected; publish the branch from its source.
-            - `live_unsourced`: the live version was published without its source (with `--no-source`, or by an inline deploy); publish the site again from source, then update the branch from live.
+            - `live_unsourced`: the live version was published without its source (with `--no-source`, or by an inline deploy), so the branch cannot be checked against it. Publish the site again from source, then update the branch from live; or, once the person accepts that changes made straight to live are not compared and will be replaced, send the same promote with `confirm_unsourced_live: true` and `live_bundle_id` set to `details.live_bundle_id`. `details.confirmable` is `true` when that is possible, and absent when the site serves no version.
             - `live_changed`: the live version has changes the branch does not have; update the branch from live, publish it, and promote again.
             - `source_changed`: the repository's default branch has commits the branch does not have; update the branch from live, publish it, and promote again.
             - `branch_changed`: `bundle_id` is not the branch's published bundle, which changed since its migrations were shown; promote again without `confirm_migrations` to see the new ones.
