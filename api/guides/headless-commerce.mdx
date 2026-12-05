@@ -167,12 +167,18 @@ A few cart operations, such as setting the volume rep, also need a Bearer token.
 
     The cart lists its checkout agreements under `agreements`. Accept every agreement whose `required` is true by passing its id in `accepted_agreement_ids`, in the JSON request body; a checkout without them is refused with `422`.
 
+    To keep a record of how the shopper accepted them, also send `agreement_consent` in the same body. Its `surface` is `checkout_form` (the checkboxes on your checkout page) or `express_sheet` (the agreement sheet an express wallet button opens). With `express_sheet`, `wallet` names that wallet: `apple_pay`, `google_pay`, `paypal`, `venmo` or `paylater`. `opened_agreement_ids` lists the accepted agreements whose full text the shopper opened. Leave it out if you don't track that: an empty list records that the shopper opened none. Every part is optional, and the whole object is a record only: it never decides whether checkout proceeds, and Fluid ignores it unless `accepted_agreement_ids` is in the same request. If you're an agent checking out for a shopper, send only what you actually showed them.
+
     ```bash
     curl -X POST "https://api.fluid.app/api/checkout/v2026-04/carts/ct_7Hq2Kd9Rm4bV1nX/complete?payment_uuid=pay_3Fd8Qw" \
       -H "Content-Type: application/json" \
       -H "Idempotency-Key: 2f6b1c8a-checkout-01" \
       -d '{
-        "accepted_agreement_ids": [5521, 5522, 5523]
+        "accepted_agreement_ids": [5521, 5522, 5523],
+        "agreement_consent": {
+          "surface": "checkout_form",
+          "opened_agreement_ids": [5521]
+        }
       }'
     ```
 
@@ -251,11 +257,57 @@ If the company has no payment account yet, `complete` is refused with `422`, and
 
 When you've checked the order, refund it in full and cancel it with `POST /api/refunds`, using the order's numeric `id` from the order response, `type` `all` and `cancel_order` true. This needs the merchant's Bearer token with permission to update refunds, and with the `orders.delete` permission (**Cancel and delete orders**) to cancel; without it, the request is refused. No cart-token route cancels an order. The refund and the cancellation send their own order webhooks, and customer emails where the company has them turned on.
 
+## Manage the shopper's subscriptions
+
+A cart line marked as a subscription becomes a subscription when the checkout completes. After that, the shopper, or an agent acting for them, manages it on the same Checkout API.
+
+These operations act as the signed-in shopper, so they need the shopper's own Bearer token: the customer token Fluid issues when the shopper signs in to the store. An agent can't get that token by itself; the shopper has to sign in. A public token returns `401`. A subscription that isn't the signed-in shopper's returns `404`, as if it didn't exist.
+
+| To | Call |
+| --- | --- |
+| List the shopper's subscriptions | `GET /api/checkout/v2026-04/subscriptions` |
+| Read one, with its plan, items and schedule | `GET /api/checkout/v2026-04/subscriptions/{token}` |
+| Skip the next order | `POST /api/checkout/v2026-04/subscriptions/{token}/skip` |
+| Undo that skip | `POST /api/checkout/v2026-04/subscriptions/{token}/undo_skip` |
+| Pause, until it's resumed or for a fixed window (`next_bill_date` or `number_of_orders`, not both) | `POST /api/checkout/v2026-04/subscriptions/{token}/pause` |
+| Resume a paused subscription | `POST /api/checkout/v2026-04/subscriptions/{token}/resume` |
+| Cancel straight away | `POST /api/checkout/v2026-04/subscriptions/{token}/cancel` |
+
+Each change returns `422` when the subscription can't make it in its current state, for example a skip when the next cycle can't be skipped. A cancel can carry the shopper's `reason_code` and `reason_text`; without one, Fluid records the reason as `unknown`.
+
+### Subscriptions that renew together
+
+When the company uses Subscription Pro, two or more of a shopper's subscriptions can renew as one order. They share a next bill date, payment method, plan cadence and timezone. The reference calls this group an autoship profile. Reading a subscription with `GET /api/checkout/v2026-04/subscriptions/{token}` returns its group in `profile`, or `null` when it renews alone. Each entry in `profile.members` has the subscription's `subscription_token`, its product `label` and its `status`.
+
+Change the group as a whole, so its subscriptions keep renewing together. Each call takes every member's token in `subscription_tokens`, as the agent last read them.
+
+| To | Call |
+| --- | --- |
+| Skip the whole group's next shipment | `POST /api/checkout/v2026-04/subscription-profiles/skip` |
+| Undo that skip, so every subscription goes back to the date it skipped | `POST /api/checkout/v2026-04/subscription-profiles/undo-skip` |
+| Skip one item's next shipment (`subscription_token`); it rejoins the group after that | `POST /api/checkout/v2026-04/subscription-profiles/skip-item` |
+| Move every subscription to one new `next_bill_date` | `POST /api/checkout/v2026-04/subscription-profiles/reschedule` |
+| Pause every subscription until one date (`resume_on`) | `POST /api/checkout/v2026-04/subscription-profiles/pause` |
+| Resume the paused subscriptions on the group's next bill date | `POST /api/checkout/v2026-04/subscription-profiles/resume` |
+
+Check the group's flags before offering a change. `can_skip`, `can_undo_skip`, `can_pause` and `can_change_bill_date` are false when any subscription in the group can't make that change, and the call is then refused. A refused change returns `422` with the reason in `meta.code`, and nothing is written: if one subscription can't skip, none is skipped. A date earlier than a subscription's schedule places and charges an order early, so the call is refused with `early_order_confirmation_required` unless it sends `confirm_early_order` as true; ask the shopper first. A `409` with `profile_changed` means the group changed since the agent read it: read it again and retry with the current tokens. A `404` means a token isn't the shopper's or the company doesn't offer these groups.
+
+### Cancel with the merchant's save offers
+
+When the company uses the Subscription Pro cancel flow, cancel through a session, so the shopper sees the reasons and save offers the merchant set up:
+
+1. Start a session with `POST /api/checkout/v2026-04/subscriptions/{subscription_token}/cancellation-sessions`. The response lists the reasons the merchant shows, in order. It returns `404` when the company can't use the cancel flow; use the plain cancel above instead.
+2. Send the shopper's reason with `POST /api/checkout/v2026-04/subscriptions/{subscription_token}/cancellation-sessions/{id}/reason` and a `reason_code`. The response holds at most two save offers, each with an `offer_id` and a preview of the next order date and amount.
+3. If the shopper takes an offer, send its `offer_id` to `POST /api/checkout/v2026-04/subscriptions/{subscription_token}/cancellation-sessions/{id}/accept`, plus the shopper's `variant_id` for a `swap` offer or `variant_ids` for a `free_gift` offer. A `contact_support` offer can't be accepted. The subscription stays, and the session's `outcome` becomes `saved`.
+4. Otherwise, call `POST /api/checkout/v2026-04/subscriptions/{subscription_token}/cancellation-sessions/{id}/cancel`.
+
+The shopper can cancel at every step: every session response carries `cancel_now_allowed` as true, so never make the shopper take an offer to leave. A session lasts 30 minutes. After that, the reason and accept steps return `409`, and cancel still works.
+
 ## Related surfaces
 
 - **Cart payment** — card tokenization, 3D Secure, and wallet payments live on the cart payment surface; see the Cart payment endpoints reference.
 - **Storefront** — browse and search the product catalog on the Storefront endpoints reference.
-- **Subscriptions** — the checkout surface also manages the subscriptions a cart creates; see the subscription operations in the reference.
+- **Subscriptions** — the checkout surface also manages the subscriptions a cart creates; see [Manage the shopper's subscriptions](#manage-the-shoppers-subscriptions).
 
 ## Next steps
 
