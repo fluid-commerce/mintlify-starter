@@ -319,6 +319,7 @@ components:
                 apply_to_volume: true
                 allow_skipping: true
                 allow_pausing: true
+                allow_bill_date_change: true
                 max_skips: 3
                 allow_max_billing_cycles: false
                 max_billing_cycles: null
@@ -605,6 +606,7 @@ components:
               remaining_customer_points_decimal: "1250.0000"
               max_applicable_points: 1250
               points_unavailable_in_market: false
+              points_unavailable_reason: null
               max_applicable_points_decimal: "1250.0000"
               total_creditable_points: 110
               total_creditable_points_decimal: "110.0000"
@@ -1047,6 +1049,7 @@ components:
           remaining_customer_points_decimal: "1250.0000"
           max_applicable_points: 1250
           points_unavailable_in_market: false
+          points_unavailable_reason: null
           max_applicable_points_decimal: "1250.0000"
           total_creditable_points: 110
           total_creditable_points_decimal: "110.0000"
@@ -1401,6 +1404,7 @@ components:
           remaining_customer_points_decimal: "1250.0000"
           max_applicable_points: 1250
           points_unavailable_in_market: false
+          points_unavailable_reason: null
           max_applicable_points_decimal: "1250.0000"
           total_creditable_points: 110
           total_creditable_points_decimal: "110.0000"
@@ -2507,7 +2511,9 @@ components:
       - billing_interval_unit
       - members
       - can_skip
+      - can_undo_skip
       - can_pause
+      - can_change_bill_date
       properties:
         next_bill_date:
           description: The date every member bills next, in the members'
@@ -2528,8 +2534,14 @@ components:
         can_skip:
           description: Whether the whole profile can skip its next shipment. It is false when any member cannot, because its plan does not allow skipping, its skips are used up or its bill date has passed. The skip write refuses then, so hide the control.
           type: boolean
+        can_undo_skip:
+          description: Whether the whole profile can undo its pending skip, so every member goes back to the date it skipped together. It is false unless every member holds a pending skip of one date. The undo write refuses then with undo_skip_refused, so hide the control.
+          type: boolean
         can_pause:
           description: Whether the whole profile can pause. It is false when any member's plan does not allow pausing (allow_pausing). The pause write refuses then with pausing_not_allowed, so hide the control.
+          type: boolean
+        can_change_bill_date:
+          description: Whether a shopper may move this date, by the rule the date write enforces (BillDateChangePolicy). false when any member's plan turns date changes off.
           type: boolean
         members:
           description: Every member, ascending by subscription id, including this
@@ -2545,6 +2557,7 @@ components:
             - status
             - can_skip
             - can_pause
+            - can_change_bill_date
             properties:
               subscription_token:
                 type: string
@@ -2562,6 +2575,9 @@ components:
                 type: boolean
               can_pause:
                 description: Whether this member can pause, by the rule the pause writes enforce. It is false when its plan does not allow pausing (allow_pausing). Resume is always allowed.
+                type: boolean
+              can_change_bill_date:
+                description: Whether a shopper may move this member's date, by the rule the date write enforces (BillDateChangePolicy). It is false when this member's own plan turns date changes off (allow_bill_date_change).
                 type: boolean
         shipping_method:
           description: |
@@ -2669,6 +2685,68 @@ components:
         free_shipping:
           description: True when a free-shipping discount makes the renewal charge no shipping.
           type: boolean
+        meta:
+          "$ref": "#/components/schemas/Meta"
+    SubscriptionProfileRenewalEstimate:
+      description: |
+        What the profile's next renewal order charges, quoted now for the whole
+        profile as one order. The amounts are decimal strings in `currency_code`.
+        Prices, tax rates and shipping rates can change before the renewal, so
+        show it as an estimate.
+      type: object
+      additionalProperties: false
+      required:
+      - subtotal
+      - discount_total
+      - shipping_amount
+      - tax_total
+      - tax_inclusive
+      - total
+      - currency_code
+      - calculated_at
+      properties:
+        subtotal:
+          description: The items and paid milestone items before discounts.
+          type: string
+        discount_total:
+          description: The renewal discounts.
+          type: string
+        shipping_amount:
+          description: The shipping the order charges, zero when it is waived.
+          type: string
+        tax_total:
+          description: The tax on the order.
+          type: string
+        tax_inclusive:
+          description: True when the prices already carry `tax_total`, so `total` does not add it again.
+          type: boolean
+        total:
+          description: What the renewal charges, with tax and shipping, before any points the customer redeems.
+          type: string
+        currency_code:
+          description: The currency of every amount.
+          type: string
+        calculated_at:
+          description: When the quote was calculated. A reused quote keeps the time of the calculation it came from.
+          type: string
+          format: date-time
+    SubscriptionProfileRenewalEstimateResponse:
+      description: The next renewal's estimate for an autoship profile.
+      type: object
+      additionalProperties: false
+      required:
+      - estimate
+      - meta
+      properties:
+        estimate:
+          description: |
+            The estimate, or `null` when none can be given: the company renews
+            on the legacy lane, the quote cannot be built (a missing address, a
+            provider error) or a provider the quote may not call is set up. The
+            client keeps its own figure then.
+          anyOf:
+          - "$ref": "#/components/schemas/SubscriptionProfileRenewalEstimate"
+          - type: 'null'
         meta:
           "$ref": "#/components/schemas/Meta"
     SubscriptionProfilePaymentLabel:
@@ -3801,6 +3879,7 @@ components:
           - remaining_customer_points_decimal
           - max_applicable_points
           - points_unavailable_in_market
+          - points_unavailable_reason
           - max_applicable_points_decimal
           - total_creditable_points
           - total_creditable_points_decimal
@@ -4208,7 +4287,11 @@ components:
               type: integer
             points_unavailable_in_market:
               type: boolean
-              description: "True when points cannot be spent in this cart's market because nobody set its points value and the company refuses such markets. False for a cart an earlier checkout attempt already spent points on. Checkout shows the points option disabled, naming the market."
+              description: "True when points cannot be spent in this cart: nobody set its market's points value and the company refuses such markets, or the company blocks cross-border points and the buyer ships outside their account country. points_unavailable_reason says which. False for a cart an earlier checkout attempt already spent points on. Checkout shows the points option disabled."
+            points_unavailable_reason:
+              type: [string, 'null']
+              enum: [cross_border, market, null]
+              description: Why points are unavailable; cross_border means known buyer and ship-to countries differ, market means the cart market refuses points, and null means points are available.
             max_applicable_points_decimal:
               type: string
               pattern: '^-?\d+\.\d{4}$'
@@ -4553,8 +4636,10 @@ components:
                 type: string
               description: Present on the update-cart response when changing the
                 email stopped one or more applied discount codes from applying,
-                because the new email does not qualify for them. The codes stay on
-                the cart and apply again if the email changes back.
+                because the new email does not qualify for them, and on the sync
+                response when the signed-in buyer does not qualify for a code the
+                cart's previous buyer applied. The codes stay on the cart and apply
+                again if the cart qualifies again.
               example:
               - WELCOME10
     SubscriptionMilestoneOccurrence:
@@ -5010,6 +5095,7 @@ components:
       - billing_interval_unit
       - allow_skipping
       - allow_pausing
+      - allow_bill_date_change
       - pending_skip
       - item
       properties:
@@ -5063,6 +5149,10 @@ components:
           example: true
         allow_pausing:
           description: Whether anyone may pause a subscription on this plan. When false, every pause write refuses with pausing_not_allowed; resume stays allowed.
+          type: boolean
+          example: true
+        allow_bill_date_change:
+          description: Whether a shopper may move the next bill date on this plan (BillDateChangePolicy). Admin staff and API callers always may.
           type: boolean
           example: true
         pending_skip:
@@ -6315,6 +6405,7 @@ components:
       - apply_to_volume
       - allow_skipping
       - allow_pausing
+      - allow_bill_date_change
       - max_skips
       - allow_max_billing_cycles
       - max_billing_cycles
@@ -6359,6 +6450,9 @@ components:
           type: [boolean, 'null']
         allow_pausing:
           description: Whether anyone may pause a subscription on this plan. When false, every pause write refuses with pausing_not_allowed; resume stays allowed.
+          type: [boolean, 'null']
+        allow_bill_date_change:
+          description: Whether a shopper may move the next bill date on this plan (BillDateChangePolicy). Admin staff and API callers always may.
           type: [boolean, 'null']
         max_skips:
           type: [integer, 'null']
@@ -7002,6 +7096,10 @@ components:
               type: string
             resolved_wholesale_price:
               type: string
+            resolved_subscription_price:
+              type: [string, 'null']
+            resolved_wholesale_subscription_price:
+              type: [string, 'null']
             resolved_cv:
               type: string
               format: decimal
@@ -9790,6 +9888,10 @@ components:
               type: string
             resolved_wholesale_price:
               type: string
+            resolved_subscription_price:
+              type: [string, 'null']
+            resolved_wholesale_subscription_price:
+              type: [string, 'null']
             resolved_cv:
               type: string
               format: decimal
@@ -11116,7 +11218,11 @@ components:
               type: integer
             points_unavailable_in_market:
               type: boolean
-              description: "True when points cannot be spent in this cart's market because nobody set its points value and the company refuses such markets. False for a cart an earlier checkout attempt already spent points on. Checkout shows the points option disabled, naming the market."
+              description: "True when points cannot be spent in this cart: nobody set its market's points value and the company refuses such markets, or the company blocks cross-border points and the buyer ships outside their account country. points_unavailable_reason says which. False for a cart an earlier checkout attempt already spent points on. Checkout shows the points option disabled."
+            points_unavailable_reason:
+              type: [string, 'null']
+              enum: [cross_border, market, null]
+              description: Why points are unavailable; cross_border means known buyer and ship-to countries differ, market means the cart market refuses points, and null means points are available.
             max_applicable_points_decimal:
               type: string
               pattern: '^-?\d+\.\d{4}$'
@@ -11588,6 +11694,7 @@ components:
           - language_iso
           - max_applicable_points
           - points_unavailable_in_market
+          - points_unavailable_reason
           - max_applicable_points_decimal
           - messages
           - metadata
@@ -11664,6 +11771,16 @@ components:
             timestamp:
               type: string
               format: date-time
+            deactivated_discount_codes:
+              type: array
+              items:
+                type: string
+              description: Present when signing out stopped one or more discount
+                codes the signed-out buyer applied from applying, because the cart
+                no longer qualifies for them without that buyer. The codes stay on
+                the cart and apply again if the cart qualifies again.
+              example:
+              - WELCOME10
           required:
           - checkout_url
           - request_id
@@ -11695,6 +11812,7 @@ components:
             additionalProperties: false
         languages:
           type: array
+          description: Every language of the company, whatever the cart's country. Only the storefront follows a country's language list.
           items:
             type: object
             properties:
@@ -11709,6 +11827,23 @@ components:
             - iso
             - name
             additionalProperties: false
+        excluded_language_isos:
+          type: array
+          description: Always empty. A cart offers every company language, whatever its country. Only sent while the
+            country language lists are on for the company. Clients treat a missing
+            value as empty.
+          items:
+            type: string
+        language_list_country_code:
+          type: string
+          description: The ISO code of the cart's country that excluded_language_isos was read for. Sent with excluded_language_isos.
+            A client that has moved the cart to another country since ignores the
+            exclusions of an answer for the old one.
+        new_languages_enabled:
+          type: boolean
+          description: Whether the new-languages release is on for the cart's
+            company. When true, the six languages it gates (et, lv, lt, en-GB,
+            en-AU, es-419) may be offered. Clients treat a missing value as false.
         meta:
           "$ref": "#/components/schemas/Meta"
       required:
@@ -13392,6 +13527,7 @@ components:
             - apply_to_volume
             - allow_skipping
             - allow_pausing
+            - allow_bill_date_change
             - max_skips
             - allow_max_billing_cycles
             - max_billing_cycles
@@ -13439,6 +13575,9 @@ components:
                 type: [boolean, 'null']
               allow_pausing:
                 description: Whether anyone may pause a subscription on this plan. When false, every pause write refuses with pausing_not_allowed; resume stays allowed.
+                type: [boolean, 'null']
+              allow_bill_date_change:
+                description: Whether a shopper may move the next bill date on this plan (BillDateChangePolicy). Admin staff and API callers always may.
                 type: [boolean, 'null']
               max_skips:
                 type: [integer, 'null']
@@ -13848,6 +13987,15 @@ components:
           type: boolean
         collect_sms_marketing:
           type: boolean
+        sign_in_settings_enabled:
+          type: boolean
+          description: Whether checkout offers a signed-in shopper the hosted sign-in settings page (passkeys, password, preferred method); true only when checkout is identity-only for the company and the page is on for it.
+        checkout_sign_in_popover_enabled:
+          type: boolean
+          description: Whether identity checkout signs a returning shopper in from a popover at the email field; true only when checkout is identity-only for the company and the checkout-sign-in-popover release flag is on for it.
+        checkout_design_look_enabled:
+          type: boolean
+          description: Whether identity checkout is drawn from the design system's tokens; true only when checkout is identity-only for the company and the checkout-design-look release flag is on for it.
         sms_terms_url:
           type: [string, 'null']
           format: uri
@@ -14186,6 +14334,39 @@ components:
           pattern: '^[0-9a-fA-F]{64}$'
           description: The `content_digest` the cart payload carried for this
             agreement when the shopper was shown it.
+    CheckoutAgreementConsent:
+      description: How the shopper accepted a checkout submission's
+        agreements. A record only; it never decides whether checkout
+        proceeds. Recorded only beside `accepted_agreement_ids` in the same
+        request; without them it is ignored.
+      type: object
+      additionalProperties: false
+      properties:
+        surface:
+          type: string
+          enum:
+          - checkout_form
+          - express_sheet
+          description: Where the shopper accepted the agreements. `checkout_form`
+            is the checkboxes on the checkout page; `express_sheet` is the
+            agreement sheet an express wallet button opens.
+        wallet:
+          type: string
+          enum:
+          - apple_pay
+          - google_pay
+          - paypal
+          - venmo
+          - paylater
+          description: The express wallet whose button opened the sheet. Recorded
+            only with `surface` `express_sheet`.
+        opened_agreement_ids:
+          type: array
+          items:
+            type: integer
+          description: Ids of the accepted agreements whose full text the shopper
+            opened. Omit it when the client does not track this; an empty list
+            records that the shopper opened none.
     CheckoutAgreement:
       description: Checkout agreement rendered by AgreementBlueprinter (default view).
       type: object
@@ -14937,6 +15118,10 @@ components:
         resolved_price:
           type: [string, 'null']
         resolved_wholesale_price:
+          type: [string, 'null']
+        resolved_subscription_price:
+          type: [string, 'null']
+        resolved_wholesale_subscription_price:
           type: [string, 'null']
         resolved_cv:
           type: [string, 'null']
@@ -15706,6 +15891,7 @@ paths:
                   remaining_customer_points_decimal: "0.0000"
                   max_applicable_points: 0
                   points_unavailable_in_market: false
+                  points_unavailable_reason: null
                   max_applicable_points_decimal: "0.0000"
                   total_creditable_points: 110
                   total_creditable_points_decimal: "110.0000"
@@ -16164,6 +16350,7 @@ paths:
                   remaining_customer_points_decimal: "1250.0000"
                   max_applicable_points: 1250
                   points_unavailable_in_market: false
+                  points_unavailable_reason: null
                   max_applicable_points_decimal: "1250.0000"
                   total_creditable_points: 110
                   total_creditable_points_decimal: "110.0000"
@@ -16654,6 +16841,7 @@ paths:
                   language_iso: null
                   max_applicable_points: 0
                   points_unavailable_in_market: false
+                  points_unavailable_reason: null
                   max_applicable_points_decimal: "0.0000"
                   messages: {}
                   metadata:
@@ -16999,6 +17187,9 @@ paths:
                 - id: 2
                   iso: es
                   name: Spanish
+                excluded_language_isos: []
+                language_list_country_code: US
+                new_languages_enabled: false
                 meta:
                   request_id: 2a7f9c3e-1b4d-4e8a-9f60-3d5c7b1e8a92
                   timestamp: '2026-09-14T15:29:12Z'
@@ -17215,6 +17406,7 @@ paths:
                   remaining_customer_points_decimal: "1250.0000"
                   max_applicable_points: 1250
                   points_unavailable_in_market: false
+                  points_unavailable_reason: null
                   max_applicable_points_decimal: "1250.0000"
                   total_creditable_points: 110
                   total_creditable_points_decimal: "110.0000"
@@ -17634,6 +17826,7 @@ paths:
                   remaining_customer_points_decimal: "1250.0000"
                   max_applicable_points: 1250
                   points_unavailable_in_market: false
+                  points_unavailable_reason: null
                   max_applicable_points_decimal: "1250.0000"
                   total_creditable_points: 110
                   total_creditable_points_decimal: "110.0000"
@@ -18046,6 +18239,7 @@ paths:
                   remaining_customer_points_decimal: "1250.0000"
                   max_applicable_points: 1250
                   points_unavailable_in_market: false
+                  points_unavailable_reason: null
                   max_applicable_points_decimal: "1250.0000"
                   total_creditable_points: 110
                   total_creditable_points_decimal: "110.0000"
@@ -18709,6 +18903,7 @@ paths:
                   remaining_customer_points_decimal: "1250.0000"
                   max_applicable_points: 1250
                   points_unavailable_in_market: false
+                  points_unavailable_reason: null
                   max_applicable_points_decimal: "1250.0000"
                   total_creditable_points: 110
                   total_creditable_points_decimal: "110.0000"
@@ -19325,6 +19520,7 @@ paths:
                   remaining_customer_points_decimal: "1250.0000"
                   max_applicable_points: 1250
                   points_unavailable_in_market: false
+                  points_unavailable_reason: null
                   max_applicable_points_decimal: "1250.0000"
                   total_creditable_points: 15
                   total_creditable_points_decimal: "15.0000"
@@ -19838,6 +20034,7 @@ paths:
                   remaining_customer_points_decimal: "750.0000"
                   max_applicable_points: 1250
                   points_unavailable_in_market: false
+                  points_unavailable_reason: null
                   max_applicable_points_decimal: "1250.0000"
                   total_creditable_points: 110
                   total_creditable_points_decimal: "110.0000"
@@ -20280,6 +20477,7 @@ paths:
                   remaining_customer_points_decimal: "1250.0000"
                   max_applicable_points: 1250
                   points_unavailable_in_market: false
+                  points_unavailable_reason: null
                   max_applicable_points_decimal: "1250.0000"
                   total_creditable_points: 110
                   total_creditable_points_decimal: "110.0000"
@@ -20870,6 +21068,7 @@ paths:
                   remaining_customer_points_decimal: "1250.0000"
                   max_applicable_points: 1250
                   points_unavailable_in_market: false
+                  points_unavailable_reason: null
                   max_applicable_points_decimal: "1250.0000"
                   total_creditable_points: 110
                   total_creditable_points_decimal: "110.0000"
@@ -21373,6 +21572,7 @@ paths:
                   remaining_customer_points_decimal: "1250.0000"
                   max_applicable_points: 1250
                   points_unavailable_in_market: false
+                  points_unavailable_reason: null
                   max_applicable_points_decimal: "1250.0000"
                   total_creditable_points: 110
                   total_creditable_points_decimal: "110.0000"
@@ -22038,6 +22238,8 @@ paths:
                     `accepted_agreement_ids` are ignored. Like the ids, the
                     check stands down once the cart's payment is authorized or
                     captured.
+                agreement_consent:
+                  "$ref": "#/components/schemas/CheckoutAgreementConsent"
                 phone:
                   type: string
                   description: |
@@ -22234,6 +22436,7 @@ paths:
                   remaining_customer_points_decimal: "1250.0000"
                   max_applicable_points: 1250
                   points_unavailable_in_market: false
+                  points_unavailable_reason: null
                   max_applicable_points_decimal: "1250.0000"
                   total_creditable_points: 110
                   total_creditable_points_decimal: "110.0000"
@@ -22699,6 +22902,7 @@ paths:
                   remaining_customer_points_decimal: "1250.0000"
                   max_applicable_points: 1250
                   points_unavailable_in_market: false
+                  points_unavailable_reason: null
                   max_applicable_points_decimal: "1250.0000"
                   total_creditable_points: 110
                   total_creditable_points_decimal: "110.0000"
@@ -23121,6 +23325,7 @@ paths:
                   remaining_customer_points_decimal: "1250.0000"
                   max_applicable_points: 1250
                   points_unavailable_in_market: false
+                  points_unavailable_reason: null
                   max_applicable_points_decimal: "1250.0000"
                   total_creditable_points: 110
                   total_creditable_points_decimal: "110.0000"
@@ -23557,6 +23762,7 @@ paths:
                   remaining_customer_points_decimal: "1250.0000"
                   max_applicable_points: 1250
                   points_unavailable_in_market: false
+                  points_unavailable_reason: null
                   max_applicable_points_decimal: "1250.0000"
                   total_creditable_points: 110
                   total_creditable_points_decimal: "110.0000"
@@ -23948,6 +24154,7 @@ paths:
                   remaining_customer_points_decimal: "1250.0000"
                   max_applicable_points: 1250
                   points_unavailable_in_market: false
+                  points_unavailable_reason: null
                   max_applicable_points_decimal: "1250.0000"
                   total_creditable_points: 110
                   total_creditable_points_decimal: "110.0000"
@@ -24375,6 +24582,7 @@ paths:
                   remaining_customer_points_decimal: "1250.0000"
                   max_applicable_points: 1250
                   points_unavailable_in_market: false
+                  points_unavailable_reason: null
                   max_applicable_points_decimal: "1250.0000"
                   total_creditable_points: 110
                   total_creditable_points_decimal: "110.0000"
@@ -24783,6 +24991,7 @@ paths:
                   remaining_customer_points_decimal: "1250.0000"
                   max_applicable_points: 1250
                   points_unavailable_in_market: false
+                  points_unavailable_reason: null
                   max_applicable_points_decimal: "1250.0000"
                   total_creditable_points: 110
                   total_creditable_points_decimal: "110.0000"
@@ -28602,6 +28811,7 @@ paths:
                   apply_to_volume: false
                   allow_skipping: true
                   allow_pausing: true
+                  allow_bill_date_change: true
                   max_skips: 2
                   allow_max_billing_cycles: false
                   max_billing_cycles: null
@@ -29995,18 +30205,22 @@ paths:
                   billing_interval: 1
                   billing_interval_unit: month
                   can_skip: true
+                  can_undo_skip: false
                   can_pause: true
+                  can_change_bill_date: true
                   members:
                   - subscription_token: sb_7Qm2VxK9pRtL4wNc8HzJdF
                     label: Dunder Mifflin 20lb Copy Paper
                     status: active
                     can_skip: true
                     can_pause: true
+                    can_change_bill_date: true
                   - subscription_token: sb_4Mw9Tc2Kd7Rx5Hb8Lq3Pn
                     label: Dunder Mifflin Toner Cartridge
                     status: active
                     can_skip: true
                     can_pause: true
+                    can_change_bill_date: true
                 meta:
                   request_id: 0d6c3f92-8b1e-4a75-9d2c-4f7e1a5b8c30
                   timestamp: '2026-09-30T14:05:22Z'
@@ -30095,18 +30309,22 @@ paths:
                   billing_interval: 1
                   billing_interval_unit: month
                   can_skip: true
+                  can_undo_skip: false
                   can_pause: true
+                  can_change_bill_date: true
                   members:
                   - subscription_token: sb_7Qm2VxK9pRtL4wNc8HzJdF
                     label: Dunder Mifflin 20lb Copy Paper
                     status: active
                     can_skip: true
                     can_pause: true
+                    can_change_bill_date: true
                   - subscription_token: sb_4Mw9Tc2Kd7Rx5Hb8Lq3Pn
                     label: Dunder Mifflin Toner Cartridge
                     status: active
                     can_skip: true
                     can_pause: true
+                    can_change_bill_date: true
                 meta:
                   request_id: 0d6c3f92-8b1e-4a75-9d2c-4f7e1a5b8c30
                   timestamp: '2026-09-30T14:05:22Z'
@@ -30194,18 +30412,22 @@ paths:
                   billing_interval: 1
                   billing_interval_unit: month
                   can_skip: true
+                  can_undo_skip: false
                   can_pause: true
+                  can_change_bill_date: true
                   members:
                   - subscription_token: sb_7Qm2VxK9pRtL4wNc8HzJdF
                     label: Dunder Mifflin 20lb Copy Paper
                     status: active
                     can_skip: true
                     can_pause: true
+                    can_change_bill_date: true
                   - subscription_token: sb_4Mw9Tc2Kd7Rx5Hb8Lq3Pn
                     label: Dunder Mifflin Toner Cartridge
                     status: active
                     can_skip: true
                     can_pause: true
+                    can_change_bill_date: true
                 meta:
                   request_id: 0d6c3f92-8b1e-4a75-9d2c-4f7e1a5b8c30
                   timestamp: '2026-09-30T14:05:22Z'
@@ -30294,18 +30516,22 @@ paths:
                   billing_interval: 2
                   billing_interval_unit: month
                   can_skip: true
+                  can_undo_skip: false
                   can_pause: true
+                  can_change_bill_date: true
                   members:
                   - subscription_token: sb_7Qm2VxK9pRtL4wNc8HzJdF
                     label: Dunder Mifflin 20lb Copy Paper
                     status: active
                     can_skip: true
                     can_pause: true
+                    can_change_bill_date: true
                   - subscription_token: sb_4Mw9Tc2Kd7Rx5Hb8Lq3Pn
                     label: Dunder Mifflin Toner Cartridge
                     status: active
                     can_skip: true
                     can_pause: true
+                    can_change_bill_date: true
                 meta:
                   request_id: 0d6c3f92-8b1e-4a75-9d2c-4f7e1a5b8c30
                   timestamp: '2026-09-30T14:05:22Z'
@@ -30429,6 +30655,99 @@ paths:
             application/json:
               schema:
                 "$ref": "#/components/schemas/SubscriptionProfileErrorResponse"
+  "/api/checkout/v2026-04/subscription-profiles/renewal-estimate":
+    post:
+      x-fluid-audience: company
+      operationId: checkout_v2026_04_renewal_estimate_subscription_profile
+      summary: Estimate an autoship profile's next renewal total
+      description: |
+        Estimates what the profile's next renewal order charges, with tax and
+        shipping, quoted for all its members as one order by the same quote the
+        renewal charges with. Nothing is written. The quote can call the
+        company's tax and shipping provider, so a client asks once when it shows
+        the profile, not on every view; a quote is reused for a few minutes
+        while the profile's items, address, shipping method and bill date are
+        unchanged. `estimate` is `null` when none can be given (the company
+        renews on the legacy lane, or the quote cannot be built); the answer is
+        still `200`. The total is before any points the customer redeems, and
+        the renewal can charge a different amount if prices, tax or shipping
+        rates change first.
+
+        Requires a customer bearer token. The profile is the one whose members
+        are exactly `subscription_tokens`. Returns `404` when a token is not the
+        customer's or Subscription Pro does not offer autoship profiles to the
+        company, `409` with `meta.code` `profile_changed` when the profile's
+        members changed since the client read them, `422` for an invalid body,
+        and `401` when unauthenticated.
+      tags:
+      - subscription-profiles
+      security:
+      - bearer_auth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            example:
+              subscription_tokens:
+              - sb_7Qm2VxK9pRtL4wNc8HzJdF
+              - sb_4Mw9Tc2Kd7Rx5Hb8Lq3Pn
+            schema:
+              type: object
+              additionalProperties: false
+              required:
+              - subscription_tokens
+              properties:
+                subscription_tokens:
+                  description: The member tokens of the profile, as the client last read them.
+                  type: array
+                  minItems: 2
+                  items:
+                    type: string
+      responses:
+        '200':
+          description: The estimate, or `null` when none can be given.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/SubscriptionProfileRenewalEstimateResponse"
+              example:
+                estimate:
+                  subtotal: '84.00'
+                  discount_total: '8.40'
+                  shipping_amount: '7.95'
+                  tax_total: '6.80'
+                  tax_inclusive: false
+                  total: '90.35'
+                  currency_code: USD
+                  calculated_at: '2026-09-30T14:05:22Z'
+                meta:
+                  request_id: 0d6c3f92-8b1e-4a75-9d2c-4f7e1a5b8c30
+                  timestamp: '2026-09-30T14:05:22Z'
+        '401':
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/UnauthorizedResponse"
+        '404':
+          description: Not found, or autoship profiles are off for the company.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/SubscriptionProfileErrorResponse"
+        '409':
+          description: The profile changed since the client read it. Nothing was
+            written; reload the profile and try again.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/SubscriptionProfileErrorResponse"
+        '422':
+          description: Invalid parameters. Nothing was written.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/SubscriptionProfileErrorResponse"
   "/api/checkout/v2026-04/subscription-profiles/change-shipping-method":
     post:
       x-fluid-audience: company
@@ -30493,18 +30812,22 @@ paths:
                   billing_interval: 2
                   billing_interval_unit: month
                   can_skip: true
+                  can_undo_skip: false
                   can_pause: true
+                  can_change_bill_date: true
                   members:
                   - subscription_token: sb_7Qm2VxK9pRtL4wNc8HzJdF
                     label: Dunder Mifflin 20lb Copy Paper
                     status: active
                     can_skip: true
                     can_pause: true
+                    can_change_bill_date: true
                   - subscription_token: sb_4Mw9Tc2Kd7Rx5Hb8Lq3Pn
                     label: Dunder Mifflin Toner Cartridge
                     status: active
                     can_skip: true
                     can_pause: true
+                    can_change_bill_date: true
                 meta:
                   request_id: 0d6c3f92-8b1e-4a75-9d2c-4f7e1a5b8c30
                   timestamp: '2026-09-30T14:05:22Z'
@@ -30587,18 +30910,123 @@ paths:
                   billing_interval: 1
                   billing_interval_unit: month
                   can_skip: true
+                  can_undo_skip: true
                   can_pause: true
+                  can_change_bill_date: true
                   members:
                   - subscription_token: sb_7Qm2VxK9pRtL4wNc8HzJdF
                     label: Dunder Mifflin 20lb Copy Paper
                     status: active
                     can_skip: true
                     can_pause: true
+                    can_change_bill_date: true
                   - subscription_token: sb_4Mw9Tc2Kd7Rx5Hb8Lq3Pn
                     label: Dunder Mifflin Toner Cartridge
                     status: active
                     can_skip: true
                     can_pause: true
+                    can_change_bill_date: true
+                meta:
+                  request_id: 0d6c3f92-8b1e-4a75-9d2c-4f7e1a5b8c30
+                  timestamp: '2026-09-30T14:05:22Z'
+        '401':
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/UnauthorizedResponse"
+        '404':
+          description: Not found, or autoship profiles are off for the company.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/SubscriptionProfileErrorResponse"
+        '409':
+          description: The profile changed since the client read it. Nothing was
+            written; reload the profile and try again.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/SubscriptionProfileErrorResponse"
+        '422':
+          description: Invalid parameters, or the change was refused. Nothing was
+            written.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/SubscriptionProfileErrorResponse"
+  "/api/checkout/v2026-04/subscription-profiles/undo-skip":
+    post:
+      x-fluid-audience: company
+      summary: Undo an autoship profile's skip
+      tags:
+      - subscription-profiles
+      operationId: checkout_v2026_04_undo_skip_subscription_profile
+      description: |
+        Undoes the profile's pending skip: every member goes back to the date it
+        skipped, so the profile stays together. Offered when the profile's
+        `can_undo_skip` is true. When any member cannot go back
+        (`undo_skip_refused`: no pending skip of one date, or billing holds or
+        already billed that date), nothing is undone.
+
+        Requires a customer bearer token. The profile is the one whose members
+        are exactly `subscription_tokens`. Returns `404` when a token is not the
+        customer's or Subscription Pro does not offer autoship profiles to the
+        company, `409` with `meta.code` `profile_changed` when the profile's
+        members changed since the client read them, `422` when the change is
+        refused (the reason is in `meta.code`), and `401` when unauthenticated.
+      security:
+      - bearer_auth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            example:
+              subscription_tokens:
+              - sb_7Qm2VxK9pRtL4wNc8HzJdF
+              - sb_4Mw9Tc2Kd7Rx5Hb8Lq3Pn
+            schema:
+              type: object
+              additionalProperties: false
+              required:
+              - subscription_tokens
+              properties:
+                subscription_tokens:
+                  description: The member tokens of the profile, as the client last read
+                    them.
+                  type: array
+                  minItems: 2
+                  items:
+                    type: string
+      responses:
+        '200':
+          description: The profile after the change.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/SubscriptionProfileWriteResponse"
+              example:
+                profile:
+                  next_bill_date: '2026-11-14'
+                  billing_interval: 1
+                  billing_interval_unit: month
+                  can_skip: true
+                  can_undo_skip: false
+                  can_pause: true
+                  can_change_bill_date: true
+                  members:
+                  - subscription_token: sb_7Qm2VxK9pRtL4wNc8HzJdF
+                    label: Dunder Mifflin 20lb Copy Paper
+                    status: active
+                    can_skip: true
+                    can_pause: true
+                    can_change_bill_date: true
+                  - subscription_token: sb_4Mw9Tc2Kd7Rx5Hb8Lq3Pn
+                    label: Dunder Mifflin Toner Cartridge
+                    status: active
+                    can_skip: true
+                    can_pause: true
+                    can_change_bill_date: true
                 meta:
                   request_id: 0d6c3f92-8b1e-4a75-9d2c-4f7e1a5b8c30
                   timestamp: '2026-09-30T14:05:22Z'
@@ -30776,18 +31204,22 @@ paths:
                   billing_interval: 1
                   billing_interval_unit: month
                   can_skip: true
+                  can_undo_skip: false
                   can_pause: true
+                  can_change_bill_date: true
                   members:
                   - subscription_token: sb_7Qm2VxK9pRtL4wNc8HzJdF
                     label: Dunder Mifflin 20lb Copy Paper
                     status: paused
                     can_skip: true
                     can_pause: true
+                    can_change_bill_date: true
                   - subscription_token: sb_4Mw9Tc2Kd7Rx5Hb8Lq3Pn
                     label: Dunder Mifflin Toner Cartridge
                     status: paused
                     can_skip: true
                     can_pause: true
+                    can_change_bill_date: true
                 meta:
                   request_id: 0d6c3f92-8b1e-4a75-9d2c-4f7e1a5b8c30
                   timestamp: '2026-09-30T14:05:22Z'
@@ -30876,18 +31308,22 @@ paths:
                   billing_interval: 1
                   billing_interval_unit: month
                   can_skip: true
+                  can_undo_skip: false
                   can_pause: true
+                  can_change_bill_date: true
                   members:
                   - subscription_token: sb_7Qm2VxK9pRtL4wNc8HzJdF
                     label: Dunder Mifflin 20lb Copy Paper
                     status: active
                     can_skip: true
                     can_pause: true
+                    can_change_bill_date: true
                   - subscription_token: sb_4Mw9Tc2Kd7Rx5Hb8Lq3Pn
                     label: Dunder Mifflin Toner Cartridge
                     status: active
                     can_skip: true
                     can_pause: true
+                    can_change_bill_date: true
                 meta:
                   request_id: 0d6c3f92-8b1e-4a75-9d2c-4f7e1a5b8c30
                   timestamp: '2026-09-30T14:05:22Z'
@@ -30958,18 +31394,22 @@ paths:
                     billing_interval: 1
                     billing_interval_unit: month
                     can_skip: true
+                    can_undo_skip: false
                     can_pause: true
+                    can_change_bill_date: true
                     members:
                     - subscription_token: sb_7Qm2VxK9pRtL4wNc8HzJdF
                       label: Dunder Mifflin Copy Paper
                       status: active
                       can_skip: true
                       can_pause: true
+                      can_change_bill_date: true
                     - subscription_token: sb_4Mw9Tc2Kd7Rx5Hb8Lq3Pn
                       label: Dunder Mifflin Toner Cartridge
                       status: active
                       can_skip: true
                       can_pause: true
+                      can_change_bill_date: true
                   subscription_tokens:
                   - sb_7Qm2VxK9pRtL4wNc8HzJdF
                   - sb_4Mw9Tc2Kd7Rx5Hb8Lq3Pn
@@ -31549,23 +31989,28 @@ paths:
                   billing_interval: 1
                   billing_interval_unit: month
                   can_skip: true
+                  can_undo_skip: false
                   can_pause: true
+                  can_change_bill_date: true
                   members:
                   - subscription_token: sb_7Qm2VxK9pRtL4wNc8HzJdF
                     label: Dunder Mifflin 20lb Copy Paper
                     status: active
                     can_skip: true
                     can_pause: true
+                    can_change_bill_date: true
                   - subscription_token: sb_4Mw9Tc2Kd7Rx5Hb8Lq3Pn
                     label: Dunder Mifflin Toner Cartridge
                     status: active
                     can_skip: true
                     can_pause: true
+                    can_change_bill_date: true
                   - subscription_token: sb_9Xc5Bn3Qa6Zs2Ye7Df1Wk
                     label: Dunder Mifflin Toner Cartridge
                     status: active
                     can_skip: true
                     can_pause: true
+                    can_change_bill_date: true
                 subscription_token: sb_9Xc5Bn3Qa6Zs2Ye7Df1Wk
                 meta:
                   request_id: 0d6c3f92-8b1e-4a75-9d2c-4f7e1a5b8c30
@@ -31952,6 +32397,7 @@ paths:
                     apply_to_volume: true
                     allow_skipping: true
                     allow_pausing: true
+                    allow_bill_date_change: true
                     max_skips: 3
                     allow_max_billing_cycles: false
                     max_billing_cycles: null
@@ -32116,6 +32562,7 @@ paths:
                     apply_to_volume: true
                     allow_skipping: true
                     allow_pausing: true
+                    allow_bill_date_change: true
                     max_skips: 3
                     allow_max_billing_cycles: false
                     max_billing_cycles: null
@@ -32446,6 +32893,7 @@ paths:
                     apply_to_volume: true
                     allow_skipping: true
                     allow_pausing: true
+                    allow_bill_date_change: true
                     max_skips: 3
                     allow_max_billing_cycles: false
                     max_billing_cycles: null
@@ -32837,6 +33285,7 @@ paths:
                     apply_to_volume: true
                     allow_skipping: true
                     allow_pausing: true
+                    allow_bill_date_change: true
                     max_skips: 3
                     allow_max_billing_cycles: false
                     max_billing_cycles: null
@@ -32974,12 +33423,14 @@ paths:
                     auto_apply_points_state: none
                     can_skip: true
                     can_pause: true
+                    can_change_bill_date: true
                     members:
                     - subscription_token: sb_7Qm2VxK9pRtL4wNc8HzJdF
                       label: Dunder Mifflin 20lb Copy Paper
                       status: active
                       can_skip: true
                       can_pause: true
+                      can_change_bill_date: true
                       auto_apply_points: false
                   milestones:
                     upcoming:
@@ -33688,6 +34139,7 @@ paths:
                     apply_to_volume: true
                     allow_skipping: true
                     allow_pausing: true
+                    allow_bill_date_change: true
                     max_skips: 3
                     allow_max_billing_cycles: false
                     max_billing_cycles: null
@@ -34406,6 +34858,7 @@ paths:
                     apply_to_volume: true
                     allow_skipping: true
                     allow_pausing: true
+                    allow_bill_date_change: true
                     max_skips: 3
                     allow_max_billing_cycles: false
                     max_billing_cycles: null
@@ -34761,6 +35214,7 @@ paths:
                     apply_to_volume: true
                     allow_skipping: true
                     allow_pausing: true
+                    allow_bill_date_change: true
                     max_skips: 3
                     allow_max_billing_cycles: false
                     max_billing_cycles: null
@@ -35132,6 +35586,7 @@ paths:
                     apply_to_volume: true
                     allow_skipping: true
                     allow_pausing: true
+                    allow_bill_date_change: true
                     max_skips: 3
                     allow_max_billing_cycles: false
                     max_billing_cycles: null
@@ -35523,6 +35978,7 @@ paths:
                     apply_to_volume: true
                     allow_skipping: true
                     allow_pausing: true
+                    allow_bill_date_change: true
                     max_skips: 3
                     allow_max_billing_cycles: false
                     max_billing_cycles: null
@@ -35861,6 +36317,7 @@ paths:
                     apply_to_volume: true
                     allow_skipping: true
                     allow_pausing: true
+                    allow_bill_date_change: true
                     max_skips: 3
                     allow_max_billing_cycles: false
                     max_billing_cycles: null
@@ -36191,6 +36648,7 @@ paths:
                     apply_to_volume: true
                     allow_skipping: true
                     allow_pausing: true
+                    allow_bill_date_change: true
                     max_skips: 3
                     allow_max_billing_cycles: false
                     max_billing_cycles: null
@@ -36516,6 +36974,7 @@ paths:
                     apply_to_volume: true
                     allow_skipping: true
                     allow_pausing: true
+                    allow_bill_date_change: true
                     max_skips: 3
                     allow_max_billing_cycles: false
                     max_billing_cycles: null
@@ -37012,6 +37471,7 @@ paths:
                   billing_interval_unit: month
                   allow_skipping: true
                   allow_pausing: true
+                  allow_bill_date_change: true
                   pending_skip: false
                   item:
                     name: Daily Greens
@@ -37172,6 +37632,7 @@ paths:
                   billing_interval_unit: month
                   allow_skipping: true
                   allow_pausing: true
+                  allow_bill_date_change: true
                   pending_skip: true
                   item:
                     name: Daily Greens
@@ -37246,6 +37707,7 @@ paths:
                   billing_interval_unit: month
                   allow_skipping: true
                   allow_pausing: true
+                  allow_bill_date_change: true
                   pending_skip: false
                   item:
                     name: Daily Greens
@@ -37333,6 +37795,7 @@ paths:
                   billing_interval_unit: month
                   allow_skipping: true
                   allow_pausing: true
+                  allow_bill_date_change: true
                   pending_skip: false
                   item:
                     name: Daily Greens
@@ -37414,6 +37877,7 @@ paths:
                   billing_interval_unit: month
                   allow_skipping: true
                   allow_pausing: true
+                  allow_bill_date_change: true
                   pending_skip: false
                   item:
                     name: Daily Greens
@@ -37488,6 +37952,7 @@ paths:
                   billing_interval_unit: month
                   allow_skipping: true
                   allow_pausing: true
+                  allow_bill_date_change: true
                   pending_skip: false
                   item:
                     name: Daily Greens
