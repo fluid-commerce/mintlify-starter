@@ -449,6 +449,32 @@ components:
         - type: string
         - $ref: '#/components/schemas/ErrorBag'
         - type: 'null'
+    IdentityBearerUseBrokerResponse:
+      description: The refusal of an identity bearer at an endpoint that mints a legacy token, answered while the identity-legacy-mint-refuse flag is on for the company.
+      type: object
+      required:
+        - message
+        - error_code
+      properties:
+        message:
+          type: string
+        error_code:
+          type: string
+          enum:
+            - identity_bearer_use_broker
+    MarkedBearerLegacyMintRefusedResponse:
+      description: The refusal of a marked session bearer (on_behalf, cloud_run or read_only) at an endpoint that mints a legacy token, answered while the identity-marked-mint-guard flag is on for the company.
+      type: object
+      required:
+        - message
+        - error_code
+      properties:
+        message:
+          type: string
+        error_code:
+          type: string
+          enum:
+            - marked_bearer_legacy_mint_refused
     StandardErrorResponse:
       description: Common legacy error response envelope. Older endpoints may return one or more of these fields depending on the controller path.
       type: object
@@ -569,7 +595,10 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/StandardErrorResponse'
+                anyOf:
+                  - $ref: '#/components/schemas/StandardErrorResponse'
+                  - $ref: '#/components/schemas/IdentityBearerUseBrokerResponse'
+                  - $ref: '#/components/schemas/MarkedBearerLegacyMintRefusedResponse'
         '422':
           description: The company has switched to the identity sign-in, so no legacy token is issued; `errors.sign_in_path` names the path.
           content:
@@ -693,6 +722,235 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+  /api/identity/adopt_code/claim:
+    post:
+      operationId: auth_v0_identity_adopt_code_claim
+      summary: Take the single-use claim on a staff bearer
+      description: |
+        Takes the claim that lets one adopt redeem for a bearer across tabs and origins.
+        The answer is a `claim_id` to send to `/api/identity/adopt_code` and
+        `/api/identity/adopt_code/confirm`. A live claim answers 409 with its state.
+        Refused as `/api/identity/adopt_code` is. Behind the identity-legacy-adopt flag.
+      tags:
+        - authentication
+      x-fluid-audience: member
+      x-fluid-lint-exempt: Path is the fixed contract the apps call with their own bearer; it lives in the unversioned auth-v0 spec beside the adopt_code mint.
+      security:
+        - bearer_auth: []
+      responses:
+        '200':
+          description: Claim taken.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                  - claim_id
+                properties:
+                  claim_id:
+                    type: string
+              example:
+                claim_id: Zr1xWvB7nTqLk0pYdE5sHaUo9JgFiN3t
+        '401':
+          description: The desktop session presenting the bearer was signed out.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                  - error
+                  - message
+                properties:
+                  error:
+                    type: string
+                  message:
+                    type: string
+        '403':
+          description: The U- token or bearer is refused as for `/api/identity/adopt_code` (not a current staff login, role-switched, bound to an identity session, membership locked or signed out, and so on).
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                  - message
+                properties:
+                  message:
+                    type: string
+        '404':
+          description: Identity is not configured, no company can be read from the bearer, or adoption is not released for the bearer's company.
+        '409':
+          description: A claim is live. `pending` is a claim not yet redeemed; `done` is a confirmed session.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                  - status
+                properties:
+                  status:
+                    type: string
+                    enum:
+                      - pending
+                      - done
+              example:
+                status: pending
+        '503':
+          description: The claim store cannot answer (empty body).
+  /api/identity/adopt_code/cancel:
+    post:
+      operationId: auth_v0_identity_adopt_code_cancel
+      summary: Cancel the sessions adopted from a bearer
+      description: |
+        Ends the identity sessions opened from the bearer, including those adopted
+        through a company switch, while they are still adopted and drops the bearer's claim, so a code begun before now can no longer redeem.
+        The same bearer may start a new claim at once. The bearer may be expired.
+        A 503 means a revoke failed (a retry is queued), or the cancel could not be
+        written (no retry; send it again). Behind the identity-legacy-adopt flag.
+
+        With no body, every session adopted from the bearer ends. With an
+        `exchange_id` (the PKCE `code_challenge` of one exchange; for a nonce-bound
+        code, the unpadded base64url SHA-256 of its nonce), only that exchange is
+        cancelled: its claim is freed, a later redeem of its code is refused, and only
+        the sessions it opened end; the bearer's other sessions stay live. An
+        `exchange_id` nothing was opened for still answers 200, since a cancel may
+        arrive before its redeem. A 503 also answers when 25 exchanges are already
+        cancelled for the bearer. Sessions opened before the exchange id existed are
+        ended by the bodyless cancel only.
+      tags:
+        - authentication
+      x-fluid-audience: member
+      x-fluid-lint-exempt: Path is the fixed contract the apps call with their own bearer; it lives in the unversioned auth-v0 spec beside the adopt_code mint.
+      security:
+        - bearer_auth: []
+      requestBody:
+        required: false
+        content:
+          application/json:
+            example:
+              exchange_id: E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                exchange_id:
+                  type: string
+                  pattern: ^[A-Za-z0-9_-]{43}$
+      responses:
+        '200':
+          description: Cancelled.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                  - status
+                properties:
+                  status:
+                    type: string
+                    enum:
+                      - cancelled
+              example:
+                status: cancelled
+        '400':
+          description: The `exchange_id` is not 43 base64url characters (empty body).
+        '403':
+          description: The U- token is held by a membership of another company or user, or by more than one admin, so it cannot cancel.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                  - message
+                properties:
+                  message:
+                    type: string
+        '404':
+          description: Identity is not configured, no company can be read from the bearer, or adoption is not released for the bearer's company.
+        '503':
+          description: A revoke failed and a retry is queued, or the cancel could not be written and must be sent again (empty body).
+  /api/identity/adopt_code/confirm:
+    post:
+      operationId: auth_v0_identity_adopt_code_confirm
+      summary: Confirm the adopted session of a claim
+      description: |
+        Marks the claim redeemed once the adopted session is verified. Repeating the
+        confirm for a claim already redeemed answers `done` again. Refused as
+        `/api/identity/adopt_code` is. Behind the identity-legacy-adopt flag.
+      tags:
+        - authentication
+      x-fluid-audience: member
+      x-fluid-lint-exempt: Path is the fixed contract the apps call with their own bearer; it lives in the unversioned auth-v0 spec beside the adopt_code mint.
+      security:
+        - bearer_auth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            example:
+              claim_id: Zr1xWvB7nTqLk0pYdE5sHaUo9JgFiN3t
+            schema:
+              type: object
+              additionalProperties: false
+              required:
+                - claim_id
+              properties:
+                claim_id:
+                  type: string
+                  description: The claim id from `/api/identity/adopt_code/claim`.
+      responses:
+        '200':
+          description: Claim redeemed.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                  - status
+                properties:
+                  status:
+                    type: string
+                    enum:
+                      - done
+              example:
+                status: done
+        '401':
+          description: The desktop session presenting the bearer was signed out.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                  - error
+                  - message
+                properties:
+                  error:
+                    type: string
+                  message:
+                    type: string
+        '403':
+          description: The U- token or bearer is refused as for `/api/identity/adopt_code` (not a current staff login, role-switched, bound to an identity session, membership locked or signed out, and so on).
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                  - message
+                properties:
+                  message:
+                    type: string
+        '404':
+          description: Identity is not configured, no company can be read from the bearer, or adoption is not released for the bearer's company.
+        '409':
+          description: The claim is not redeeming for this claim id (empty body).
   /api/identity/adopt_code:
     post:
       operationId: auth_v0_identity_adopt_code_create
@@ -730,6 +988,9 @@ paths:
                   type: string
                   enum:
                     - S256
+                claim_id:
+                  type: string
+                  description: The claim id from `/api/identity/adopt_code/claim`. Without it the mint takes the claim itself.
       responses:
         '200':
           description: Code issued.
@@ -774,6 +1035,45 @@ paths:
                     type: string
         '404':
           description: Identity is not configured. No company can be read from the bearer (missing, malformed, machine, customer or member JWT, or a U- token no row holds). Adoption is not released for the bearer's company.
+        '409':
+          description: A claim stands in the way, or the given claim id has no live claim. `pending` means a claim is live (the caller named a claim id that is not the live one, or the claim was already minted). `done` means the adopted session is confirmed. `gone` means a claim id was given and no claim is live; claim again.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                  - status
+                properties:
+                  status:
+                    type: string
+                    enum:
+                      - pending
+                      - done
+                      - gone
+              example:
+                status: pending
+        '503':
+          description: A claim is live and the caller gave no claim id (`status` is `pending`, with a Retry-After header in seconds), or the claim store cannot answer (empty body).
+          headers:
+            Retry-After:
+              description: Seconds until the live claim lapses.
+              schema:
+                type: integer
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                  - status
+                properties:
+                  status:
+                    type: string
+                    enum:
+                      - pending
+              example:
+                status: pending
   /api/member_handoffs:
     post:
       operationId: auth_v0_member_handoffs_create
@@ -893,7 +1193,16 @@ paths:
   /api/authentication/company/{company_id}/switch:
     put:
       summary: Switch company
-      description: Switch the authenticated user to a different company they belong to.
+      description: |
+        Switch the authenticated user to a different company they belong to.
+
+        A call that carries `X-Fluid-Switch: adopt` and an `adopt` binding is
+        answered with a one-time adopt code for the target company instead of
+        a legacy session, when the target is on the identity sign-in, adoption
+        is released for it, the caller is an admin of it and its staff session
+        length is not set. Every other call is answered as the switch always was: a
+        legacy session when issuance is allowed, or the identity-path refusal (403)
+        when legacy issuance is stopped for the target.
       tags:
         - authentication
       security:
@@ -906,41 +1215,101 @@ paths:
           description: Company id
           schema:
             type: integer
+        - name: X-Fluid-Switch
+          in: header
+          required: false
+          description: '`adopt` asks for an adopt code in place of a legacy session.'
+          schema:
+            type: string
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              properties:
+                adopt:
+                  type: object
+                  description: 'The binding of the adopt code: give exactly one of `nonce` or `code_challenge`.'
+                  properties:
+                    nonce:
+                      type: string
+                      description: 16 to 128 base64url characters.
+                    code_challenge:
+                      type: string
+                      description: 43 base64url characters, the S256 challenge of a PKCE verifier.
+                    code_challenge_method:
+                      type: string
+                      enum:
+                        - S256
+          application/x-www-form-urlencoded:
+            schema:
+              properties:
+                adopt:
+                  type: object
+                  description: 'The binding of the adopt code: give exactly one of `nonce` or `code_challenge`.'
+                  properties:
+                    nonce:
+                      type: string
+                      description: 16 to 128 base64url characters.
+                    code_challenge:
+                      type: string
+                      description: 43 base64url characters, the S256 challenge of a PKCE verifier.
+                    code_challenge_method:
+                      type: string
+                      enum:
+                        - S256
       responses:
         '200':
-          description: Success
+          description: The adopt code when the call asked for one and may have it, otherwise the legacy session.
           content:
             application/json:
               schema:
-                type: object
-                additionalProperties: false
-                required:
-                  - company
-                properties:
-                  company:
-                    type: object
+                oneOf:
+                  - type: object
+                    additionalProperties: false
                     required:
-                      - id
-                      - name
-                      - fluid_shop
-                      - jwt
+                      - company
                     properties:
-                      id:
-                        type: integer
-                      name:
-                        type: string
-                      fluid_shop:
-                        type: string
-                      logo_url:
-                        type:
-                          - string
-                          - 'null'
-                      jwt:
-                        type: string
-                      redirect_path:
-                        type: string
-                  meta:
-                    $ref: '#/components/schemas/Meta'
+                      company:
+                        type: object
+                        required:
+                          - id
+                          - name
+                          - fluid_shop
+                          - jwt
+                        properties:
+                          id:
+                            type: integer
+                          name:
+                            type: string
+                          fluid_shop:
+                            type: string
+                          logo_url:
+                            type:
+                              - string
+                              - 'null'
+                          jwt:
+                            type: string
+                          redirect_path:
+                            type: string
+                      meta:
+                        $ref: '#/components/schemas/Meta'
+                  - type: object
+                    additionalProperties: false
+                    required:
+                      - adopt
+                    properties:
+                      adopt:
+                        type: object
+                        additionalProperties: false
+                        required:
+                          - code
+                          - company_id
+                        properties:
+                          code:
+                            type: string
+                          company_id:
+                            type: integer
         '401':
           description: Unauthorized
           content:
@@ -952,7 +1321,9 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/StandardErrorResponse'
+                anyOf:
+                  - $ref: '#/components/schemas/StandardErrorResponse'
+                  - $ref: '#/components/schemas/IdentityBearerUseBrokerResponse'
         '404':
           description: Company not found or not associated with current user
           content:
@@ -1647,6 +2018,54 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
       security: []
+  /api/single_sign_ons/return_origin:
+    get:
+      operationId: auth_v0_sso_return_origin
+      x-fluid-lint-exempt: Joins the unversioned single_sign_ons routes (auth-v0) fluid-login already calls, beside `redirect_origin`; a dated path would split the legacy sign-in surface across two versions, and it retires with that surface.
+      summary: Check an origin fluid-login may link back to
+      description: |
+        Whether `origin` is a bare `https` origin that is a verified custom domain,
+        or a storefront, portal, or account tenant host, of an active company with
+        the `identity-settings-return-custom-domain` flag on. Takes no token and
+        answers only the verdict. Served with a no-store Cache-Control header.
+      tags:
+        - single-sign-ons
+      parameters:
+        - name: origin
+          in: query
+          required: true
+          description: The origin (`https://host`, no path) to check.
+          schema:
+            type: string
+            example: https://shop.example.com
+      responses:
+        '200':
+          description: The verdict for this origin.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                  - allowed
+                properties:
+                  allowed:
+                    description: Whether fluid-login may link back to `origin`.
+                    type: boolean
+                  meta:
+                    $ref: '#/components/schemas/Meta'
+              example:
+                allowed: true
+                meta:
+                  request_id: 5b1f0c2e-8d0a-4f4e-9a37-2c6f1e9b7d10
+                  timestamp: '2026-10-05T17:30:00Z'
+        '422':
+          description: '`origin` is missing.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+      security: []
   /api/single_sign_ons/resend_mfa:
     post:
       operationId: auth_v0_sso_resend_mfa
@@ -2018,7 +2437,9 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/StandardErrorResponse'
+                anyOf:
+                  - $ref: '#/components/schemas/StandardErrorResponse'
+                  - $ref: '#/components/schemas/IdentityBearerUseBrokerResponse'
       requestBody:
         required: true
         content:

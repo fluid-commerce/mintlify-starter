@@ -357,6 +357,8 @@ Facts the omission sweep surfaced that the guides intentionally do **not** cover
 | Headless: per-endpoint create-cart error detail — explicit-`null` dry-validation `422`, `400` on missing/blank `fluid_shop`, `404` on an unresolvable `fluid_shop` subdomain | The guide uses the well-defined `country_code`→`422` example for its one validation callout ("for example …", not a universal claim); the full 400/404/422 matrix belongs to the auto-generated reference (AGENTS.md content boundary). See upstream gap #8 for the 400/422 asymmetry. |
 | Headless: `410` second trigger (enrollment carts in an authorized-payment state); `update_cart_country` cascade (clears address/discounts/shipping); points / manual-discount / enrollment ops; `shipping_method_id: null` clears the selection | Outside the linear product→cart→order task flow the guide teaches; reference territory. |
 | Regional languages (`regional-languages`): the shape of `errors` on the settings languages `404`/`422` as a mechanical response-field anchor | `settings-v0`'s `ErrorResponse.errors` is a free-form `ErrorBag`, so no spec field named `language` exists. The mechanical claims (`sf-regional-112`, `-114`) anchor on `errors`. That the `404` keys its message by `language`, that the already-on `422` is a plain list of messages, and the messages themselves are semantic facts checked against the Rails settings languages actions (2026-11-20; the base-first `422`s were removed when regional languages became independent of their base). |
+| Product bundles (`api/guides/product-bundles`): the legacy product write that the Fluid admin bundle editor uses (`create_bundle_product` / `update_bundle_product` with `product_bundle_groups_attributes` and `bundle_config`) | It is a `/api/company/v1` surface and no published spec covers it. The guide documents the bundle endpoints that the synced `admin-v2025-06` spec covers, and names the one thing only the legacy write can do: setting mutually exclusive group pairs. |
+| Product bundles: subscription pricing of a bundle line, points, enrollment-pack fields (`enrollment_fee`, `membership_*`, `additional_volume`), and the cart's skippable stock refusal (`skipped_items`) | Outside the guide's task flow (model a bundle, price it, sell it). The enrollment fields belong to enrollment packs; the rest is reference or checkout territory. |
 
 ## Low-confidence claims (survived on a split vote)
 
@@ -2769,10 +2771,10 @@ registration read-back, not on a newly configured feature flag.
 
 The exact HTTP request/response contract belongs to generated API references;
 this guide supplies workflow and security guidance. Evidence:
-[common query backend](https://github.com/fluid-commerce/fluid/pull/26995) and
-[compatible receiver naming](https://github.com/fluid-commerce/fluid/pull/26996).
-[UUID-aware Liquid metadata and loader adoption](https://github.com/fluid-commerce/fluid/pull/27000)
-and [SDK UUID support](https://github.com/fluid-commerce/fluid/pull/27002)
+common query backend (fluid PR 26995) and
+compatible receiver naming (fluid PR 26996).
+UUID-aware Liquid metadata and loader adoption (fluid PR 27000)
+and SDK UUID support (fluid PR 27002)
 are separate browser prerequisites. These links establish intended behavior, not
 deployed availability or publication of the SDK 0.12.0 artifact.
 
