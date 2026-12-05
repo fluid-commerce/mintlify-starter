@@ -104,10 +104,18 @@ components:
           description: Response metadata (request id and generation timestamp).
           $ref: '#/components/schemas/Meta'
         sign_in_path:
-          description: Present only on the `send_mfa` answer, and only as `identity`, when the request sent `identity_hint_supported=true` and the address belongs to a staff person who signs in through the identity service, and no code or link was sent. The client hands the person back to the calling app instead of asking for a code. Absent otherwise.
+          description: Present only on the `send_mfa` answer, and only as `identity`, when the request sent `identity_hint_supported=true` and the address belongs to a person who signs in through the identity service, and no code or link was sent. The client hands the person back to the calling app instead of asking for a code. Absent otherwise.
           type: string
           enum:
             - identity
+        company_uuid:
+          description: Present with `sign_in_path` only when the request also named a shop (`fluid_shop`) and the sign-in resolved to that shop's company. The company's uuid_v7, which the identity service names it by (`org`). Absent otherwise.
+          type: string
+        sign_in_kind:
+          description: Present with `sign_in_path` only when the request also sent `shopper_hand_back_supported=true` and the company's identity email step is on (`identity_email_step`) and its checkout is identity-only (the checkout identity gate is on). Every address that is not a staff address gets this same answer, so it does not say whether the address belongs to a shopper. The client hands the person to the company's checkout, where the identity service's shopper sign-in sends the code. Absent for staff and otherwise.
+          type: string
+          enum:
+            - shopper
     TokenSignInPath:
       description: How the token's holder signs in. `identity` means the legacy sign-in would no longer issue this token, because the token's company signs in through the identity service or its holder is Fluid staff while the Fluid company does; a client must not forward it and hands the person back to the calling app instead. `legacy` means the token may be used as before.
       type: string
@@ -116,6 +124,12 @@ components:
         - identity
     IdentitySignInCompanyUuid:
       description: The uuid_v7 of the company whose identity sign-in the person is handed back for, which the identity service names it by (`org`), when `sign_in_path` is `identity`. `null` on the `legacy` path, and when the answer is about several companies and the sign-in named none of them. The client carries it into the hand-back so the calling app can start a sign-in for this company.
+      type:
+        - string
+        - 'null'
+      format: uuid
+    TokenCompanyUuid:
+      description: The uuid_v7 of the token's own company when `sign_in_path` is `identity`, `null` on the `legacy` path. Unlike `company_uuid`, it is never the Fluid company named for a root admin's token on another company.
       type:
         - string
         - 'null'
@@ -193,7 +207,9 @@ components:
             - primary_domain_hostname
             - support_email
             - sign_in_path
+            - identity_offered
             - uuid
+            - identity_email_step
           properties:
             name:
               description: Display name of the company, or `null` for a legacy company row without one.
@@ -226,11 +242,17 @@ components:
                 - legacy
                 - identity
             uuid:
-              description: The company's uuid_v7, which the identity service names it by (`org`), when `sign_in_path` is `identity`; `null` on the `legacy` path. fluid-login carries it into the hand-back so the calling app can start a sign-in for this company.
+              description: The company's uuid_v7, which the identity service names it by (`org`), whatever its `sign_in_path`; `null` when the request names no company or names the Fluid platform company. fluid-login carries it into the hand-back so the calling app can start a sign-in for this company.
               type:
                 - string
                 - 'null'
               format: uuid
+            identity_offered:
+              description: '`true` when the company signs in through the identity service, whether or not the request is from the office network (`sign_in_path` is `legacy` off the office unless the company is exempt from the office rule). For a caller that cannot see the visitor''s IP and applies the office rule itself.'
+              type: boolean
+            identity_email_step:
+              description: '`true` only when `sign_in_path` is `identity` and the company''s identity email step is on and its hosted login (`identity-fluid-hosted-login`) is not. The client then shows the email step first instead of handing back on load, because the answer to the email decides between the staff and the shopper sign-in. `false` otherwise, including when the hosted login is on: the client hands back on load and the hosted page asks for the email.'
+              type: boolean
         meta:
           description: Response metadata (request id and generation timestamp).
           $ref: '#/components/schemas/Meta'
@@ -427,6 +449,32 @@ components:
         - type: string
         - $ref: '#/components/schemas/ErrorBag'
         - type: 'null'
+    IdentityBearerUseBrokerResponse:
+      description: The refusal of an identity bearer at an endpoint that mints a legacy token, answered while the identity-legacy-mint-refuse flag is on for the company.
+      type: object
+      required:
+        - message
+        - error_code
+      properties:
+        message:
+          type: string
+        error_code:
+          type: string
+          enum:
+            - identity_bearer_use_broker
+    MarkedBearerLegacyMintRefusedResponse:
+      description: The refusal of a marked session bearer (on_behalf, cloud_run or read_only) at an endpoint that mints a legacy token, answered while the identity-marked-mint-guard flag is on for the company.
+      type: object
+      required:
+        - message
+        - error_code
+      properties:
+        message:
+          type: string
+        error_code:
+          type: string
+          enum:
+            - marked_bearer_legacy_mint_refused
     StandardErrorResponse:
       description: Common legacy error response envelope. Older endpoints may return one or more of these fields depending on the controller path.
       type: object
@@ -547,6 +595,15 @@ paths:
           content:
             application/json:
               schema:
+                anyOf:
+                  - $ref: '#/components/schemas/StandardErrorResponse'
+                  - $ref: '#/components/schemas/IdentityBearerUseBrokerResponse'
+                  - $ref: '#/components/schemas/MarkedBearerLegacyMintRefusedResponse'
+        '422':
+          description: The company has switched to the identity sign-in, so no legacy token is issued; `errors.sign_in_path` names the path.
+          content:
+            application/json:
+              schema:
                 $ref: '#/components/schemas/StandardErrorResponse'
       security:
         - bearer_auth: []
@@ -560,7 +617,10 @@ paths:
         the caller's own active, unlocked membership in the target company is used.
         A company on the identity sign-in, an inactive company, a sandbox twin, a
         missing membership and a root admin with no membership all return the same
-        404. Legacy sessions, client and company tokens, tokens that carry an actor
+        404. Once the company is eligible and the caller holds an active, unlocked
+        membership in it, an ended identity session, or a flush of that membership
+        or company since sign-in, returns 401 with `error: reauth_required`;
+        everything else stays the same 404. Legacy sessions, client and company tokens, tokens that carry an actor
         and restricted sessions are refused.
       tags:
         - authentication
@@ -629,11 +689,21 @@ paths:
                   name: Primex
                   fluid_shop: primex
         '401':
-          description: Not an identity person session.
+          description: Not an identity person session, or the caller holds an active membership in an eligible company but the identity session has ended or the membership or company flushed since sign-in, in which case the body has error `reauth_required` and the client starts a fresh sign-in.
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/UnauthorizedResponse'
+                oneOf:
+                  - $ref: '#/components/schemas/UnauthorizedResponse'
+                  - type: object
+                    additionalProperties: false
+                    required:
+                      - error
+                    properties:
+                      error:
+                        type: string
+                        enum:
+                          - reauth_required
         '403':
           description: A restricted session or a token the endpoint may not reach.
           content:
@@ -652,6 +722,358 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+  /api/identity/adopt_code/claim:
+    post:
+      operationId: auth_v0_identity_adopt_code_claim
+      summary: Take the single-use claim on a staff bearer
+      description: |
+        Takes the claim that lets one adopt redeem for a bearer across tabs and origins.
+        The answer is a `claim_id` to send to `/api/identity/adopt_code` and
+        `/api/identity/adopt_code/confirm`. A live claim answers 409 with its state.
+        Refused as `/api/identity/adopt_code` is. Behind the identity-legacy-adopt flag.
+      tags:
+        - authentication
+      x-fluid-audience: member
+      x-fluid-lint-exempt: Path is the fixed contract the apps call with their own bearer; it lives in the unversioned auth-v0 spec beside the adopt_code mint.
+      security:
+        - bearer_auth: []
+      responses:
+        '200':
+          description: Claim taken.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                  - claim_id
+                properties:
+                  claim_id:
+                    type: string
+              example:
+                claim_id: Zr1xWvB7nTqLk0pYdE5sHaUo9JgFiN3t
+        '401':
+          description: The desktop session presenting the bearer was signed out.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                  - error
+                  - message
+                properties:
+                  error:
+                    type: string
+                  message:
+                    type: string
+        '403':
+          description: The U- token or bearer is refused as for `/api/identity/adopt_code` (not a current staff login, role-switched, bound to an identity session, membership locked or signed out, and so on).
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                  - message
+                properties:
+                  message:
+                    type: string
+        '404':
+          description: Identity is not configured, no company can be read from the bearer, or adoption is not released for the bearer's company.
+        '409':
+          description: A claim is live. `pending` is a claim not yet redeemed; `done` is a confirmed session.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                  - status
+                properties:
+                  status:
+                    type: string
+                    enum:
+                      - pending
+                      - done
+              example:
+                status: pending
+        '503':
+          description: The claim store cannot answer (empty body).
+  /api/identity/adopt_code/cancel:
+    post:
+      operationId: auth_v0_identity_adopt_code_cancel
+      summary: Cancel the sessions adopted from a bearer
+      description: |
+        Ends the identity sessions opened from the bearer, including those adopted
+        through a company switch, while they are still adopted and drops the bearer's claim, so a code begun before now can no longer redeem.
+        The same bearer may start a new claim at once. The bearer may be expired.
+        A 503 means a revoke failed (a retry is queued), or the cancel could not be
+        written (no retry; send it again). Behind the identity-legacy-adopt flag.
+
+        With no body, every session adopted from the bearer ends. With an
+        `exchange_id` (the PKCE `code_challenge` of one exchange; for a nonce-bound
+        code, the unpadded base64url SHA-256 of its nonce), only that exchange is
+        cancelled: its claim is freed, a later redeem of its code is refused, and only
+        the sessions it opened end; the bearer's other sessions stay live. An
+        `exchange_id` nothing was opened for still answers 200, since a cancel may
+        arrive before its redeem. A 503 also answers when 25 exchanges are already
+        cancelled for the bearer. Sessions opened before the exchange id existed are
+        ended by the bodyless cancel only.
+      tags:
+        - authentication
+      x-fluid-audience: member
+      x-fluid-lint-exempt: Path is the fixed contract the apps call with their own bearer; it lives in the unversioned auth-v0 spec beside the adopt_code mint.
+      security:
+        - bearer_auth: []
+      requestBody:
+        required: false
+        content:
+          application/json:
+            example:
+              exchange_id: E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                exchange_id:
+                  type: string
+                  pattern: ^[A-Za-z0-9_-]{43}$
+      responses:
+        '200':
+          description: Cancelled.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                  - status
+                properties:
+                  status:
+                    type: string
+                    enum:
+                      - cancelled
+              example:
+                status: cancelled
+        '400':
+          description: The `exchange_id` is not 43 base64url characters (empty body).
+        '403':
+          description: The U- token is held by a membership of another company or user, or by more than one admin, so it cannot cancel.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                  - message
+                properties:
+                  message:
+                    type: string
+        '404':
+          description: Identity is not configured, no company can be read from the bearer, or adoption is not released for the bearer's company.
+        '503':
+          description: A revoke failed and a retry is queued, or the cancel could not be written and must be sent again (empty body).
+  /api/identity/adopt_code/confirm:
+    post:
+      operationId: auth_v0_identity_adopt_code_confirm
+      summary: Confirm the adopted session of a claim
+      description: |
+        Marks the claim redeemed once the adopted session is verified. Repeating the
+        confirm for a claim already redeemed answers `done` again. Refused as
+        `/api/identity/adopt_code` is. Behind the identity-legacy-adopt flag.
+      tags:
+        - authentication
+      x-fluid-audience: member
+      x-fluid-lint-exempt: Path is the fixed contract the apps call with their own bearer; it lives in the unversioned auth-v0 spec beside the adopt_code mint.
+      security:
+        - bearer_auth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            example:
+              claim_id: Zr1xWvB7nTqLk0pYdE5sHaUo9JgFiN3t
+            schema:
+              type: object
+              additionalProperties: false
+              required:
+                - claim_id
+              properties:
+                claim_id:
+                  type: string
+                  description: The claim id from `/api/identity/adopt_code/claim`.
+      responses:
+        '200':
+          description: Claim redeemed.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                  - status
+                properties:
+                  status:
+                    type: string
+                    enum:
+                      - done
+              example:
+                status: done
+        '401':
+          description: The desktop session presenting the bearer was signed out.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                  - error
+                  - message
+                properties:
+                  error:
+                    type: string
+                  message:
+                    type: string
+        '403':
+          description: The U- token or bearer is refused as for `/api/identity/adopt_code` (not a current staff login, role-switched, bound to an identity session, membership locked or signed out, and so on).
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                  - message
+                properties:
+                  message:
+                    type: string
+        '404':
+          description: Identity is not configured, no company can be read from the bearer, or adoption is not released for the bearer's company.
+        '409':
+          description: The claim is not redeeming for this claim id (empty body).
+  /api/identity/adopt_code:
+    post:
+      operationId: auth_v0_identity_adopt_code_create
+      summary: Exchange a staff bearer for a one-time identity adopt code
+      description: |
+        An app that holds a staff `user_company` login JWT asks for a one-time code (60
+        seconds, single use) the identity service redeems to open an adopted session.
+        Give exactly one of `nonce` or `code_challenge`. Member and customer JWTs are
+        never accepted; a membership `U-` token is, with a `code_challenge` only. Staff
+        is read from the current admin or root-admin row, not from the token's claims. Behind the identity-legacy-adopt flag.
+      tags:
+        - authentication
+      x-fluid-audience: member
+      x-fluid-lint-exempt: Path is the fixed contract the apps call with their own bearer; it lives in the unversioned auth-v0 spec beside the legacy handoff.
+      security:
+        - bearer_auth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            example:
+              code_challenge: E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM
+              code_challenge_method: S256
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                nonce:
+                  type: string
+                  pattern: ^[A-Za-z0-9_-]{16,128}$
+                code_challenge:
+                  type: string
+                  pattern: ^[A-Za-z0-9_-]{43}$
+                code_challenge_method:
+                  type: string
+                  enum:
+                    - S256
+                claim_id:
+                  type: string
+                  description: The claim id from `/api/identity/adopt_code/claim`. Without it the mint takes the claim itself.
+      responses:
+        '200':
+          description: Code issued.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                  - code
+                properties:
+                  code:
+                    type: string
+              example:
+                code: 4mQ2c8Zr1xWvB7nTqLk0pYdE5sHaUo9JgFiN3tXeVwA
+        '401':
+          description: The desktop session presenting the bearer was signed out.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                  - error
+                  - message
+                properties:
+                  error:
+                    type: string
+                  message:
+                    type: string
+        '403':
+          description: Give exactly one of nonce or code_challenge. The nonce is not 16 to 128 base64url characters. The code_challenge_method is not S256. The code_challenge is not 43 base64url characters. A U- token needs a code_challenge; a nonce is refused. The U- token is held by a membership of another company or user, or by more than one admin. The U- token was issued before a flush of its company or membership. The bearer is expired, restricted or not a current login JWT. The bearer is not a user_company JWT. The bearer lacks integer id, company_id or exp claims. The bearer is role-switched or was minted to act for a person (on_behalf, read_only, cloud_run, mobile support). The bearer is bound to an identity session. No membership matches the bearer. The bearer's membership is not staff. The membership is locked, deactivated, flushed or signed out. The code store is unavailable.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                  - message
+                properties:
+                  message:
+                    type: string
+        '404':
+          description: Identity is not configured. No company can be read from the bearer (missing, malformed, machine, customer or member JWT, or a U- token no row holds). Adoption is not released for the bearer's company.
+        '409':
+          description: A claim stands in the way, or the given claim id has no live claim. `pending` means a claim is live (the caller named a claim id that is not the live one, or the claim was already minted). `done` means the adopted session is confirmed. `gone` means a claim id was given and no claim is live; claim again.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                  - status
+                properties:
+                  status:
+                    type: string
+                    enum:
+                      - pending
+                      - done
+                      - gone
+              example:
+                status: pending
+        '503':
+          description: A claim is live and the caller gave no claim id (`status` is `pending`, with a Retry-After header in seconds), or the claim store cannot answer (empty body).
+          headers:
+            Retry-After:
+              description: Seconds until the live claim lapses.
+              schema:
+                type: integer
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                  - status
+                properties:
+                  status:
+                    type: string
+                    enum:
+                      - pending
+              example:
+                status: pending
   /api/member_handoffs:
     post:
       operationId: auth_v0_member_handoffs_create
@@ -771,7 +1193,16 @@ paths:
   /api/authentication/company/{company_id}/switch:
     put:
       summary: Switch company
-      description: Switch the authenticated user to a different company they belong to.
+      description: |
+        Switch the authenticated user to a different company they belong to.
+
+        A call that carries `X-Fluid-Switch: adopt` and an `adopt` binding is
+        answered with a one-time adopt code for the target company instead of
+        a legacy session, when the target is on the identity sign-in, adoption
+        is released for it, the caller is an admin of it and its staff session
+        length is not set. Every other call is answered as the switch always was: a
+        legacy session when issuance is allowed, or the identity-path refusal (403)
+        when legacy issuance is stopped for the target.
       tags:
         - authentication
       security:
@@ -784,41 +1215,101 @@ paths:
           description: Company id
           schema:
             type: integer
+        - name: X-Fluid-Switch
+          in: header
+          required: false
+          description: '`adopt` asks for an adopt code in place of a legacy session.'
+          schema:
+            type: string
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              properties:
+                adopt:
+                  type: object
+                  description: 'The binding of the adopt code: give exactly one of `nonce` or `code_challenge`.'
+                  properties:
+                    nonce:
+                      type: string
+                      description: 16 to 128 base64url characters.
+                    code_challenge:
+                      type: string
+                      description: 43 base64url characters, the S256 challenge of a PKCE verifier.
+                    code_challenge_method:
+                      type: string
+                      enum:
+                        - S256
+          application/x-www-form-urlencoded:
+            schema:
+              properties:
+                adopt:
+                  type: object
+                  description: 'The binding of the adopt code: give exactly one of `nonce` or `code_challenge`.'
+                  properties:
+                    nonce:
+                      type: string
+                      description: 16 to 128 base64url characters.
+                    code_challenge:
+                      type: string
+                      description: 43 base64url characters, the S256 challenge of a PKCE verifier.
+                    code_challenge_method:
+                      type: string
+                      enum:
+                        - S256
       responses:
         '200':
-          description: Success
+          description: The adopt code when the call asked for one and may have it, otherwise the legacy session.
           content:
             application/json:
               schema:
-                type: object
-                additionalProperties: false
-                required:
-                  - company
-                properties:
-                  company:
-                    type: object
+                oneOf:
+                  - type: object
+                    additionalProperties: false
                     required:
-                      - id
-                      - name
-                      - fluid_shop
-                      - jwt
+                      - company
                     properties:
-                      id:
-                        type: integer
-                      name:
-                        type: string
-                      fluid_shop:
-                        type: string
-                      logo_url:
-                        type:
-                          - string
-                          - 'null'
-                      jwt:
-                        type: string
-                      redirect_path:
-                        type: string
-                  meta:
-                    $ref: '#/components/schemas/Meta'
+                      company:
+                        type: object
+                        required:
+                          - id
+                          - name
+                          - fluid_shop
+                          - jwt
+                        properties:
+                          id:
+                            type: integer
+                          name:
+                            type: string
+                          fluid_shop:
+                            type: string
+                          logo_url:
+                            type:
+                              - string
+                              - 'null'
+                          jwt:
+                            type: string
+                          redirect_path:
+                            type: string
+                      meta:
+                        $ref: '#/components/schemas/Meta'
+                  - type: object
+                    additionalProperties: false
+                    required:
+                      - adopt
+                    properties:
+                      adopt:
+                        type: object
+                        additionalProperties: false
+                        required:
+                          - code
+                          - company_id
+                        properties:
+                          code:
+                            type: string
+                          company_id:
+                            type: integer
         '401':
           description: Unauthorized
           content:
@@ -830,7 +1321,9 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/StandardErrorResponse'
+                anyOf:
+                  - $ref: '#/components/schemas/StandardErrorResponse'
+                  - $ref: '#/components/schemas/IdentityBearerUseBrokerResponse'
         '404':
           description: Company not found or not associated with current user
           content:
@@ -863,6 +1356,33 @@ paths:
                       - 'null'
                     examples:
                       - 1.4.0-0
+      security: []
+  /api/sites_plugin/minimum_version:
+    get:
+      summary: Fetch the minimum Sites CLI plugin version
+      description: Public endpoint that returns the oldest release of the Sites CLI plugin (`@fluid-app/fluid-cli-member-site`) that understands the current member-site contract. A CLI whose bundled contract rejects a key the server knows tells the builder to install this version. The body is deployment configuration, the same for every caller, and carries no company or person data. No authentication required.
+      tags:
+        - authentication
+      operationId: auth_v0_sites_plugin_minimum_version
+      x-fluid-lint-exempt: mirrors the mobile minimum version endpoint beside it; once a Sites CLI plugin release reads this path it cannot move; internal auth-v0 endpoint, unversioned by design
+      responses:
+        '200':
+          description: The minimum version
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                  - minimum_version
+                properties:
+                  minimum_version:
+                    description: Oldest plugin release that understands the current contract, as a plain `x.y.z` version (for example `0.1.522`). `null` while no valid minimum is configured; a client that sees `null` has no version to name and must not treat it as a policy statement.
+                    type:
+                      - string
+                      - 'null'
+                    examples:
+                      - 0.1.522
       security: []
   /api/authentication/company/{fluid_shop}:
     get:
@@ -954,6 +1474,8 @@ paths:
       security: []
   /api/authentication/me:
     get:
+      x-successor: /api/member/v2026-10/me
+      deprecated: true
       summary: Fetch user details from JWT
       description: Decode a JWT and return the user and user-company profile information.
       tags:
@@ -982,6 +1504,7 @@ paths:
                   - user_company
                   - sign_in_path
                   - company_uuid
+                  - token_company_uuid
                 properties:
                   user:
                     $ref: '#/components/schemas/UserProfile'
@@ -991,6 +1514,8 @@ paths:
                     $ref: '#/components/schemas/TokenSignInPath'
                   company_uuid:
                     $ref: '#/components/schemas/IdentitySignInCompanyUuid'
+                  token_company_uuid:
+                    $ref: '#/components/schemas/TokenCompanyUuid'
                   admin:
                     description: Whether the token's membership holds an admin role (or the user is a root admin). Present only while the portal-landing-after-sign-in flag is on for the company.
                     type: boolean
@@ -1072,7 +1597,15 @@ paths:
         - name: identity_hint_supported
           in: query
           required: false
-          description: Set to `true` by a client that hands an identity-routed staff person to the identity service itself. Only then can the answer carry `sign_in_path` and no link be emailed; shoppers are always emailed the link.
+          description: Set to `true` by a client that hands an identity-routed person to the identity service itself. Only then can the answer carry `sign_in_path` and no link be emailed.
+          schema:
+            type: string
+            enum:
+              - 'true'
+        - name: shopper_hand_back_supported
+          in: query
+          required: false
+          description: Set to `true` by a client that hands a shopper of an identity-routed company to that company's checkout itself. Needs `fluid_shop` naming the company and its identity email step on.
           schema:
             type: string
             enum:
@@ -1190,7 +1723,6 @@ paths:
                       type: string
                       enum:
                         - email
-                        - sms
             examples:
               email_to_user_company:
                 summary: Start MFA for a user-company over email
@@ -1199,13 +1731,6 @@ paths:
                     multi_factorable_type: UserCompany
                     multi_factorable_id: 90210
                     verification_channel: email
-              sms_to_customer:
-                summary: Send an SMS passcode to a customer
-                value:
-                  multi_factor_authentication:
-                    multi_factorable_type: Customer
-                    multi_factorable_id: 1337
-                    verification_channel: sms
       security: []
   /api/multi_factor_authentications/{uuid}:
     put:
@@ -1372,6 +1897,8 @@ paths:
       security: []
   /api/single_sign_ons/me:
     get:
+      x-successor: /api/member/v2026-10/me
+      deprecated: true
       operationId: auth_v0_sso_me
       summary: Get current user via SSO
       description: Decode a JWT and return user and user-company profile information through the SSO flow.
@@ -1400,6 +1927,7 @@ paths:
                   - user_company
                   - sign_in_path
                   - company_uuid
+                  - token_company_uuid
                 properties:
                   user:
                     $ref: '#/components/schemas/UserProfile'
@@ -1409,6 +1937,8 @@ paths:
                     $ref: '#/components/schemas/TokenSignInPath'
                   company_uuid:
                     $ref: '#/components/schemas/IdentitySignInCompanyUuid'
+                  token_company_uuid:
+                    $ref: '#/components/schemas/TokenCompanyUuid'
                   admin:
                     description: Whether the token's membership holds an admin role (or the user is a root admin). Present only while the portal-landing-after-sign-in flag is on for the company.
                     type: boolean
@@ -1488,6 +2018,54 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
       security: []
+  /api/single_sign_ons/return_origin:
+    get:
+      operationId: auth_v0_sso_return_origin
+      x-fluid-lint-exempt: Joins the unversioned single_sign_ons routes (auth-v0) fluid-login already calls, beside `redirect_origin`; a dated path would split the legacy sign-in surface across two versions, and it retires with that surface.
+      summary: Check an origin fluid-login may link back to
+      description: |
+        Whether `origin` is a bare `https` origin that is a verified custom domain,
+        or a storefront, portal, or account tenant host, of an active company with
+        the `identity-settings-return-custom-domain` flag on. Takes no token and
+        answers only the verdict. Served with a no-store Cache-Control header.
+      tags:
+        - single-sign-ons
+      parameters:
+        - name: origin
+          in: query
+          required: true
+          description: The origin (`https://host`, no path) to check.
+          schema:
+            type: string
+            example: https://shop.example.com
+      responses:
+        '200':
+          description: The verdict for this origin.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                  - allowed
+                properties:
+                  allowed:
+                    description: Whether fluid-login may link back to `origin`.
+                    type: boolean
+                  meta:
+                    $ref: '#/components/schemas/Meta'
+              example:
+                allowed: true
+                meta:
+                  request_id: 5b1f0c2e-8d0a-4f4e-9a37-2c6f1e9b7d10
+                  timestamp: '2026-10-05T17:30:00Z'
+        '422':
+          description: '`origin` is missing.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+      security: []
   /api/single_sign_ons/resend_mfa:
     post:
       operationId: auth_v0_sso_resend_mfa
@@ -1546,7 +2124,15 @@ paths:
         - name: identity_hint_supported
           in: query
           required: false
-          description: Set to `true` by a client that hands an identity-routed staff person to the identity service itself. Only then can the answer carry `sign_in_path` and no link be emailed; shoppers are always emailed the link.
+          description: Set to `true` by a client that hands an identity-routed person to the identity service itself. Only then can the answer carry `sign_in_path` and no link be emailed.
+          schema:
+            type: string
+            enum:
+              - 'true'
+        - name: shopper_hand_back_supported
+          in: query
+          required: false
+          description: Set to `true` by a client that hands a shopper of an identity-routed company to that company's checkout itself. Needs `fluid_shop` naming the company and its identity email step on.
           schema:
             type: string
             enum:
@@ -1815,6 +2401,7 @@ paths:
       security: []
   /api/switch_role:
     post:
+      deprecated: true
       operationId: auth_v0_switch_role
       summary: Switch user role
       description: Switch the current admin user to act as a different role (admin or rep).
@@ -1850,7 +2437,9 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/StandardErrorResponse'
+                anyOf:
+                  - $ref: '#/components/schemas/StandardErrorResponse'
+                  - $ref: '#/components/schemas/IdentityBearerUseBrokerResponse'
       requestBody:
         required: true
         content:
@@ -1878,6 +2467,7 @@ paths:
         - bearer_auth: []
   /api/user_companies/customer_token_exchange:
     put:
+      deprecated: true
       summary: Exchange user company token for customer JWT
       description: |
         Exchange a user-company token for a customer-scoped JWT, creating a customer
@@ -1938,6 +2528,7 @@ paths:
       security: []
   /api/user_companies/jwt_exchange:
     put:
+      deprecated: true
       summary: Exchange JWT for user company token
       description: |
         Exchange a JWT for a long-lived user-company token (the inverse of
@@ -2003,6 +2594,7 @@ paths:
       security: []
   /api/user_companies/jwt_refresh:
     put:
+      deprecated: true
       summary: Refresh JWT token
       description: |
         Refresh an existing JWT and return a new one with extended validity. The
@@ -2054,6 +2646,7 @@ paths:
       security: []
   /api/user_companies/token_exchange:
     put:
+      deprecated: true
       summary: Exchange user company token for JWT
       description: |
         Exchange a user-company token for a bearer JWT (the inverse of

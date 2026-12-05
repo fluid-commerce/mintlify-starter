@@ -403,6 +403,85 @@ components:
           $ref: '#/components/schemas/Transaction'
         meta:
           $ref: '#/components/schemas/Meta'
+    VerifyTransactionResponse:
+      type: object
+      required:
+        - data
+        - meta
+      properties:
+        data:
+          $ref: '#/components/schemas/Transaction'
+        stored_credential:
+          type: object
+          additionalProperties: false
+          description: |
+            Present only when the request sent `transaction.stored_credential`.
+            Says whether the card's credential on file is set up on this
+            gateway; the payment outcome stays in `data.status`.
+          required:
+            - established
+            - hold_outstanding
+            - already_established
+          properties:
+            already_established:
+              type: boolean
+              description: |
+                Always `false` here: this call sent the setup. See
+                `VerifyStoredCredentialEstablishedResponse` for the `200` that
+                answers `true`.
+            established:
+              type: boolean
+              description: |
+                `true` only when this call stored a nonblank chain id (Worldpay's
+                scheme transaction id, or NMI's own transaction id) on the card
+                under this gateway and no authorization is left on the card.
+                `false` for a declined verification, for an approved one that
+                returned no chain id, and while a refused
+                void is outstanding.
+            hold_outstanding:
+              type: boolean
+              description: |
+                `true` when the fallback authorization (100 minor units of the
+                currency, localized by the currency's exponent) could not be
+                voided and is still on the card; the void is retried in the
+                background. Always `false` for a zero-amount verification.
+        meta:
+          $ref: '#/components/schemas/Meta'
+    VerifyStoredCredentialEstablishedResponse:
+      type: object
+      required:
+        - stored_credential
+        - meta
+      description: |
+        The answer to a verify with `transaction.stored_credential` for a card
+        that is already set up on this gateway. Nothing was sent to the
+        payment provider, so there is no `data` transaction.
+      properties:
+        stored_credential:
+          type: object
+          additionalProperties: false
+          required:
+            - established
+            - hold_outstanding
+            - already_established
+          properties:
+            established:
+              type: boolean
+              enum:
+                - true
+              description: Always `true`, as the card has its chain id for this gateway.
+            hold_outstanding:
+              type: boolean
+              enum:
+                - false
+              description: Always `false`, as no authorization was sent.
+            already_established:
+              type: boolean
+              enum:
+                - true
+              description: Always `true`, as the card was set up before this call.
+        meta:
+          $ref: '#/components/schemas/Meta'
     TransactionListResponse:
       type: object
       required:
@@ -466,12 +545,16 @@ components:
             Overrides the integration class used for this transaction (e.g.
             `CreditCard`, `PayPal`); defaults to the gateway's configured type.
         payment_method_id:
-          type: string
+          type:
+            - string
+            - integer
           description: |
-            Payment method slug identifying a vaulted payment method owned by the
-            authenticated merchant. A slug that is unknown, or that belongs to a
-            different merchant, fails with `404`; the two are deliberately
-            indistinguishable. This slug is not the UUID returned in the
+            The card's slug, or its integer id, identifying a vaulted payment
+            method owned by the authenticated merchant. The slug is tried first;
+            an integer id (a JSON integer, or a string of digits) is used only
+            when no slug matches. A reference that is unknown, or that belongs to
+            a different merchant, fails with `404`; the two are deliberately
+            indistinguishable. Neither is the UUID returned in the
             transaction's `payment_method_id` read field.
         reference_token:
           type: string
@@ -486,7 +569,13 @@ components:
           type: string
           description: |
             Initiation category: `cit` (customer-initiated), `mit` (merchant-initiated),
-            or `recurring`.
+            or `recurring`. Read only with `payment_method_id`. When the saved card
+            already has a network transaction id for this gateway, the charge is sent
+            chained to it. When it has none, a `cit` charge of a saved VGS card is sent
+            as the initial customer-initiated transaction of a new credential-on-file
+            chain, and a `mit` or `recurring` charge is sent with no stored credential.
+            An approved charge sent with a stored credential records its network
+            transaction id on the saved card.
         email:
           type: string
           description: Customer email address associated with the transaction.
@@ -906,6 +995,11 @@ components:
         account cannot take this request through the payment API. A key
         that already holds a response replays it first, so a retry of an
         earlier request still gets that request's response.
+
+        A purchase, authorization, verification, capture, void or credit for
+        a merchant whose payments are not available (the company is being
+        removed) also answers 422 and does not run. Its `errors.merchant`
+        holds a fixed message, and no payment is created.
       content:
         application/json:
           schema:
@@ -1611,6 +1705,51 @@ paths:
         or a referenced `payment_method_id` is unknown or owned by a different
         merchant, and `422` when the request fails validation.
         Verifications never emit webhooks.
+
+        Send `transaction.stored_credential` to set up the card's credential on
+        file. The call asserts that the cardholder is present: the verification
+        goes out as a cardholder-initiated first charge, and the network
+        transaction id the gateway returns is recorded on the payment method's
+        card under this gateway. Later merchant-initiated charges on the same
+        gateway, such as subscription renewals, chain to it. It needs
+        `payment_method_id` of a vaulted card, and works on Worldpay and NMI
+        gateways only; any other gateway answers `422`. On NMI the verification
+        is always NMI's zero-amount validate, and the id recorded is NMI's own
+        transaction id, which NMI accepts as the initial transaction of later
+        charges on that gateway. On Worldpay, a Visa, Mastercard or American Express card on a gateway
+        with `$0` verification enabled is authorized for zero. Any other card is
+        authorized for 100 minor units of the currency, localized by the
+        currency's exponent (`1.00` for two-decimal currencies, `1` for
+        zero-decimal currencies, `0.1` for three-decimal currencies such as
+        KWD), and the authorization is then voided in a separate request. The
+        transaction returned for that fallback is the authorization (`action`
+        is `authorize`); the void is a child transaction of it. Without
+        `stored_credential` the verification is unchanged.
+
+        The response always carries the transaction, and with
+        `stored_credential` it also carries a `stored_credential` object that
+        says whether the setup holds. `established` is `true` only when this
+        call stored a chain id on the card for this gateway (Worldpay's scheme
+        transaction id, or NMI's own transaction id) and no
+        authorization is left on the card. A declined verification stores
+        nothing, and an approved one that returns no chain id leaves
+        `established` `false` while `data.status` is still `success`. When the
+        void of the fallback authorization is refused, the chain id is still
+        stored, `hold_outstanding` is `true` and `established` is `false`; the
+        void is retried in the background.
+
+        A setup is sent at most once for a card on a gateway, because a payment
+        processor counts repeated setups against the merchant. When the card
+        already has its chain id for this gateway, nothing is sent and the call
+        answers `200` with `stored_credential.already_established` `true` and
+        no `data`. A setup that was sent has `already_established` `false`.
+        Nothing is sent, and the call answers an error under
+        `errors.transaction.stored_credential`, when another setup for the same
+        card on the same gateway is still running (`409`), when the processor
+        declined the last setup for the card on this gateway less than 24
+        hours ago (`429`; the message says when to try again), or when the
+        service cannot tell whether a setup is running (`503`; retry
+        unchanged).
       tags:
         - Gateways
       requestBody:
@@ -1631,15 +1770,44 @@ paths:
                         (e.g. `CreditCard`); defaults to the gateway's configured
                         type.
                     payment_method_id:
-                      type: string
+                      type:
+                        - string
+                        - integer
                       description: |
-                        Slug of the vaulted payment method to verify. It must be
-                        owned by the authenticated merchant; a slug that is
-                        unknown, or that belongs to a different merchant, fails
-                        with `404`.
+                        The card's slug, or its integer id, of the vaulted
+                        payment method to verify. It must be owned by the
+                        authenticated merchant; a reference that is unknown, or
+                        that belongs to a different merchant, fails with `404`.
                     currency_code:
                       type: string
-                      description: ISO 4217 currency code to run the $0 authorization in.
+                      description: |
+                        ISO 4217 currency code to run the $0 authorization in.
+                        With `stored_credential`, it defaults to the currency of
+                        the merchant's company; a request with neither answers
+                        `422`.
+                    stored_credential:
+                      type: object
+                      additionalProperties: false
+                      required:
+                        - initiator
+                        - reason_type
+                      description: |
+                        Sets up the card's credential on file. Sending it asserts
+                        that the cardholder is present. Requires
+                        `payment_method_id`; Worldpay and NMI gateways only.
+                      properties:
+                        initiator:
+                          type: string
+                          enum:
+                            - cardholder
+                          description: Who starts the charge. Only `cardholder` is accepted.
+                        reason_type:
+                          type: string
+                          enum:
+                            - recurring
+                            - unscheduled
+                            - installment
+                          description: Why the credential is stored.
             examples:
               verify:
                 summary: Zero-dollar verification of a saved payment method
@@ -1647,13 +1815,39 @@ paths:
                   transaction:
                     payment_method_id: pm_9f8e7d6c
                     currency_code: USD
+              verify_and_store_credential:
+                summary: Verification that sets up the card's credential on file
+                value:
+                  transaction:
+                    payment_method_id: pm_9f8e7d6c
+                    currency_code: USD
+                    stored_credential:
+                      initiator: cardholder
+                      reason_type: recurring
       responses:
+        '200':
+          description: |
+            The card is already set up on this gateway. Only with
+            `transaction.stored_credential`. Nothing was sent to the payment
+            provider.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/VerifyStoredCredentialEstablishedResponse'
+              example:
+                stored_credential:
+                  established: true
+                  hold_outstanding: false
+                  already_established: true
+                meta:
+                  request_id: 0192a3f4-7384-7091-92b3-1e2f3a4b5c68
+                  timestamp: '2026-09-15T16:59:30Z'
         '201':
           description: Verification created
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/TransactionDataResponse'
+                $ref: '#/components/schemas/VerifyTransactionResponse'
               example:
                 data:
                   id: fpi_01k5dm9c2v4ntverify
@@ -1685,8 +1879,65 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
+        '409':
+          description: |
+            Another stored credential setup for this card on this gateway is
+            still running (it holds a window of up to 10 minutes). Nothing was
+            sent to the payment provider. Only with
+            `transaction.stored_credential`; retry later.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              example:
+                error_message: a stored credential setup for this card on this account is in progress
+                errors:
+                  transaction:
+                    stored_credential:
+                      - a stored credential setup for this card on this account is in progress
+                meta:
+                  request_id: 0192a3f4-7384-7091-92b3-1e2f3a4b5c69
+                  timestamp: '2026-09-15T16:59:31Z'
         '422':
           $ref: '#/components/responses/UnprocessableEntity'
+        '429':
+          description: |
+            The payment provider declined the last stored credential setup for
+            this card on this gateway, less than 24 hours ago. Nothing was sent
+            to the payment provider. The message says when to try again. Only
+            with `transaction.stored_credential`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              example:
+                error_message: the last stored credential setup for this card on this account was declined; try again after 2026-09-16T16:58:12Z
+                errors:
+                  transaction:
+                    stored_credential:
+                      - the last stored credential setup for this card on this account was declined; try again after 2026-09-16T16:58:12Z
+                meta:
+                  request_id: 0192a3f4-7384-7091-92b3-1e2f3a4b5c70
+                  timestamp: '2026-09-15T17:10:00Z'
+        '503':
+          description: |
+            The cache that guards stored credential setups could not answer, so
+            the service cannot tell whether a setup for this card on this
+            gateway is running. Nothing was sent to the payment provider. Only
+            with `transaction.stored_credential`; retry the same request.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              example:
+                error_message: a stored credential setup for this card on this account cannot be started now; try again
+                errors:
+                  transaction:
+                    stored_credential:
+                      - a stored credential setup for this card on this account cannot be started now; try again
+                meta:
+                  request_id: 0192a3f4-7384-7091-92b3-1e2f3a4b5c71
+                  timestamp: '2026-09-15T17:10:01Z'
   /api/payment/v2026-04/transactions:
     get:
       operationId: listTransactions

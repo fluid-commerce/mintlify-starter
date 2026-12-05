@@ -356,6 +356,9 @@ Facts the omission sweep surfaced that the guides intentionally do **not** cover
 | Headless (`headless-commerce`): the anonymous cart-token / magic-link customer auth path (`/carts/{cart_token}/auth/*`, the `jwt` from `verify_cart_magic_link`) | The guide documents the **server-side company-token model** — one bearer token drives the whole flow. The customer-facing anonymous auth path is a separate integration model, out of this guide's task scope. |
 | Headless: per-endpoint create-cart error detail — explicit-`null` dry-validation `422`, `400` on missing/blank `fluid_shop`, `404` on an unresolvable `fluid_shop` subdomain | The guide uses the well-defined `country_code`→`422` example for its one validation callout ("for example …", not a universal claim); the full 400/404/422 matrix belongs to the auto-generated reference (AGENTS.md content boundary). See upstream gap #8 for the 400/422 asymmetry. |
 | Headless: `410` second trigger (enrollment carts in an authorized-payment state); `update_cart_country` cascade (clears address/discounts/shipping); points / manual-discount / enrollment ops; `shipping_method_id: null` clears the selection | Outside the linear product→cart→order task flow the guide teaches; reference territory. |
+| Regional languages (`regional-languages`): the shape of `errors` on the settings languages `404`/`422` as a mechanical response-field anchor | `settings-v0`'s `ErrorResponse.errors` is a free-form `ErrorBag`, so no spec field named `language` exists. The mechanical claims (`sf-regional-112`, `-114`) anchor on `errors`. That the `404` keys its message by `language`, that the already-on `422` is a plain list of messages, and the messages themselves are semantic facts checked against the Rails settings languages actions (2026-11-20; the base-first `422`s were removed when regional languages became independent of their base). |
+| Product bundles (`api/guides/product-bundles`): the legacy product write that the Fluid admin bundle editor uses (`create_bundle_product` / `update_bundle_product` with `product_bundle_groups_attributes` and `bundle_config`) | It is a `/api/company/v1` surface and no published spec covers it. The guide documents the bundle endpoints that the synced `admin-v2025-06` spec covers, and names the one thing only the legacy write can do: setting mutually exclusive group pairs. |
+| Product bundles: subscription pricing of a bundle line, points, enrollment-pack fields (`enrollment_fee`, `membership_*`, `additional_volume`), and the cart's skippable stock refusal (`skipped_items`) | Outside the guide's task flow (model a bundle, price it, sell it). The enrollment fields belong to enrollment packs; the rest is reference or checkout territory. |
 
 ## Low-confidence claims (survived on a split vote)
 
@@ -1626,11 +1629,10 @@ Durable authoring boundaries:
 
 ## Member storefront — theme-author contract
 
-The seven pages under `themes/member-storefront/` (`overview`, `member-aware-sections`,
-`member-sites`, `manifest`, `member-page-templates`, `member-variables`, `authentication`) describe the member storefront feature: the
+The pages under `themes/member-storefront/` (`overview`, `member-aware-sections`,
+`member-variables`, `authentication`, and the widget, pricing and system screen pages) describe the member storefront feature: the
 `member_price` filter, the `member_name` and `member` tags, the section marker and SDK
-resolution states, member sites and their rules, member page templates, and the member
-layout. None of it is an HTTP API, so every claim uses `check: semantic` and is verified
+resolution states, the member Liquid variables, and the account screens. None of it is an HTTP API, so every claim uses `check: semantic` and is verified
 against the Rails theme engine and the two browser packages rather than against an
 OpenAPI document. A green mechanical check proves quote and coverage integrity, not
 runtime behavior.
@@ -1649,16 +1651,28 @@ Durable authoring boundaries:
   SDK being configured for the environment. The Liquid contract, the section marker, and
   the shell fallback are live; the script injection is configuration-dependent and the
   pages never claim it is active. Do not broaden that into "hydration works everywhere".
-- Member pages are served on the account subdomain only. The storefront `/accounts` prefix
+- Theme member sites are retired (product decision 2026-11-13, fluid
+  `features/member-sites/phases/009-retire-theme-member-sites`). The `member-sites`,
+  `manifest` and `member-page-templates` pages were deleted, and their paths redirect to
+  `/sites/overview`. Do not reintroduce `members_sites.json`, theme member sites, custom
+  member pages built in the theme, the builder's member preview, or the `/_members` dev
+  preview. Member-only pages are Sites. Account screens, member-aware sections, member
+  variables and generic `members_page` template mentions for screens and widgets stay.
+- The account screens are removed (fluid#34667, deployed 2026-11-16). Their eight paths on
+  the account host (Messaging, Contacts, My Site, Profile, Orders, Subscriptions, Media,
+  Playlists), nested paths included, answer the member host's "This page isn't available"
+  404, and nothing provisions the account screens loader any more. Members manage their
+  account in the Passport's rooms (`sites/passport`). The overview and `supported-paths`
+  no longer present them; `system-screen-styling` carries a removal warning until it is
+  retired with its claims. The bullets below that describe account screens record the
+  pre-removal decisions and are superseded where they conflict.
+- Account screens are served on the account subdomain only. The storefront `/accounts` prefix
   is documented as reserved and page-less. Do not reintroduce `/accounts/...` or
   `/members/...` storefront paths from older planning documents. V1 member sites open
   at `/sites/<handle>[/<path>]` since fluid#32600; the credited `/<credit>/sites/<handle>`
   form needs the sites gateway. Their old `/accounts/<handle>` addresses were deleted
   with no redirect. Account screens such as `/accounts/profile` are not sites and keep
   their paths.
-- No root theme ships member templates or a member layout. The pages say so and describe
-  the not-found behavior that follows. Do not document shipped defaults until a root
-  theme carries them.
 - The three system screens (Messaging, Contacts, My Site) are documented as Fluid-rendered
   and dependent on the account screens runtime being enabled for the company. The
   provisioning mechanism and its administrative tooling are deliberately omitted.
@@ -1727,7 +1741,7 @@ Verified against fluid-mono's `apps/fluid-admin/networking/navigation.api.ts`, t
 **Header binding and import additions (navigation-menus-016 to -031, plus edits to -003, -006, -010).** Verified against fluid `8b78b0a`:
 
 - Single-item create and delete exist: routes nest `menu_items` with `show create update destroy` and no `index`. `MenuItems::CreateAction` takes a `menu_item` wrapper with `title`, `linkable_type`, optional `linkable_id`, `order`, `parent_id`, and `url`.
-- `Menu` validates `countries` presence, so an empty `country_ids` fails. The schema defaults `active` to false. The `-006` example now sends a country ID.
+- ~~`Menu` validates `countries` presence, so an empty `country_ids` fails.~~ **Superseded 2026-11-20:** menus have no countries. fluid #36468 (`842a163e033`) drops `country_ids` from create, update, the list filter and responses; a write that still sends it is accepted and the field ignored. fluid #36006 removes the admin's **Available Countries** card and country filter. Per-country menus come from each country's navbar template picking its own menu. The `-006` example sends no countries, and `-011`, `-016` and `-021` were reworded. Since fluid #36544 (`e7e75c9b889`) menu and item responses order items by `order`, then `id` (`-032`). The schema defaults `active` to false.
 - Item URLs come from `LinkableUrlGenerator#linkable_base_url`. Record types resolve the record's slug route, list types map to fixed `/home/...` paths, and any unmatched type (including `Category`) falls through to `/home/shop`. `generate_linkable_url` strips the query string, and `apply_credit_substitution` replaces every `home` with the rendered credit. `MenuItem#url=` stores `url` only for `Link` and `MembersScreen`.
 - Nesting depth is unbounded: both menu actions allow arbitrary `sub_menu_items_attributes` depth, and `menu_json` recurses.
 - `link_list` resolution (`Themes::Templates::Variables::Base#menu_variables`) uses `friendly.find`, so a slug or an ID works. It exposes `title`, `handle`, and `menu_items`, and each item exposes only `title`, `url`, and `sub_menu_items`. Neither `active` nor country filters lookup. A blank or unknown value renders `{}`.
@@ -1735,37 +1749,12 @@ Verified against fluid-mono's `apps/fluid-admin/networking/navigation.api.ts`, t
 - The Base theme's `main_navbar` preset adds a `nav` block with `menu: "main-menu"` and the `locale_dropdown` and `mobile_locale` blocks, which back the locale selector additions in `themes/navbar-locale-selector.mdx`. That page isn't in the registry. `countries` and `language_options` are populated from the company's countries and languages regardless of count, and no server logic hides the selector.
 
 
-### Member manifest v2 authoring
+### Member manifest v2 authoring (retired)
 
-The `manifest` page adds the version 2 file contract and the CLI watcher workflow.
-Its claims are semantic theme-file claims, not endpoint schemas. Source evidence
-is `MemberConfigurationValidator`, `MemberConfigurationResolver`,
-`MemberConfigurationWriter`, `MemberConfigurationMenuContext`,
-`MemberConfigurationResource`, and `MemberConfigurationUpload` in Fluid, plus
-`packages/cli/theme-dev/src/theme/member-configuration.ts`, `dev-server/index.ts`,
-`dev-server/hot-reload.ts`, and Mist's `shared/project-kinds.ts`.
-
-Preserve these boundaries when updating the guide:
-
-- The current v2 document requires `version`, `sites`, `menus`, and
-  `menu_references`. New exports omit `templates`; older v2 metadata arrays remain
-  accepted. This update follows Fluid PR #22898 and must ship with that behavior.
-- Member dependencies resolve from page paths, site layouts, and ordinary file
-  contents. Member-page JSON detection requires an object with a `sections` key.
-- Manifest-only edits retain unrelated template metadata and drafts. Fresh file
-  imports use normal defaults; do not promise lossless transfer of database-only
-  flags or translations without the old metadata array.
-- The filename is `members_sites.json`. Sites match by name and pages by slug;
-  document keys connect references inside a snapshot, not persistent identities.
-- Snapshot omission removes sites/pages. Removing the file is rejected; an empty
-  versioned document explicitly clears member configuration, not every menu or file.
-- Navigation travels as full menu trees. Country codes and member-type slugs must
-  resolve in the destination. Unrelated menu handle collisions allocate a new menu.
-- Site country rules can be empty; menu country lists require a destination country.
-- `theme dev` defaults to an isolated development theme. Its preview reloads on
-  acknowledged uploads. A separate admin builder does not receive that reload signal.
-- Verification of the watcher and renderer is source-based here. JSON examples and
-  MDX are checked separately; this guide does not claim a live Mist end-to-end run.
+The `manifest` page and its version 2 `members_sites.json` contract were deleted with
+the rest of theme member sites (see **Member storefront — theme-author contract**).
+Its claims were removed from the registry. Do not restore them; member-only pages are
+Sites.
 
 
 ### Explicit request-field variants
@@ -1858,7 +1847,7 @@ fluid PRs #23196 and #23208 (the rail's Apps / App Embeds panel became
 **Widgets** and lists droplet sections under the embed toggles); the in-canvas
 **Add Section → Apps** tab still exists in `AddSectionsWithPreview`.
 
-Member-page behavior is source-verified, not a live render: member pages render
+Member-page behavior is source-verified, not a live render: `members_page` templates render
 through the same themeable pipeline, `LiquidTags::Section` resolves extension
 URIs for any page type, and `base_environment_for` hands every section the
 page's `member` (a `MemberProfileDrop`) and `member_content`. `PageBuilder.fetch_global_embeds`
@@ -2163,7 +2152,7 @@ monorepo and of `fluid-fairshare`. Durable decisions:
   contract on v2026-04: collection writes fail, and product writes can only add. The guide
   states this as a current limitation. Don't document `id`-based metafield updates —
   stored metafields have no `id`.
-- **A product translation PATCH is not text-only.** It applies every field sent. The
+- **A product translation PATCH is not text-only.** It applies every field sent except `metafields_attributes` and `images_attributes`, which it ignores on the product and on its variants (fluid PR #33870). The
   other seven resources are text-only. The translations guide and the upstream spec now
   say so.
 - **The SDK is loaded by an auto-created global embed**, not by root themes. A second copy
@@ -2183,6 +2172,46 @@ Corrections made to unregistered pages in the same change: `sdk/overview.mdx`,
 default), `migration/server-side-attribution.mdx`, and `themes/supported-paths.mdx`
 (`/search` is not a page; the playlist and enrollment index routes redirect to `/`, which
 carries no credit segment; product detail is by slug).
+
+### Storefront guides — translatable metafields (2026-11-16)
+
+`storefront/metafields.mdx` gained a **Translate metafields** section, and
+`storefront/translations.mdx` points to it. Behaviour was verified against `main` of the
+Rails monorepo (`51dcf7fdb6a`) and the synced `storefront-v2026-04` spec. Durable decisions:
+
+- **Metafield values are the exception to "no separate translations endpoint".** A text
+  metafield whose definition is translatable has its own five company operations
+  (`/api/v202604/company/metafield-translations`, `/catalog`, `/export`,
+  `/ai-translate-missing`). The generated reference pages sit under the
+  `metafield-translations` tag. A translation PATCH still ignores `metafields_attributes`.
+- **The company endpoints answer `404` while the company's release gate is off.** The
+  guide says "release gate" and never names the flag key. Public reads then return the
+  original values.
+- **Fallback order for a shopper read:** the translation in the requested language, then a
+  usable English translation, then the original. A blank translation, and a list with
+  another item count or a non-list, is unusable. An outdated translation (its stored digest
+  differs from the original's) still shows. The store's default language, and a record with
+  no value for the field, never show a translation. English is a fallback only when it is
+  one of the store's non-default languages, so a store whose default is French falls back to
+  English, then to French.
+- **Which public reads translate:** the public product reads (list and by slug, including
+  each variant's `metafields`), the category and collection product lists, and theme pages
+  for products, variants and enrollment packs. The public enrollment pack endpoints and the
+  company endpoints return stored values. The enrollment pack claim comes from reading
+  the code, not a browser check; recheck it if the enrollment pack serializer changes.
+- **The catalog, export and AI run cover Product fields only.** Variant and enrollment pack
+  fields use the read and save operations. The AI run needs update permission on products
+  and the permission `POST /api/v202604/ai/translate` needs. The guide doesn't name that
+  endpoint or its permission key, because it has no published reference.
+- **A save purges cached pages about five minutes later.** The guide says translations
+  show on cached pages after about five minutes.
+- **The definitions API is not published.** `admin-v2` carries only the `translatable`
+  schema field, so the guide points to the admin switch and never hand-writes a definitions
+  path.
+- **Liquid paths in `themes/theme-variables.mdx`** (not a registered guide) are limited to
+  the two paths verified in a rendered page: `product.metafields.<namespace>.<key>` and
+  `v.metafields.<namespace>.<key>` inside `product.variants`. Enrollment pack and
+  page-builder setting paths are left out until rendered.
 
 ### FairShare credit model — established, then kept (2026-10-04)
 
@@ -2405,6 +2434,19 @@ run the second.
 
 ## Sitemap, custom routes, and redirects (2026-10-04)
 
+**2026-11-15 update:** `help/admin/url_redirects.mdx` was removed, and `/help/admin/url_redirects` redirects to
+`/help/admin/sitemap#redirect-a-url`. Redirects are documented only as custom routes whose override is
+**URL Redirect** on the Sitemap screen (the status is now `301` or `302`; see the 2026-11-16 entry below).
+The legacy URL Redirects screen (`/url_redirects`, `Middleware::Redirects`, `301`) still exists in fluid and
+still answers first, but don't document or recommend it. Mention it only as "an older redirect saved on the
+same path may answer first" for troubleshooting. ~~The drawer's **Redirect Type** 301/302 select renders only for
+a `Redirect` resource type, which the form never sets, so it never appears; don't document a 301 choice.~~
+**Superseded on 2026-11-16:** fluid #34333 (`aeedd6d86a5`, merged 2026-11-15) gates the select on the
+**URL Redirect** override (`overrideType === REDIRECT_OVERRIDE_TYPE`, from `default_resource_type`
+`ExternalUrl`), defaults it to **Permanent (301)**, and the storefront router serves the saved status. Checked on
+fluid `origin/main` `d77346970dc`. Document the 301 or 302 choice; see "Legacy `/api/redirects` unpublished
+(2026-11-16)". The bullets below that recommend the URL Redirects screen are superseded.
+
 `help/admin/sitemap.mdx`, `help/admin/url_redirects.mdx`, and `themes/custom-routes.mdx`
 were added and verified against `origin/main` of the Rails monorepo and `apps/fluid-admin`
 (`b26e25102b`). They aren't in the registry. One bullet in `storefront/fairshare-sdk.mdx`
@@ -2412,8 +2454,9 @@ was added with claim `sf-fairshare-078` (`-079`, on redirect query strings, was 
 2026-10-04 with that clause). Durable decisions:
 
 - **Recommended pattern: redirect marketing and legacy URLs.** A URL such as `/tv-offer`
-  serves customers without a rep, so it gets a `301` on the URL Redirects screen to the
-  product or page. Members share credited `/<username>/...` paths from the mobile app or
+  serves customers without a rep, so it gets a redirect to the product or page. (Superseded:
+  it's a custom route on the Sitemap, `301` by default, not the URL Redirects screen. See the
+  2026-11-16 entry.) Members share credited `/<username>/...` paths from the mobile app or
   their own links. Don't document adding rep credit to a marketing URL, and don't tie the
   redirect's query-string behavior to that pattern. Non-credited routes are the option only
   when the address must stay in the address bar.
@@ -2728,10 +2771,10 @@ registration read-back, not on a newly configured feature flag.
 
 The exact HTTP request/response contract belongs to generated API references;
 this guide supplies workflow and security guidance. Evidence:
-[common query backend](https://github.com/fluid-commerce/fluid/pull/26995) and
-[compatible receiver naming](https://github.com/fluid-commerce/fluid/pull/26996).
-[UUID-aware Liquid metadata and loader adoption](https://github.com/fluid-commerce/fluid/pull/27000)
-and [SDK UUID support](https://github.com/fluid-commerce/fluid/pull/27002)
+common query backend (fluid PR 26995) and
+compatible receiver naming (fluid PR 26996).
+UUID-aware Liquid metadata and loader adoption (fluid PR 27000)
+and SDK UUID support (fluid PR 27002)
 are separate browser prerequisites. These links establish intended behavior, not
 deployed availability or publication of the SDK 0.12.0 artifact.
 
@@ -2969,6 +3012,11 @@ adoption PR:
 - **`is taken` after an unnormalized first request.** The retry fails under
   `errors.company.base`, because the taken check compares the value as sent
   (`Api::Companies::CreateAction#company_exists?`).
+  **Superseded 2026-11-20:** fluid #35733 (`b355c925ac6`) checks `is taken`
+  against the normalized subdomain, discarded companies included, so any
+  form of a held name answers `errors.company.subdomain` `is taken`
+  (`agent-signup-024`, `-100`, `-105`, `-106`, `-111` reworded). Two signups
+  racing for one name can still get different `422`s.
 - **Opening the confirmation link confirms the signup.** The link waits for a
   **Sign in** click (`fluid-login`, so that mail scanners can't spend the code).
 - **Where the discovery documents are served.** `ard.json` and `api-catalog`
@@ -3120,3 +3168,30 @@ Durable decisions:
   both shells (gateway or not).
 - Standalone hosting on `<label>.sites.fluid.app` (fluid#32630) is behind an
   off-by-default release gate. Don't document it on this page until it's on.
+
+## Legacy `/api/redirects` unpublished (2026-11-16)
+
+Redirects are custom routes on the Sitemap. In the API, a redirect is a theme region rule
+(`themes-v0`, `POST /api/theme_region_rules`) whose `redirect_type` is `redirect`. The
+older `company-v0` `/api/redirects` endpoints and their CSV import and export are no longer
+used. The admin's Sitemap screen doesn't show what they create, and agents that found them
+created redirects merchants couldn't see. The tag is now in the nav config's `exclude`
+list, its eight generated URLs redirect temporarily to
+`/themes/custom-routes#create-a-redirect-with-the-api`, and `Lists redirects` left
+`OFFSET_PAGINATED_PAGES`, so the offset count in AGENTS.md is now 48 (25 on `company-v0`).
+
+Two facts to keep straight:
+
+- **Status codes.** A region rule redirect answers `301` or `302`. The API saves `302`
+  when `redirect_status_code` is omitted. The admin's **Redirect Type** defaults to
+  **Permanent (301)** on a route's default override, and its country route redirects are
+  `302`. The earlier "route redirects are always 302" wording is retired.
+- **Old rows still answer first.** The legacy redirects middleware still runs, so a
+  saved legacy redirect on the same path beats a route rule. The docs keep that
+  troubleshooting note until the rows and the middleware are removed upstream.
+
+The confusing generated titles ("Create a sitemap country route (theme region rule)")
+come from the upstream `themes-v0` spec. fluid#34720 renames them to "sitemap route(s)",
+which changes the generated URLs. This PR already points the links in
+`themes/custom-routes` and `themes/why-fluid-themes` at the new slugs and adds redirects
+from the old ones, so it merges after the API reference sync brings in that rename.
