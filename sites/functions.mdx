@@ -93,7 +93,7 @@ The publish bundles each function with its imports, npm packages included, into 
 
 | `kind` | Who | Other fields |
 | --- | --- | --- |
-| `page` | The Site's page, through `fluid.fn`, with the visitor's sign-in | `viewer`: the signed-in visitor (`userId`, `name`, `avatarUrl`, `memberId`, `relation`), or `null` |
+| `page` | The Site's page, through `fluid.fn`, with the visitor's sign-in | `viewer`: the signed-in visitor (`userId`, `name`, `avatarUrl`, `memberId`, and `relation`: `owner`, `admin` or `member`), or `null` |
 | `public` | A call with no sign-in and no key, a signed-out visitor's page included | None |
 | `key` | A server with a Site API key | `keyId`, `keyName` |
 | `schedule` | Fluid, on the function's `schedule` | `scheduledAt`: the UTC minute it runs for |
@@ -193,6 +193,8 @@ if (res.ok) {
 ```
 
 The first argument is the function's name, then any sub-path and query: `fluid.fn.fetch("events/fall-gala?full=1")` calls `/api/events/fall-gala?full=1`. A path that would leave the function, such as one with `..`, throws a `TypeError`. `fluid.fn.fetch` returns the response whatever its status.
+
+`fluid.fn` is an object, not a function: `fluid.fn("rsvp")` throws a `TypeError` (in Chrome, `fluid.fn is not a function`). Call `fluid.fn.fetch("rsvp")`.
 
 Call functions with `fluid.fn`, not with the page's own `fetch`. The page's session cookie never admits a function call, so a plain `fetch` reaches a `signed_in` function as a guest.
 
@@ -318,6 +320,67 @@ It needs a signed-in visitor. A call from a guest, a Site API key, a schedule or
 ### Other services
 
 `fetch` reaches any HTTPS service. Keep its credentials in [secrets](/sites/env-vars). `fetch` is the only way out: a function can't open a TCP socket with `connect()`.
+
+### Company-wide numbers for your team
+
+`ctx.fluid.api` reads as the visitor, so it never returns the company's orders, only theirs. For a team dashboard with numbers for the whole company, such as this month's revenue, call the company API from a function on a company Site with a company API token, and answer only the company's admins:
+
+1. In the admin, on **Settings** > [API Tokens](/help/admin/settings/tokens), create a token whose role has only the permission the call needs: **View** on **Reports** for the Home dashboard figures below.
+2. Keep it in the Site's secrets:
+
+   ```bash
+   printf %s "$COMPANY_API_TOKEN" | fluid sites env set COMPANY_API_TOKEN --secret --stdin
+   ```
+
+3. Declare a `signed_in` function, `{ "version": 1, "functions": { "totals": { "access": "signed_in" } } }`, that checks the visitor's `relation` before it calls the API:
+
+```ts functions/totals.ts
+/// <reference path="./fluid-env.d.ts" />
+
+// This month's totals for the whole company, for its admins only.
+export default (async (_request, ctx) => {
+  const viewer = ctx.caller.kind === "page" ? ctx.caller.viewer : null;
+  if (viewer?.relation !== "admin") {
+    return Response.json({ error: "admins_only" }, { status: 403 });
+  }
+  const response = await fetch("https://api.fluid.app/api/v202604/analytics/dashboard/header", {
+    headers: { Authorization: `Bearer ${ctx.secrets.COMPANY_API_TOKEN}` },
+  });
+  if (!response.ok) return Response.json({ error: "analytics_unavailable" }, { status: 502 });
+  const { mtd } = await response.json();
+  return Response.json(
+    { revenue: mtd.revenue, orders: mtd.orders_count, currency: mtd.currency },
+    { headers: { "Cache-Control": "private, no-store" } },
+  );
+}) satisfies FluidFunction;
+```
+
+The page calls it with `fluid.fn.fetch`, and shows a message to everyone else, or when the totals can't be read:
+
+```html index.html
+<p id="totals">Loading…</p>
+<script type="module">
+  import { fluid } from "/_fluid/sdk/v1/sites.js";
+  const out = document.getElementById("totals");
+  const response = await fluid.fn.fetch("totals");
+  if (response.ok) {
+    const { revenue, orders, currency } = await response.json();
+    out.textContent = `${orders} orders, ${revenue} ${currency} this month`;
+  } else if (response.status === 403) {
+    out.textContent = "Only the company's admins see these totals.";
+  } else {
+    out.textContent = "The totals aren't available right now.";
+  }
+</script>
+```
+
+- **Check `relation`, not only sign-in.** `signed_in` lets in every signed-in member and customer who can open the Site. On a company Site, `relation` is `admin` for each of the company's admins, whatever their role, so the totals reach admins whose own role can't see Reports. Keep the Site private too, so only admins and the people it's shared with can open it.
+- **Only on a company Site.** Never give a company token to a member's own Site: its owner publishes its code, and their `relation` there is `owner`.
+- **Everyone who can publish the Site can read the token.** A function can read every secret, so anyone who can publish this Site's code can send the token anywhere. Give the token only the permission the dashboard needs.
+- **Send totals, not rows.** An order holds the customer's name and email. Return only the numbers the page shows.
+- **Don't name it `FLUID_…`.** `fluid sites env set` refuses names that start with `FLUID_`, which are kept for Fluid's own variables.
+
+[List the company's orders](/api-reference/orders/list-the-companys-orders), and the Home dashboard endpoints under **API Reference** > **Analytics**, list what else the company API returns. A token whose role lacks the permission gets `403`, which the function above answers as `502` `analytics_unavailable`.
 
 ### Call another service with a vault credential
 
