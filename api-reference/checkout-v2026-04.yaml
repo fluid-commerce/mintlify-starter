@@ -2219,7 +2219,7 @@ components:
           format: date-time
         code:
           type: string
-          description: Machine code for the refusal, for example `payment_unconfirmed`, `subscription_plan_inactive` (a subscribed line or requested plan is no longer active), `next_bill_date_blackout` when a merchant caller (an admin credential) picks a bill date on a blackout day, or `early_order_confirmation_required` when a shopper's earlier date is not confirmed. A shopper is never refused for a blackout day. Their date is saved on the next open day and the success response carries the saved date.
+          description: Machine code for the refusal, for example `payment_unconfirmed`, `subscription_plan_inactive` (a subscribed line or requested plan is no longer active), `next_bill_date_blackout` when a merchant caller (an admin credential) picks a bill date on a blackout day, `early_order_confirmation_required` when a shopper's earlier date is not confirmed, or `late_order_confirmation_required` when an undone skip's billing time has passed and the request did not send `confirm_late_order` set to true. A shopper is never refused for a blackout day. Their date is saved on the next open day and the success response carries the saved date.
         blocked_date:
           type: string
           format: date
@@ -2253,6 +2253,11 @@ components:
           format: date
           description: Present with `early_order_confirmation_required`. The earlier date the request asked to save.
           example: '2026-11-30'
+        restored_bill_date:
+          type: string
+          format: date-time
+          description: Present with `late_order_confirmation_required`. The skipped renewal's billing time the undo restores; confirmed, its order is placed at the next billing run.
+          example: '2026-11-20T13:00:00Z'
         payment_uuid:
           type: string
           description: Present with `payment_unconfirmed`. The payment to look up before charging again.
@@ -3087,11 +3092,17 @@ components:
               type: string
               format: date
               description: Present with `early_order_confirmation_required`. The earlier date the request asked to save.
+            restored_bill_date:
+              type: string
+              format: date-time
+              description: Present with `late_order_confirmation_required`. The skipped renewal's billing time the undo restores; confirmed, its order is placed at the next billing run.
             code:
               description: |
                 Why the write was refused. `early_order_confirmation_required`: the
                 date is earlier than a member's schedule and the request did not
-                send `confirm_early_order: true`. `profile_changed` (409): the tokens no
+                send `confirm_early_order: true`. `late_order_confirmation_required`:
+                the skipped renewal's billing time has passed and the undo did not send
+                `confirm_late_order: true`. `profile_changed` (409): the tokens no
                 longer name one profile; `errors.subscription_tokens` lists the
                 profile's current members. `profile_would_change`: the change
                 would split the profile. `plan_not_offered`: an item's product
@@ -30969,6 +30980,11 @@ paths:
         (`undo_skip_refused`: no pending skip of one date, or billing holds or
         already billed that date), nothing is undone.
 
+        When the skipped renewal's billing time has passed, the undo needs
+        `confirm_late_order: true`. Without it the answer is `422` with
+        `meta.code` `late_order_confirmation_required` and nothing is undone;
+        with it each member's order is placed at the next billing run.
+
         Requires a customer bearer token. The profile is the one whose members
         are exactly `subscription_tokens`. Returns `404` when a token is not the
         customer's or Subscription Pro does not offer autoship profiles to the
@@ -30998,6 +31014,9 @@ paths:
                   minItems: 2
                   items:
                     type: string
+                confirm_late_order:
+                  type: boolean
+                  description: The shopper's acknowledgement that undoing a skip whose billing time has passed places each member's order at the next billing run. Without it such an undo is refused with 422 and meta.code late_order_confirmation_required; an undo before the billing time does not need it.
       responses:
         '200':
           description: The profile after the change.
@@ -31103,6 +31122,113 @@ paths:
                 subscription_token:
                   type: string
                   description: The member to skip. It must be one of `subscription_tokens`.
+      responses:
+        '200':
+          description: The profile after the change.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/SubscriptionProfileWriteResponse"
+              example:
+                profile:
+                meta:
+                  request_id: 0d6c3f92-8b1e-4a75-9d2c-4f7e1a5b8c30
+                  timestamp: '2026-09-30T14:05:22Z'
+        '401':
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/UnauthorizedResponse"
+        '404':
+          description: Not found, or autoship profiles are off for the company.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/SubscriptionProfileErrorResponse"
+        '409':
+          description: The profile changed since the client read it. Nothing was
+            written; reload the profile and try again.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/SubscriptionProfileErrorResponse"
+        '422':
+          description: Invalid parameters, or the change was refused. Nothing was
+            written.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/SubscriptionProfileErrorResponse"
+  "/api/checkout/v2026-04/subscription-profiles/remove-item":
+    post:
+      x-fluid-audience: company
+      summary: Take one item out of an autoship profile
+      tags:
+      - subscription-profiles
+      operationId: checkout_v2026_04_remove_item_subscription_profile
+      description: |
+        Takes one member out of the autoship profile for good. The item keeps its
+        address, card and rep and bills on a date of its own, so it renews apart
+        from the profile from then on. The other members are not changed. With no
+        `next_bill_date` the item moves to the day after the profile's date. The
+        date may not be one the other members bill on now or after their next
+        renewal, because the item would renew with them again
+        (`item_would_not_leave`). The response carries the profile the other
+        members still form, or `null` when fewer than two of them remain.
+
+        A shopper's date earlier than the item's schedule places a new order, so
+        it needs `confirm_early_order` (`early_order_confirmation_required`). The
+        write is refused with `billing_in_progress` while a member's renewal is
+        being built.
+
+        Requires a customer bearer token. The profile is the one whose members
+        are exactly `subscription_tokens`. Returns `404` when a token is not the
+        customer's or Subscription Pro does not offer autoship profiles to the
+        company, `409` with `meta.code` `profile_changed` when the profile's
+        members changed since the client read them, `422` when the change is
+        refused (the reason is in `meta.code`), and `401` when unauthenticated.
+      security:
+      - bearer_auth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            example:
+              subscription_tokens:
+              - sb_7Qm2VxK9pRtL4wNc8HzJdF
+              - sb_4Mw9Tc2Kd7Rx5Hb8Lq3Pn
+              subscription_token: 'sb_4Mw9Tc2Kd7Rx5Hb8Lq3Pn'
+              next_bill_date: '2026-11-03'
+            schema:
+              type: object
+              additionalProperties: false
+              required:
+              - subscription_tokens
+              - subscription_token
+              properties:
+                subscription_tokens:
+                  description: The member tokens of the profile, as the client last read
+                    them.
+                  type: array
+                  minItems: 2
+                  items:
+                    type: string
+                subscription_token:
+                  type: string
+                  description: The member to take out. It must be one of `subscription_tokens`.
+                next_bill_date:
+                  type: string
+                  format: date
+                  description: The date the item bills next, in the item's timezone. Defaults to the day after the profile's date.
+                confirm_early_order:
+                  type: boolean
+                  description: >
+                    The shopper's acknowledgement that a next_bill_date earlier
+                    than the item's scheduled date places and charges a new order.
+                    Required for a shopper write that moves the date earlier;
+                    without it the write is refused with meta.code
+                    early_order_confirmation_required.
       responses:
         '200':
           description: The profile after the change.
@@ -31635,7 +31761,14 @@ paths:
         A variant is listed when all of these hold:
 
         - Its product belongs to the company, is active and public, is not a
-          draft, archived, discarded or scheduled for later, and is not a bundle.
+          draft, archived, discarded or scheduled for later, and is shown in the
+          Portal shop (the merchant's Portal switch is on).
+        - Its product is not a bundle, or is a bundle with fixed contents: it has
+          groups, every group is an included one, and no two groups exclude each
+          other. The add sends no picks, so a bundle that needs picks is never
+          listed, and no bundle is listed while the company cannot sell a bundle
+          as a subscription. A listed bundle has a `null` `catalog_price`; the
+          preview prices it.
         - The variant is active, not discarded, and physical (not digital).
         - Its product offers the profile's plan: an active link to an active plan.
         - It is active in the country of the profile's address.
@@ -31652,6 +31785,12 @@ paths:
         `catalog_price` is what one unit renews at on the profile's plan at the
         customer's pricing tier. It is before automatic discounts and quantity
         breaks. The preview prices the item exactly.
+
+        A subscription in no profile may send its own token alone. The add then
+        creates a second subscription on its bill date, address, card, plan and
+        timezone, and the two form a profile. Only an active, physical subscription
+        that renews on its own can start one; `422` with `meta.code` `join_refused`
+        and the refusal `subscription_not_addable` answers any other.
 
         Requires a customer bearer token. The profile is the one whose members
         are exactly `subscription_tokens`. Returns `404` when a token is not the
@@ -31686,7 +31825,7 @@ paths:
                   description: The member tokens of the profile, as the client last read
                     them.
                   type: array
-                  minItems: 2
+                  minItems: 1
                   items:
                     type: string
                 query:
@@ -31783,6 +31922,12 @@ paths:
         term in the quote, so the add refuses with `quote_changed` when any of
         them changed in between.
 
+        A subscription in no profile may send its own token alone. The add then
+        creates a second subscription on its bill date, address, card, plan and
+        timezone, and the two form a profile. Only an active, physical subscription
+        that renews on its own can start one; `422` with `meta.code` `join_refused`
+        and the refusal `subscription_not_addable` answers any other.
+
         Requires a customer bearer token. The profile is the one whose members
         are exactly `subscription_tokens`. Returns `404` when a token is not the
         customer's or Subscription Pro does not offer autoship profiles to the
@@ -31813,7 +31958,7 @@ paths:
                   description: The member tokens of the profile, as the client last read
                     them.
                   type: array
-                  minItems: 2
+                  minItems: 1
                   items:
                     type: string
                 variant_id:
@@ -31922,6 +32067,12 @@ paths:
         `subscription_token` and adds nothing. A `request_key` that added
         another item is refused with `request_key_reused`.
 
+        A subscription in no profile may send its own token alone. The add then
+        creates a second subscription on its bill date, address, card, plan and
+        timezone, and the two form a profile. Only an active, physical subscription
+        that renews on its own can start one; `422` with `meta.code` `join_refused`
+        and the refusal `subscription_not_addable` answers any other.
+
         Requires a customer bearer token. The profile is the one whose members
         are exactly `subscription_tokens`. Returns `404` when a token is not the
         customer's or Subscription Pro does not offer autoship profiles to the
@@ -31955,7 +32106,7 @@ paths:
                   description: The member tokens of the profile, as the client last read
                     them.
                   type: array
-                  minItems: 2
+                  minItems: 1
                   items:
                     type: string
                 variant_id:
@@ -36784,6 +36935,10 @@ paths:
         when there is no skip to undo, or under `next_bill_date` when a renewal
         is being charged right now or the restored day already billed (the skip
         stays in place), `404` when not found, and `401` when unauthenticated.
+        When the skipped renewal's billing time has passed, the undo needs
+        `confirm_late_order: true`. Without it the answer is `422` with
+        `meta.code` `late_order_confirmation_required` and the skip stays; with it
+        the order is placed at the next billing run.
       security:
       - bearer_auth: []
       parameters:
@@ -36793,6 +36948,17 @@ paths:
         description: Subscription token
         schema:
           type: string
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                confirm_late_order:
+                  type: boolean
+                  description: The shopper's acknowledgement that undoing a skip whose billing time has passed places that order at the next billing run, at the skipped renewal's time. Without it such an undo is refused with 422 and meta.code late_order_confirmation_required; an undo before the billing time does not need it.
       responses:
         '401':
           description: Unauthorized
@@ -37676,7 +37842,7 @@ paths:
       operationId: checkout_v2026_04_manage_link_undo_skip_subscription
       x-fluid-audience: company
       description: >-
-        Undoes the subscription's pending skip. Requires a manage link token that names the subscription.
+        Undoes the subscription's pending skip. Requires a manage link token that names the subscription. When the skipped renewal's billing time has passed, the undo needs `confirm_late_order: true`: without it the answer is 422 with meta.code late_order_confirmation_required and nothing changes; with it the order is placed at the next billing run.
       security:
       - bearer_auth: []
       parameters:
@@ -37686,6 +37852,17 @@ paths:
         description: Subscription token, one of the manage link's subscriptions.
         schema:
           type: string
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                confirm_late_order:
+                  type: boolean
+                  description: The shopper's acknowledgement that undoing a skip whose billing time has passed places that order at the next billing run, at the skipped renewal's time. Without it such an undo is refused with 422 and meta.code late_order_confirmation_required; an undo before the billing time does not need it.
       responses:
         '200':
           description: The subscription after the action.

@@ -7586,12 +7586,6 @@ components:
         application/json:
           schema:
             $ref: '#/components/schemas/UnauthorizedResponse'
-    UpdateCustomerTooManyRequests:
-      description: 'Email-change approval is on and the account (or the requested address) already had 3 change requests in the last day. Nothing is written. The body has the same shape as the validation error response: `errors.email` and `errors.code` (`rate_limited`) with the limit that held, plus the errors of the other submitted fields.'
-      content:
-        application/json:
-          schema:
-            $ref: '#/components/schemas/ErrorResponse'
     UpdateCustomerUnprocessable:
       description: Validation failed
       content:
@@ -14652,7 +14646,7 @@ paths:
       deprecated: true
       operationId: admin_v2025_06_customers_patch
       summary: Update a customer
-      description: Updates a customer. Send only the fields you want to change. Supplying `address` replaces the customer's default address, `rank_id` must reference a rank in the current company, and `metadata` accepts at most 50 keys. Returns the updated customer in the same shape as the get operation. While email-change approval is on, `email` does not rename the account, so an address equal to the account's is ignored, and a different one is held until the person confirms it (the customer's `pending_email_change` shows it), or refused with 409 and `errors.email`. Requires a company admin Bearer token with the `members.manage` permission (`customers.update` is accepted as a fallback).
+      description: Updates a customer. Send only the fields you want to change. Supplying `address` replaces the customer's default address, `rank_id` must reference a rank in the current company, and `metadata` accepts at most 50 keys. Returns the updated customer in the same shape as the get operation. While email-change approval is on, `email` does not rename the account or the customer; an address this company already sees is ignored, and a different one becomes the email this company keeps for the person (its company alias), never their sign-in email or another company's. A person who is an admin is refused with 409 and `errors.email`. Requires a company admin Bearer token with the `members.manage` permission (`customers.update` is accepted as a fallback).
       tags:
         - customers
       security:
@@ -14666,8 +14660,6 @@ paths:
           $ref: '#/components/responses/UpdateCustomerUnauthorized'
         '422':
           $ref: '#/components/responses/UpdateCustomerUnprocessable'
-        '429':
-          $ref: '#/components/responses/UpdateCustomerTooManyRequests'
       parameters:
         - name: id
           in: path
@@ -14696,8 +14688,6 @@ paths:
           $ref: '#/components/responses/UpdateCustomerUnauthorized'
         '422':
           $ref: '#/components/responses/UpdateCustomerUnprocessable'
-        '429':
-          $ref: '#/components/responses/UpdateCustomerTooManyRequests'
       parameters:
         - name: id
           in: path
@@ -32378,7 +32368,7 @@ paths:
     patch:
       operationId: admin_v2025_06_members_change_email
       summary: Change a member's email address
-      description: Admin-led account recovery for a member who has lost inbox access. Changes the email of the member resolved by `member_id`, delegating to the shared email-change engine, which updates the login email and cascades to the linked customer and the denormalized member email. Email is intentionally not writable on the plain member update — this sub-resource is the single seam so the full audit and cross-record sync always run. The caller must be a company admin holding the `users.change_email` permission. The change is refused with a 409 when the person also has an account at another company, because their login email is shared across companies; the response never names those companies or says how many. Fluid support handles that case.
+      description: 'Changes the email of the member resolved by `member_id`. Email is intentionally not writable on the plain member update — this sub-resource is the single seam so the audit always runs. The caller must be a company admin holding the `users.change_email` permission. While email-change approval is on, the address becomes the email this company keeps for the person (its company alias): their sign-in email, their linked customer''s email and every other company''s records are left unchanged, and no address is refused as in use. While it is off, the shared email-change engine updates the login email and cascades to the linked customer and the denormalized member email; that change is refused with a 409 when the person also has an account at another company, and the response never names those companies or says how many.'
       tags:
         - members
       security:
@@ -32421,7 +32411,7 @@ paths:
                     - other
       responses:
         '200':
-          description: Email changed (email-change approval off), or the new address equals the current one after trimming and lowercasing and nothing was written; returns the member detail (admin view).
+          description: The company alias was written or already held the address (email-change approval on), or the email changed or already equalled the address after trimming and lowercasing (approval off); returns the member detail (admin view).
           content:
             application/json:
               example:
@@ -32483,45 +32473,6 @@ paths:
                   meta:
                     $ref: '#/components/schemas/Meta'
                 additionalProperties: false
-        '202':
-          description: The new address differs from the current one and email-change approval is on, so the change is held until the person confirms it; the email has not changed yet. A repeat of the same pending address returns the same request.
-          content:
-            application/json:
-              example:
-                change:
-                  status: pending_confirmation
-                  state: pending
-                  new_email_masked: d***@schrutefarms.com
-                  expires_at: '2026-10-05T16:08:37Z'
-                status: 202
-                meta:
-                  request_id: 9a4c7e21-5b3f-4d86-b2e0-3c8f1a6d9e47
-                  timestamp: '2026-09-21T16:08:37Z'
-              schema:
-                type: object
-                properties:
-                  change:
-                    type: object
-                    properties:
-                      status:
-                        type: string
-                        enum:
-                          - pending_confirmation
-                      state:
-                        type: string
-                        enum:
-                          - pending
-                          - expired
-                      new_email_masked:
-                        type: string
-                      expires_at:
-                        type: string
-                        format: date-time
-                  status:
-                    type: integer
-                  meta:
-                    $ref: '#/components/schemas/Meta'
-                additionalProperties: false
         '401':
           description: No valid bearer token was provided.
           content:
@@ -32541,7 +32492,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/StandardErrorResponse'
         '409':
-          description: The new email address is already in use, or the person also has an account at another company, so changing the shared login here is refused. The response does not say which companies or how many.
+          description: Email-change approval is off and the new email address is already in use, or the person also has an account at another company, so changing the shared login here is refused. The response does not say which companies or how many.
           content:
             application/json:
               schema:
@@ -32552,22 +32503,6 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/StandardErrorResponse'
-        '429':
-          description: Email-change approval is on and the account (or the requested address) already had 3 change requests in the last day. The change is not held and no email is sent. `error.details.code` is `rate_limited` and `error.details.limit` is `account` or `new_address`. Try again the next day.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/StandardErrorResponse'
-              example:
-                error:
-                  message: Too many email change requests for this account today. Try again tomorrow.
-                  details:
-                    code: rate_limited
-                    limit: account
-                status: 429
-                meta:
-                  request_id: 9a4c7e21-5b3f-4d86-b2e0-3c8f1a6d9e47
-                  timestamp: '2026-09-21T16:08:37Z'
   /api/v202506/members/{member_id}/orders:
     get:
       summary: List orders for a member
