@@ -751,12 +751,6 @@ components:
         application/json:
           schema:
             $ref: '#/components/schemas/UnauthorizedResponse'
-    UpdateCustomerTooManyRequests:
-      description: 'Email-change approval is on and the account (or the requested address) already had 3 change requests in the last day. Nothing is written. The body has the same shape as the validation error response: `errors.email` and `errors.code` (`rate_limited`) with the limit that held, plus the errors of the other submitted fields.'
-      content:
-        application/json:
-          schema:
-            $ref: '#/components/schemas/StandardErrorResponse'
     UpdateCustomerOk:
       description: Success
       content:
@@ -5310,7 +5304,7 @@ components:
           format: date-time
         code:
           type: string
-          description: Machine code for the refusal, for example `payment_unconfirmed`, `next_bill_date_blackout` when a merchant caller picks a bill date on a blackout day, or `early_order_confirmation_required` when an earlier date from a shopper, or from a machine credential (a droplet, partner, company API or client token; rolling out per company), is not confirmed. A customer JWT is never refused for a blackout day; its date is saved on the next open day.
+          description: Machine code for the refusal, for example `payment_unconfirmed`, `next_bill_date_blackout` when a merchant caller picks a bill date on a blackout day, or `early_order_confirmation_required` when an earlier date from a shopper, or from a machine credential (a droplet, partner, company API or client token; rolling out per company), is not confirmed, or `late_order_confirmation_required` when an undone skip's billing time has passed and the request did not send `confirm_late_order` set to true. A customer JWT is never refused for a blackout day; its date is saved on the next open day.
         blocked_date:
           type: string
           format: date
@@ -5344,6 +5338,11 @@ components:
           format: date
           description: Present with `early_order_confirmation_required`. The earlier date the request asked to save.
           example: '2026-11-30'
+        restored_bill_date:
+          type: string
+          format: date-time
+          description: Present with `late_order_confirmation_required`. The skipped renewal's billing time the undo restores; confirmed, its order is placed at the next billing run.
+          example: '2026-11-20T13:00:00Z'
         payment_uuid:
           type: string
           description: Present with `payment_unconfirmed`. The payment to look up before charging again.
@@ -24631,11 +24630,17 @@ components:
               type: string
               format: date
               description: Present with `early_order_confirmation_required`. The earlier date the request asked to save.
+            restored_bill_date:
+              type: string
+              format: date-time
+              description: Present with `late_order_confirmation_required`. The skipped renewal's billing time the undo restores; confirmed, its order is placed at the next billing run.
             code:
               description: |
                 Why the write was refused. `early_order_confirmation_required`: the
                 date is earlier than a member's schedule and the request did not
-                send `confirm_early_order: true`. `profile_changed` (409): the tokens no
+                send `confirm_early_order: true`. `late_order_confirmation_required`:
+                the skipped renewal's billing time has passed and the undo did not send
+                `confirm_late_order: true`. `profile_changed` (409): the tokens no
                 longer name one profile; `errors.subscription_tokens` lists the
                 profile's current members. `profile_would_change`: the change
                 would split the profile. `plan_not_offered`: an item's product
@@ -30125,6 +30130,21 @@ components:
         can_delete_for_everyone:
           type: boolean
           description: Whether you may delete this conversation for every member with DELETE /api/v1/messaging/conversations/{id}. True in an initiated channel, or in an open one you're still a member of and haven't archived or deleted, for root admins and the company's admins who can manage messaging, and in the announcement channel only for root admins. False in every other case, including for guests from a company the channel is shared with.
+        can_rename:
+          type: boolean
+          description: Whether you may rename this conversation with PUT /api/v1/messaging/conversations/{id}. In a channel, true for root admins and the company's admins who can manage messaging, and in the announcement channel only for root admins. In a downline, true for root admins, the company's admins who can manage messaging and the members who may post there. True in other conversations. False in an open conversation you're no longer a member of or have archived or deleted, and for guests from a company the channel is shared with. Your role must also let you send and manage conversations, or the change returns 403.
+        can_edit_description:
+          type: boolean
+          description: Whether you may change this conversation's description with PUT /api/v1/messaging/conversations/{id}. In a channel, the announcement channel included, true for root admins and the company's admins who can manage messaging. In a downline, true for root admins, the company's admins who can manage messaging and the members who may post there. True in other conversations. False in an open conversation you're no longer a member of or have archived or deleted, and for guests from a company the channel is shared with. Your role must also let you send and manage conversations, or the change returns 403.
+        can_change_photo:
+          type: boolean
+          description: Whether you may change this conversation's photo with PATCH /api/v1/messaging/conversations/{id}/update_avatar. True in a group. In a channel, true for root admins and the company's admins who can manage messaging, and in the announcement channel only for root admins. In a downline, true for root admins, the company's admins who can manage messaging and the members who may post there. False in other conversations, in an open conversation you're no longer a member of or have archived or deleted, and for guests from a company the channel is shared with. Your role must also let you send and manage conversations, or the change returns 403.
+        can_add_members:
+          type: boolean
+          description: Whether you may add members with `additional_recipient_params` on PUT /api/v1/messaging/conversations/{id}. True in a group, and false in every other conversation and in an open group you're no longer a member of or have archived or deleted. Your role must also let you send and manage conversations, or the change returns 403.
+        can_remove_members:
+          type: boolean
+          description: Whether you may remove members with DELETE /api/v1/messaging/conversations/{id}/recipients/remove. True in a group. In a channel, the announcement channel included, true for root admins and the company's admins who can manage messaging. In a downline, true for root admins, the company's admins who can manage messaging and the members who may post there, though nobody can remove the downline's creator. False in other conversations, in an open conversation you're no longer a member of or have archived or deleted, and for guests from a company the channel is shared with. Your role must also let you send and manage conversations, or the change returns 403.
         purpose:
           type:
             - string
@@ -43547,7 +43567,7 @@ paths:
       x-successor: /api/v2025-06/members/:member_id
       deprecated: true
       summary: Update a customer
-      description: Updates a customer. Send only the fields to change. `metadata` replaces the stored metadata; use `PATCH /api/customers/{id}/append_metadata` to merge instead. `default_address_attributes` updates the default address, or creates one when the customer has none. Sending null for `phone`, `notes` or `account_id` clears it. Returns the customer in the same shape as `GET /api/customers/{id}`. While email-change approval is on, `email` does not rename the account, so an address equal to the account's is ignored, and a different one is held until the person confirms it, or refused with 409 and `errors.email`. Requires a company admin Bearer token with permission to manage members.
+      description: Updates a customer. Send only the fields to change. `metadata` replaces the stored metadata; use `PATCH /api/customers/{id}/append_metadata` to merge instead. `default_address_attributes` updates the default address, or creates one when the customer has none. Sending null for `phone`, `notes` or `account_id` clears it. Returns the customer in the same shape as `GET /api/customers/{id}`. While email-change approval is on, `email` does not rename the account or the customer; an address this company already sees is ignored, and a different one becomes the email this company keeps for the person (its company alias), never their sign-in email or another company's. A person who is an admin is refused with 409 and `errors.email`. Requires a company admin Bearer token with permission to manage members.
       tags:
         - customers
       operationId: commerce_v0_update_customer
@@ -43565,8 +43585,6 @@ paths:
           $ref: '#/components/responses/UpdateCustomerOk'
         '401':
           $ref: '#/components/responses/Unauthorized'
-        '429':
-          $ref: '#/components/responses/UpdateCustomerTooManyRequests'
       requestBody:
         $ref: '#/components/requestBodies/UpdateCustomer'
     put:
@@ -43595,8 +43613,6 @@ paths:
           $ref: '#/components/responses/UpdateCustomerOk'
         '401':
           $ref: '#/components/responses/Unauthorized'
-        '429':
-          $ref: '#/components/responses/UpdateCustomerTooManyRequests'
       requestBody:
         $ref: '#/components/requestBodies/UpdateCustomer'
     delete:
@@ -57185,6 +57201,11 @@ paths:
         (`undo_skip_refused`: no pending skip of one date, or billing holds or
         already billed that date), nothing is undone.
 
+        When the skipped renewal's billing time has passed, the undo needs
+        `confirm_late_order: true`. Without it the answer is `422` with
+        `meta.code` `late_order_confirmation_required` and nothing is undone;
+        with it each member's order is placed at the next billing run.
+
         Requires the `subscriptions` update permission and an admin, and the
         autoship_profiles feature to work for the company. The profile is the
         one whose members are exactly `subscription_tokens`, among the
@@ -57225,6 +57246,9 @@ paths:
                   minItems: 2
                   items:
                     type: string
+                confirm_late_order:
+                  type: boolean
+                  description: The shopper's acknowledgement that undoing a skip whose billing time has passed places each member's order at the next billing run. Without it such an undo is refused with 422 and meta.code late_order_confirmation_required; an undo before the billing time does not need it.
       responses:
         '200':
           description: The profile after the change.
@@ -57346,6 +57370,125 @@ paths:
                 subscription_token:
                   type: string
                   description: The member to skip. It must be one of `subscription_tokens`.
+      responses:
+        '200':
+          description: The profile after the change.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SubscriptionProfileWriteResponse'
+              example:
+                profile: null
+                meta:
+                  request_id: 0d6c3f92-8b1e-4a75-9d2c-4f7e1a5b8c30
+                  timestamp: '2026-09-30T14:05:22Z'
+        '401':
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StandardUnauthorizedResponse'
+        '403':
+          description: 'Not an admin or a droplet, missing the subscriptions update permission, or the autoship_profiles feature does not work for the company. A closed feature names the failed check in errors.error: subscription_pro_inactive, setting_off or bundle_subscriptions_off.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StandardErrorResponse'
+        '404':
+          description: The subscription is not the company's, or a token is not its customer's.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SubscriptionProfileErrorResponse'
+        '409':
+          description: The profile changed since the client read it. Nothing was written; reload the profile and try again.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SubscriptionProfileErrorResponse'
+        '422':
+          description: Invalid parameters, or the change was refused. Nothing was written.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SubscriptionProfileErrorResponse'
+  /api/subscriptions/{token}/profile/remove-item:
+    post:
+      x-fluid-audience: company
+      x-fluid-lint-exempt: Nested under the existing unversioned /api/subscriptions/{token} routes beside /discounts, which the fluid-admin subscription detail page calls; a dated path would need a dated subscriptions controller, a separate change (doc/plans/subscription-pro.md, section 4.8).
+      summary: Take one item out of an autoship profile
+      tags:
+        - subscriptions
+      operationId: commerce_v0_remove_item_subscription_profile
+      description: |
+        Takes one member out of the autoship profile for good. The item keeps its
+        address, card and rep and bills on a date of its own, so it renews apart
+        from the profile from then on. The other members are not changed. With no
+        `next_bill_date` the item moves to the day after the profile's date. The
+        date may not be one the other members bill on now or after their next
+        renewal, because the item would renew with them again
+        (`item_would_not_leave`). The response carries the profile the other
+        members still form, or `null` when fewer than two of them remain.
+
+        A shopper's date earlier than the item's schedule places a new order, so
+        it needs `confirm_early_order` (`early_order_confirmation_required`). The
+        write is refused with `billing_in_progress` while a member's renewal is
+        being built.
+
+        Requires the `subscriptions` update permission and an admin, and the
+        autoship_profiles feature to work for the company. The profile is the
+        one whose members are exactly `subscription_tokens`, among the
+        subscriptions of the customer who owns `{token}`. An address or card
+        must be that customer's. The lifecycle notes credit the admin. Returns
+        `403` naming the failed check in `errors.error` when the feature is off,
+        `404` when the subscription is not the company's or a token is not the
+        customer's, `409` with `meta.code` `profile_changed` when the profile's
+        members changed since the client read them, `422` when the change is
+        refused (the reason is in `meta.code`), and `401` when unauthenticated.
+        Responses are not cached.
+      security:
+        - bearer_auth: []
+      parameters:
+        - name: token
+          in: path
+          required: true
+          description: A subscription of the customer whose profile changes.
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            example:
+              subscription_tokens:
+                - sb_7Qm2VxK9pRtL4wNc8HzJdF
+                - sb_4Mw9Tc2Kd7Rx5Hb8Lq3Pn
+              subscription_token: sb_4Mw9Tc2Kd7Rx5Hb8Lq3Pn
+              next_bill_date: '2026-11-03'
+            schema:
+              type: object
+              additionalProperties: false
+              required:
+                - subscription_tokens
+                - subscription_token
+              properties:
+                subscription_tokens:
+                  description: The member tokens of the profile, as the client last read them.
+                  type: array
+                  minItems: 2
+                  items:
+                    type: string
+                subscription_token:
+                  type: string
+                  description: The member to take out. It must be one of `subscription_tokens`.
+                next_bill_date:
+                  type: string
+                  format: date
+                  description: The date the item bills next, in the item's timezone. Defaults to the day after the profile's date.
+                confirm_early_order:
+                  type: boolean
+                  description: |
+                    The shopper's acknowledgement that a next_bill_date earlier than the item's scheduled date places and charges a new order. Required for a shopper write that moves the date earlier; without it the write is refused with meta.code early_order_confirmation_required.
       responses:
         '200':
           description: The profile after the change.
@@ -57686,7 +57829,7 @@ paths:
                 subscription_tokens:
                   description: The member tokens of the profile, as the client last read them.
                   type: array
-                  minItems: 2
+                  minItems: 1
                   items:
                     type: string
                 variant_id:
@@ -57843,7 +57986,7 @@ paths:
                 subscription_tokens:
                   description: The member tokens of the profile, as the client last read them.
                   type: array
-                  minItems: 2
+                  minItems: 1
                   items:
                     type: string
                 variant_id:
@@ -60804,7 +60947,7 @@ paths:
   /api/subscriptions/{token}/undo_skip:
     post:
       summary: Undo a pending skip
-      description: Reverses the most recent pending subscription skip, restoring the original next bill date. Only works if there is an active skip whose skipped_date has not yet passed.
+      description: Reverses the most recent pending subscription skip, restoring the original next bill date. Only works if there is an active skip whose skipped_date has not yet passed. When the skipped renewal's billing time has passed, the undo needs `confirm_late_order` set to true. Without it the answer is 422 with meta.code late_order_confirmation_required and nothing changes; with it the order is placed at the next billing run.
       tags:
         - subscriptions
       operationId: commerce_v0_undo_skip
@@ -60816,6 +60959,17 @@ paths:
           required: true
           schema:
             type: string
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                confirm_late_order:
+                  type: boolean
+                  description: The shopper's acknowledgement that undoing a skip whose billing time has passed places that order at the next billing run, at the skipped renewal's time. Without it such an undo is refused with 422 and meta.code late_order_confirmation_required; an undo before the billing time does not need it.
       responses:
         '200':
           description: Skip undone
@@ -61074,6 +61228,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/StandardUnauthorizedResponse'
+        '422':
+          description: No pending skip to undo, billing holds or already billed the restored day, or the skipped renewal's billing time has passed and the request did not send `confirm_late_order` set to true (meta.code late_order_confirmation_required). Nothing changes.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StandardErrorResponse'
   /api/tasks/{id}:
     get:
       operationId: commerce_v0_tasks_get
