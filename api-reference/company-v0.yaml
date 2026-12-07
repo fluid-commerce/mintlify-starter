@@ -5304,7 +5304,7 @@ components:
           format: date-time
         code:
           type: string
-          description: Machine code for the refusal, for example `payment_unconfirmed`, `next_bill_date_blackout` when a merchant caller picks a bill date on a blackout day, or `early_order_confirmation_required` when an earlier date from a shopper, or from a machine credential (a droplet, partner, company API or client token; rolling out per company), is not confirmed. A customer JWT is never refused for a blackout day; its date is saved on the next open day.
+          description: Machine code for the refusal, for example `payment_unconfirmed`, `next_bill_date_blackout` when a merchant caller picks a bill date on a blackout day, or `early_order_confirmation_required` when an earlier date from a shopper, or from a machine credential (a droplet, partner, company API or client token; rolling out per company), is not confirmed, or `late_order_confirmation_required` when an undone skip's billing time has passed and the request did not send `confirm_late_order` set to true. A customer JWT is never refused for a blackout day; its date is saved on the next open day.
         blocked_date:
           type: string
           format: date
@@ -5338,6 +5338,11 @@ components:
           format: date
           description: Present with `early_order_confirmation_required`. The earlier date the request asked to save.
           example: '2026-11-30'
+        restored_bill_date:
+          type: string
+          format: date-time
+          description: Present with `late_order_confirmation_required`. The skipped renewal's billing time the undo restores; confirmed, its order is placed at the next billing run.
+          example: '2026-11-20T13:00:00Z'
         payment_uuid:
           type: string
           description: Present with `payment_unconfirmed`. The payment to look up before charging again.
@@ -24625,11 +24630,17 @@ components:
               type: string
               format: date
               description: Present with `early_order_confirmation_required`. The earlier date the request asked to save.
+            restored_bill_date:
+              type: string
+              format: date-time
+              description: Present with `late_order_confirmation_required`. The skipped renewal's billing time the undo restores; confirmed, its order is placed at the next billing run.
             code:
               description: |
                 Why the write was refused. `early_order_confirmation_required`: the
                 date is earlier than a member's schedule and the request did not
-                send `confirm_early_order: true`. `profile_changed` (409): the tokens no
+                send `confirm_early_order: true`. `late_order_confirmation_required`:
+                the skipped renewal's billing time has passed and the undo did not send
+                `confirm_late_order: true`. `profile_changed` (409): the tokens no
                 longer name one profile; `errors.subscription_tokens` lists the
                 profile's current members. `profile_would_change`: the change
                 would split the profile. `plan_not_offered`: an item's product
@@ -30119,6 +30130,21 @@ components:
         can_delete_for_everyone:
           type: boolean
           description: Whether you may delete this conversation for every member with DELETE /api/v1/messaging/conversations/{id}. True in an initiated channel, or in an open one you're still a member of and haven't archived or deleted, for root admins and the company's admins who can manage messaging, and in the announcement channel only for root admins. False in every other case, including for guests from a company the channel is shared with.
+        can_rename:
+          type: boolean
+          description: Whether you may rename this conversation with PUT /api/v1/messaging/conversations/{id}. In a channel, true for root admins and the company's admins who can manage messaging, and in the announcement channel only for root admins. In a downline, true for root admins, the company's admins who can manage messaging and the members who may post there. True in other conversations. False in an open conversation you're no longer a member of or have archived or deleted, and for guests from a company the channel is shared with. Your role must also let you send and manage conversations, or the change returns 403.
+        can_edit_description:
+          type: boolean
+          description: Whether you may change this conversation's description with PUT /api/v1/messaging/conversations/{id}. In a channel, the announcement channel included, true for root admins and the company's admins who can manage messaging. In a downline, true for root admins, the company's admins who can manage messaging and the members who may post there. True in other conversations. False in an open conversation you're no longer a member of or have archived or deleted, and for guests from a company the channel is shared with. Your role must also let you send and manage conversations, or the change returns 403.
+        can_change_photo:
+          type: boolean
+          description: Whether you may change this conversation's photo with PATCH /api/v1/messaging/conversations/{id}/update_avatar. True in a group. In a channel, true for root admins and the company's admins who can manage messaging, and in the announcement channel only for root admins. In a downline, true for root admins, the company's admins who can manage messaging and the members who may post there. False in other conversations, in an open conversation you're no longer a member of or have archived or deleted, and for guests from a company the channel is shared with. Your role must also let you send and manage conversations, or the change returns 403.
+        can_add_members:
+          type: boolean
+          description: Whether you may add members with `additional_recipient_params` on PUT /api/v1/messaging/conversations/{id}. True in a group, and false in every other conversation and in an open group you're no longer a member of or have archived or deleted. Your role must also let you send and manage conversations, or the change returns 403.
+        can_remove_members:
+          type: boolean
+          description: Whether you may remove members with DELETE /api/v1/messaging/conversations/{id}/recipients/remove. True in a group. In a channel, the announcement channel included, true for root admins and the company's admins who can manage messaging. In a downline, true for root admins, the company's admins who can manage messaging and the members who may post there, though nobody can remove the downline's creator. False in other conversations, in an open conversation you're no longer a member of or have archived or deleted, and for guests from a company the channel is shared with. Your role must also let you send and manage conversations, or the change returns 403.
         purpose:
           type:
             - string
@@ -57175,6 +57201,11 @@ paths:
         (`undo_skip_refused`: no pending skip of one date, or billing holds or
         already billed that date), nothing is undone.
 
+        When the skipped renewal's billing time has passed, the undo needs
+        `confirm_late_order: true`. Without it the answer is `422` with
+        `meta.code` `late_order_confirmation_required` and nothing is undone;
+        with it each member's order is placed at the next billing run.
+
         Requires the `subscriptions` update permission and an admin, and the
         autoship_profiles feature to work for the company. The profile is the
         one whose members are exactly `subscription_tokens`, among the
@@ -57215,6 +57246,9 @@ paths:
                   minItems: 2
                   items:
                     type: string
+                confirm_late_order:
+                  type: boolean
+                  description: The shopper's acknowledgement that undoing a skip whose billing time has passed places each member's order at the next billing run. Without it such an undo is refused with 422 and meta.code late_order_confirmation_required; an undo before the billing time does not need it.
       responses:
         '200':
           description: The profile after the change.
@@ -60913,7 +60947,7 @@ paths:
   /api/subscriptions/{token}/undo_skip:
     post:
       summary: Undo a pending skip
-      description: Reverses the most recent pending subscription skip, restoring the original next bill date. Only works if there is an active skip whose skipped_date has not yet passed.
+      description: Reverses the most recent pending subscription skip, restoring the original next bill date. Only works if there is an active skip whose skipped_date has not yet passed. When the skipped renewal's billing time has passed, the undo needs `confirm_late_order` set to true. Without it the answer is 422 with meta.code late_order_confirmation_required and nothing changes; with it the order is placed at the next billing run.
       tags:
         - subscriptions
       operationId: commerce_v0_undo_skip
@@ -60925,6 +60959,17 @@ paths:
           required: true
           schema:
             type: string
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                confirm_late_order:
+                  type: boolean
+                  description: The shopper's acknowledgement that undoing a skip whose billing time has passed places that order at the next billing run, at the skipped renewal's time. Without it such an undo is refused with 422 and meta.code late_order_confirmation_required; an undo before the billing time does not need it.
       responses:
         '200':
           description: Skip undone
@@ -61183,6 +61228,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/StandardUnauthorizedResponse'
+        '422':
+          description: No pending skip to undo, billing holds or already billed the restored day, or the skipped renewal's billing time has passed and the request did not send `confirm_late_order` set to true (meta.code late_order_confirmation_required). Nothing changes.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StandardErrorResponse'
   /api/tasks/{id}:
     get:
       operationId: commerce_v0_tasks_get
