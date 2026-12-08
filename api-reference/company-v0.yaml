@@ -24529,6 +24529,89 @@ components:
         confirmation:
           description: A signed token that binds every term above. It is valid for one hour, and only the add for the same customer accepts it.
           type: string
+    SubscriptionProfileShippingMethodChangePreviewResponse:
+      description: |
+        What an autoship profile's next renewal would charge with another
+        shipping method, and the confirmation the change takes back.
+      type: object
+      additionalProperties: false
+      required:
+        - preview
+        - meta
+      properties:
+        preview:
+          type: object
+          additionalProperties: false
+          required:
+            - shipping_method
+            - estimate
+            - confirmation
+          properties:
+            shipping_method:
+              description: The method the renewal would ship with, as `shipping-methods` lists it.
+              type: object
+              additionalProperties: false
+              required:
+                - id
+                - title
+                - price
+                - delivery_time_estimate
+              properties:
+                id:
+                  type: string
+                title:
+                  type: string
+                price:
+                  description: The price quoted now for the whole profile, as a number.
+                  type: number
+                delivery_time_estimate:
+                  anyOf:
+                    - type: string
+                    - type: 'null'
+            estimate:
+              description: The next renewal's total with the new method. The amounts are decimal strings in `currency_code`; shipping and tax can move before the renewal, so show it as an estimate.
+              type: object
+              additionalProperties: false
+              required:
+                - subtotal
+                - discount_total
+                - shipping_amount
+                - tax_total
+                - tax_inclusive
+                - total
+                - currency_code
+                - calculated_at
+              properties:
+                subtotal:
+                  description: The items and paid milestone items before discounts.
+                  type: string
+                discount_total:
+                  description: The renewal discounts.
+                  type: string
+                shipping_amount:
+                  description: The shipping the order charges, zero when it is waived.
+                  type: string
+                tax_total:
+                  description: The tax on the order.
+                  type: string
+                tax_inclusive:
+                  description: True when the prices already carry `tax_total`, so `total` does not add it again.
+                  type: boolean
+                total:
+                  description: What the renewal charges, with tax and shipping, before any points the customer redeems.
+                  type: string
+                currency_code:
+                  description: The currency of every amount.
+                  type: string
+                calculated_at:
+                  description: When the quote was calculated.
+                  type: string
+                  format: date-time
+            confirmation:
+              description: Send it to `change-shipping-method` as `confirmation`. It binds the method and every term the quote read, so the change refuses with `quote_changed` when any of them changed in between. It expires after an hour.
+              type: string
+        meta:
+          $ref: '#/components/schemas/Meta'
     SubscriptionProfileItemPreviewResponse:
       description: What joining an autoship profile would change for an item.
       type: object
@@ -56837,9 +56920,9 @@ paths:
         Lists the shipping methods the autoship profile can change to, each
         priced for the whole profile now, to the profile's address and in its
         currency. Nothing is written. `price_basis` says whether the renewal
-        charges the price shown or quotes it again. Refused with `meta.code`
-        `sealed_lane_unsupported` when the profile renews on the sealed
-        renewal lane.
+        charges the price shown or quotes it again. On a profile that renews on
+        the sealed renewal lane `current_shipping_method_id` is the listed method
+        the renewal quote prices from, and the price is an estimate.
 
         Requires the `subscriptions` update permission and an admin, and the
         autoship_profiles feature to work for the company. The profile is the
@@ -56948,9 +57031,15 @@ paths:
         `shipping-methods` lists, at the price quoted for it now. Every
         member stores the same shipping snapshot, so the profile stays one
         profile. Refused with `meta.code` `shipping_method_not_offered` when the
-        method is not offered for the profile's address, and
-        `sealed_lane_unsupported` when the profile renews on the sealed renewal
-        lane.
+        method is not offered for the profile's address.
+
+        A profile that renews on the sealed renewal lane also needs
+        `confirmation`, the value the renewal total preview returned for this
+        method; the change applies from the next renewal. It is refused with
+        `meta.code` `confirmation_required` without one, `quote_changed` (`409`)
+        when the profile changed since the preview, `billing_in_progress` while
+        billing holds a member for the current cycle, and
+        `shipping_method_not_quotable` when the renewal cannot price the method.
 
         Requires the `subscriptions` update permission and an admin, and the
         autoship_profiles feature to work for the company. The profile is the
@@ -56998,6 +57087,9 @@ paths:
                   type: string
                   maxLength: 255
                   description: The id of a method `shipping-methods` lists.
+                confirmation:
+                  type: string
+                  description: The confirmation the renewal total preview returned for this method. A profile that renews on the sealed renewal lane needs it; the legacy lane ignores it.
       responses:
         '200':
           description: The profile after the change.
@@ -57056,6 +57148,132 @@ paths:
                 $ref: '#/components/schemas/SubscriptionProfileErrorResponse'
         '422':
           description: Invalid parameters, or the change was refused. Nothing was written.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SubscriptionProfileErrorResponse'
+  /api/subscriptions/{token}/profile/change-shipping-method/preview:
+    post:
+      x-fluid-audience: company
+      x-fluid-lint-exempt: Nested under the existing unversioned /api/subscriptions/{token} routes beside /discounts, which the fluid-admin subscription detail page calls; a dated path would need a dated subscriptions controller, a separate change (doc/plans/subscription-pro.md, section 4.8).
+      summary: Preview an autoship profile's shipping method change
+      tags:
+        - subscriptions
+      operationId: commerce_v0_preview_subscription_profile_shipping_method
+      description: |
+        Prices the profile's next renewal, with tax and shipping, as if it
+        shipped with the method `shipping_method_id` names, without changing it.
+        Only a profile that renews on the sealed renewal lane has a renewal
+        quote to show; any other is refused with `meta.code`
+        `sealed_lane_required`. The same method must be one the renewal can
+        price (`shipping_method_not_quotable`) and the total must be available
+        (`renewal_estimate_unavailable`), or nothing is shown. Nothing is
+        written.
+
+        Send `preview.confirmation` to `change-shipping-method` as
+        `confirmation`. It binds the method and every fact the quote read, so
+        the change refuses with `quote_changed` when any of them changed in
+        between. The change applies from the next renewal.
+
+        Requires the `subscriptions` update permission and an admin, and the
+        autoship_profiles feature to work for the company. The profile is the
+        one whose members are exactly `subscription_tokens`, among the
+        subscriptions of the customer who owns `{token}`. An address or card
+        must be that customer's. The lifecycle notes credit the admin. Returns
+        `403` naming the failed check in `errors.error` when the feature is off,
+        `404` when the subscription is not the company's or a token is not the
+        customer's, `409` with `meta.code` `profile_changed` when the profile's
+        members changed since the client read them, `422` when the change is
+        refused (the reason is in `meta.code`), and `401` when unauthenticated.
+        Responses are not cached.
+      security:
+        - bearer_auth: []
+      parameters:
+        - name: token
+          in: path
+          required: true
+          description: A subscription of the customer whose profile changes.
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            example:
+              subscription_tokens:
+                - sb_7Qm2VxK9pRtL4wNc8HzJdF
+                - sb_4Mw9Tc2Kd7Rx5Hb8Lq3Pn
+              shipping_method_id: '51834'
+            schema:
+              type: object
+              additionalProperties: false
+              required:
+                - subscription_tokens
+                - shipping_method_id
+              properties:
+                subscription_tokens:
+                  description: The member tokens of the profile, as the client last read them.
+                  type: array
+                  minItems: 1
+                  items:
+                    type: string
+                shipping_method_id:
+                  type: string
+                  maxLength: 255
+                  description: The id of a method `shipping-methods` lists.
+      responses:
+        '200':
+          description: The renewal total with the new method, and the confirmation the change takes back.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SubscriptionProfileShippingMethodChangePreviewResponse'
+              example:
+                preview:
+                  shipping_method:
+                    id: '51834'
+                    title: Express Shipping
+                    price: 12.99
+                    delivery_time_estimate: 1-2 business days
+                  estimate:
+                    subtotal: '180.0'
+                    discount_total: '0.0'
+                    shipping_amount: '12.99'
+                    tax_total: '0.0'
+                    tax_inclusive: false
+                    total: '192.99'
+                    currency_code: USD
+                    calculated_at: '2026-09-30T14:05:22Z'
+                  confirmation: eyJfcmFpbHMiOnsibWVzc2FnZSI6IkJBaDdDVG9KYzNWaWFtVmpkQ0lMY0hKbGRtbGxkdz09In19
+                meta:
+                  request_id: 0d6c3f92-8b1e-4a75-9d2c-4f7e1a5b8c30
+                  timestamp: '2026-09-30T14:05:22Z'
+        '401':
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StandardUnauthorizedResponse'
+        '403':
+          description: 'Not an admin or a droplet, missing the subscriptions update permission, or the autoship_profiles feature does not work for the company. A closed feature names the failed check in errors.error: subscription_pro_inactive, setting_off or bundle_subscriptions_off.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StandardErrorResponse'
+        '404':
+          description: The subscription is not the company's, or a token is not its customer's.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SubscriptionProfileErrorResponse'
+        '409':
+          description: The profile changed since the client read it. Nothing was written; reload the profile and try again.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SubscriptionProfileErrorResponse'
+        '422':
+          description: Invalid parameters, or the preview is refused (the reason is in meta.code). Nothing was written.
           content:
             application/json:
               schema:
