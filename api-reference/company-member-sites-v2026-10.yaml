@@ -3503,7 +3503,7 @@ components:
           $ref: '#/components/schemas/Meta'
     MemberSiteBranchPromoteBody:
       type: object
-      description: The optional confirmation of a promote, sent unwrapped. Send `confirm_migrations`, from a 422 `destructive_change_unconfirmed` refusal, after the admin said yes, with the refusal's `bundle_id` when you have it; omit both otherwise. Send `confirm_unsourced_live` as `true` with the refusal's `live_bundle_id`, from a `409` `live_unsourced` refusal with `details.confirmable`, after the admin said yes, to promote over a live version published without its source. Any other field is refused.
+      description: The optional confirmation of a promote, sent unwrapped. Send `confirm_migrations`, from a 422 `destructive_change_unconfirmed` refusal, after the admin said yes, with the refusal's `bundle_id` when you have it; omit both otherwise. Send `confirm_unsourced_live` as `true` with the refusal's `live_bundle_id`, from a `409` `live_unsourced` refusal with `details.confirmable`, after the admin said yes, to promote over a live version published without its source. Send `into_branch` to promote into another branch of the site instead of live, and `confirm_no_undo` when the answer asked for it. Any other field is refused.
       additionalProperties: false
       properties:
         confirm_migrations:
@@ -3526,6 +3526,19 @@ components:
           type: string
           format: uuid
           description: The live bundle the refusal showed (`details.live_bundle_id`), taken only with `confirm_unsourced_live` set to `true`, which needs it. The promote goes ahead only while that bundle is still the live one; when another version went live since, it is refused again with `409` `live_unsourced` naming the new `details.live_bundle_id` (or `live_changed` if the new version has a source the branch lacks), so the person confirms what is live now.
+        into_branch:
+          type:
+          - string
+          - 'null'
+          minLength: 1
+          maxLength: 40
+          pattern: '^[a-z0-9]+(-[a-z0-9]+)*$'
+          description: |
+            The slug of another branch of the same site to promote into instead of live. Omit it, or send null, to promote to live, which is the default and what every promote did before this field; `live` is not a value, because it names no branch. Nothing records which branch a branch was made from, so the target is named every time. The target may be any other branch of the site that has a Git ref. Taken only while Fluid has released site branches to the company (the `SITE_BRANCHES` company flag); elsewhere it is refused as an unknown field. It is refused with `confirm_unsourced_live` and `live_bundle_id`, because live is not read. A slug that names no branch of the site is a 404; the branch's own slug is a 422 `into_branch_is_source`.
+        confirm_no_undo:
+          type: boolean
+          description: |
+            Promote into the branch although its undo will be refused. Send `true` only after the admin said yes to a 422 `into_branch_undo_unconfirmed` refusal, which lists in `details.irreversible` each step of the schema change that an undo of this promote would refuse, with the reason. `false` is the same as leaving it out. Taken only with `into_branch`.
     MemberSiteBranchBaseBody:
       type: object
       description: The body of a base record takes no field; the base is always the parent's live bundle.
@@ -3642,7 +3655,23 @@ components:
             commit:
               type: string
               pattern: "^[0-9a-f]{40}$"
-              description: The source commit now live, which the parent repository's default branch is at or contains.
+              description: The source commit now live, which the parent repository's default branch is at or contains. For a promote into a branch, the commit now at the target's Git ref.
+            into_branch:
+              type: string
+              description: The slug of the branch the promote went into. Present only for a promote with `into_branch`; then `bundle_id`, `replaced_bundle_id` and `commit` are the target's, and live is untouched.
+            site_id:
+              type: string
+              format: uuid
+              description: The target branch's site id. Present only for a promote into a branch. It is the site the undo is sent to, `POST /member-sites/{id}/bundles/{replaced_bundle_id}/current` with `id` the answer's `site_id` and `expected_current_bundle_id` set to `bundle_id`.
+            undo:
+              type:
+              - string
+              - 'null'
+              enum:
+              - possible
+              - refused
+              - null
+              description: What the target's undo of this promote will do. Present only for a promote into a branch. `possible` when it moves the target's version back and reverses its renames, required columns and unique rules, and `refused` when the admin confirmed with `confirm_no_undo` a plan the rollback cannot reverse (it is refused 422 `schema_changed` with `details.reason` `step_not_reversible`). Null when nothing changed. It is the verdict of the plan this request ran, so a promote into a database that already holds the schema (sent again after an attempt that applied it and then stopped, or after a reset copied it) plans no steps and is held with `into_branch_undo_unconfirmed` until `confirm_no_undo` is sent, and then answers `refused`, because its undo has no step to reverse. The undo never moves the target's Git ref back.
         status:
           type: integer
           description: The HTTP status.
@@ -3671,7 +3700,7 @@ components:
               minLength: 1
               maxLength: 40
               pattern: '^[a-z0-9]+(-[a-z0-9]+)*$'
-              description: 'The slug of a branch of the same site to start the new branch from. Omit it, or send null, to start from live, which is the default; `live` is not a value, because it names no branch. The new branch is a copy of that branch''s latest published version: its files, its database tables, and no rows unless `copy_branch_data` is sent (see that field; or reset the new branch later from it with `source_branch` and `copy_branch_data`, `POST /member-sites/{id}/branches/{slug}/database-reset`), and a Git ref that starts at the commit that version was built from. Edits in a folder that were not published to the source are not included, so publish it first. The source''s own variables and secrets are not copied. The new branch is still a branch of the site, and promote still goes to live. Needs `SITE_BRANCHES` on for the company: without it the field is refused as an unknown field. A slug that names no branch of the site, or one the caller may not open, is a 404.'
+              description: 'The slug of a branch of the same site to start the new branch from. Omit it, or send null, to start from live, which is the default; `live` is not a value, because it names no branch. The new branch is a copy of that branch''s latest published version: its files, its database tables, and no rows unless `copy_branch_data` is sent (see that field; or reset the new branch later from it with `source_branch` and `copy_branch_data`, `POST /member-sites/{id}/branches/{slug}/database-reset`), and a Git ref that starts at the commit that version was built from. Edits in a folder that were not published to the source are not included, so publish it first. The source''s own variables and secrets are not copied. The new branch is still a branch of the site, and promote still goes to live unless the promote names `into_branch`. Needs `SITE_BRANCHES` on for the company: without it the field is refused as an unknown field. A slug that names no branch of the site, or one the caller may not open, is a 404.'
             copy_branch_data:
               type: boolean
               description: 'Whether to copy the source branch''s current rows into the new branch as well as its tables. Needs `source_branch`: without it, or with a value that is not a boolean, the body is a 422. Omitted or false, the branch has the source''s tables and no rows. It needs `member_site_data.view` besides the route''s permission, since the admin moves rows: an admin who does not hold it is refused with `403` and nothing is made. The branch is made as it always is, with its tables and files, and the answer is `201`: it never waits for rows. Once the branch is ready (`status` `published`, with an active database) its database is fenced for a reset from the source with its rows, which the background sweep copies, so `database.reset` is `{ kind: branch_data, requested_at }` in the answer; until that copy is done the branch''s database serves nothing and a publish to the branch answers `copy_in_progress`. When the branch is not ready as the request ends (`status` `draft`), or the source can no longer be copied from by then (its database became busy, or grew past the limit), the branch is made with its tables only and `database.reset` is null. Nothing is copied later by itself: ask again with a reset from the source. It is the same copy as a reset from a branch: a source of at most 100,000 rows and 256 MiB by its cached usage, one at a time with the copies of live''s rows, tried again once and then ended as a reset to the source''s tables only (`database.live_data_fallback` says why). It is not a snapshot: a row written to the source while it runs may or may not be in the branch. Rows copied into the source from live are copied too. Show the source branch''s `database.copy_branch_data_confirmation` and have the person confirm it before sending the request. Needs `SITE_BRANCHES` on for the company: without it the field is refused as an unknown field.'
@@ -7984,6 +8013,10 @@ paths:
       description: |
         Makes the branch's published version the site's live one. The branch's published bundle records the source commit it was built from, and the site's live bundle the commit it was built from. The promote goes ahead only when the branch's commit contains the live commit and the site repository's default branch: it moves the default branch to the branch's commit (never forced), then publishes the branch's bundle on the site, holding it to every rule of a bundle publish. So a promote never replaces a live version the branch does not have. The one exception is a live version published without its source (with `--no-source`, or by an inline deploy), which has no commit to compare: that promote is refused with `409` `live_unsourced`, and, once the admin accepts that changes made straight to live are not compared and will be replaced, sent again with `confirm_unsourced_live: true` and the refusal's `live_bundle_id` it goes ahead while that version is still live. When the site already serves the branch's version, nothing changes and `replaced_bundle_id` is null. Undo a promote by making `replaced_bundle_id` current again (`POST /member-sites/{id}/bundles/{bundle_id}/current`), sending `expected_current_bundle_id` set to the promote's `bundle_id`: the undo then goes ahead only while the site still serves the version the promote made, and is refused with 409 (`live_changed`) once another version went live, because it would remove that version too. Publish the change you want as a new version instead. When the branch's schema holds destructive migrations, the first promote is refused with 422 naming them; promote again with `confirm_migrations` once the admin said yes.
 
+        Promote into another branch. Send `into_branch` to make the branch's published version the published version of another branch of the site instead, the way `git merge` run on the other branch brings this one in. Omitted or null promotes to live, as above. Live is not read or changed, and both branches need a Git ref. The branch's commit must contain the target's published commit and the head of the target's Git ref, both asked of GitHub; the target's ref is then fast-forwarded to the branch's commit (never forced, and Fluid makes no merge commit), and the branch's bundle is published to the target, held to every rule of a publish of it: its schema is planned from the target's own database and applied, and the target keeps its rows. Every check, the confirmation of destructive migrations and the confirmation below run before the target's ref moves, so a refusal leaves both branches, both databases and both refs as they were. When the target has changes the branch lacks (409 `into_branch_changed`), update the branch from the target, publish it, and promote again. The answer is the target's `bundle_id`, `replaced_bundle_id` and `commit`, with `into_branch`, the target's `site_id` and `undo`.
+
+        Undo a promote into a branch with the target's own rollback: `POST /member-sites/{id}/bundles/{replaced_bundle_id}/current` with `id` the answer's `site_id`, sending `expected_current_bundle_id` set to the answer's `bundle_id`. It moves the target's version back and, after `confirm_schema_rollback`, reverses the target's renames, required columns and unique rules, and it never moves the target's Git ref back, so the target's folder still holds the promoted source. No data dropped or retyped on a branch's database is saved, so an undo of a promote that dropped or retyped a column, added a required column or changed a column's type twice is refused 422 `schema_changed` (`details.reason` `step_not_reversible`, and `details.step`), and the version and the database do not move; publish a fix as a new version instead. Such a promote is held before the target's ref moves, with 422 `into_branch_undo_unconfirmed` and the steps in `details.irreversible`, until the request sends `confirm_no_undo` as `true`; its answer then has `undo` `refused`.
+
         Needs `application_themes.update` and a signed-in admin who may edit the branch's drafts. It answers 404 for every caller that passes those checks until staging and the sites gateway are released to the company. A droplet installation token and an OAuth client token are refused with 403.
       tags:
       - member-site-branches
@@ -8019,7 +8052,7 @@ paths:
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':
-          description: The caller lacks the permission, has no signed-in admin, or is a droplet installation token or an OAuth client token, which are refused whatever their scopes once member sites are enabled.
+          description: The caller lacks the permission, has no signed-in admin, or is a droplet installation token or an OAuth client token, which are refused whatever their scopes once member sites are enabled. A promote into a branch is also refused with 403 and `details.error` `into_branch_not_shared` (`details.branch` is its slug) when the branch or the target was made before branches had a Git ref; make that branch again from live so it gets one.
           content:
             application/json:
               schema:
@@ -8027,7 +8060,7 @@ paths:
                 - $ref: '#/components/schemas/AuthorizationError'
                 - $ref: '#/components/schemas/ErrorResponse'
         '404':
-          description: No such site or branch in this company, the admin may not promote the branch, or staging or the sites gateway is not released to this company.
+          description: No such site or branch in this company, the admin may not promote the branch, or staging or the sites gateway is not released to this company. With `into_branch`, also no branch of the site has that slug, or the admin may not promote the target.
           content:
             application/json:
               schema:
@@ -8048,12 +8081,21 @@ paths:
             - `migration_edited`: `details.migration_ids` were run on the live site before their steps were recorded, and the branch changed them, or the live site no longer lists them. Only while branches are released. Nothing moved. Put the steps back as live has them, or take the migration out of the schema, and add any change as a migration with a new id.
             - `branch_database_legacy`: the branch's database was copied before migration digests were recorded. Only while branches are released. Nothing moved. Reset it from live (`POST /member-sites/{id}/branches/{slug}/database-reset`; it answers `202` and the copy finishes in the background), publish the branch, and promote again.
             - `database_busy`: a database of the site is being changed or restored. Only while branches are released. Nothing moved. Try again later.
+
+            A promote with `into_branch` is refused with these instead of `live_unsourced`, `live_changed` and `source_changed`, because live is not read. Each is 409 and nothing moved, unless it is `promote_incomplete`:
+
+            - `into_branch_not_ready`: the target is a draft, has nothing published, its Git ref or files or database are still being made, or its Git ref is not on GitHub. Wait for it to finish, or publish it.
+            - `into_branch_unsourced`: the target's published version records no source commit GitHub knows. Publish the target from its source files.
+            - `into_branch_changed`: the branch's commit does not contain the target's published commit (`details.reason` `published`) or the head of its Git ref (`details.reason` `ref`), or its ref moved while the promote ran. Update the branch from the target, publish it, and promote again.
+            - `into_branch_deleted`: the target was deleted before its ref moved. Choose another branch.
+            - `database_busy` also says which database (`details.database`, `branch` or `target`), including for a promote whose branch has no schema while an older upload on the target has a database change waiting to be switched to (its description names that bundle; send it again to finish it, then promote again), and `schema_conflict` names `target` in `details.database` when the schema does not plan on the target's database.
+            - `promote_incomplete`: the target's ref is at the branch's commit but its publish did not finish (`details.cause`, such as `into_branch_changed` for a publish that landed on the target meanwhile, or for an older upload of the target whose database change began meanwhile (its description names the bundle to send again), `into_branch_deleted`, or `destructive_change_unconfirmed` for a plan that changed since it was confirmed). The target's published version is unchanged; send the same promote again. If that attempt applied the target's schema before it stopped, the resend is held with `into_branch_undo_unconfirmed` until `confirm_no_undo` is sent, because its undo has no step to reverse, and while that apply is not recorded yet it answers `database_busy` until the publish that holds it finishes.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
         '422':
-          description: The body breaks the contract, or the branch's schema holds destructive migrations nobody confirmed (`details.error` is `destructive_change_unconfirmed`, `details.unconfirmed` their ids and `details.bundle_id` the branch's bundle). Live is unchanged; promote again with `confirm_migrations` and `bundle_id` once the admin said yes.
+          description: The body breaks the contract, or the branch's schema holds destructive migrations nobody confirmed (`details.error` is `destructive_change_unconfirmed`, `details.unconfirmed` their ids and `details.bundle_id` the branch's bundle). Live is unchanged; promote again with `confirm_migrations` and `bundle_id` once the admin said yes. For a promote into a branch nothing has moved, and the refusals are also `into_branch_is_source` (the target is the branch itself), `into_branch_unsupported` (the site is not published through the sites gateway; promote to live) and `into_branch_undo_unconfirmed` (the plan has steps an undo of this promote would refuse, listed in `details.irreversible` as `step` (null when the schema was already applied) and `reason`, because no data dropped or retyped on a branch's database is saved; show them to the admin and, if they say yes, promote again with `confirm_no_undo` set to `true`), and `into_branch`, `confirm_no_undo` and the live confirmations are refused as unknown or misplaced fields while branches are not released.
           content:
             application/json:
               schema:
