@@ -1307,6 +1307,7 @@ components:
       - shell_path
       - url
       - parent_changed
+      - git_ref
       - created_at
       - created_by
       - database
@@ -1347,6 +1348,11 @@ components:
         parent_changed:
           type: boolean
           description: Whether the parent's published content is no longer what the branch started from. False when a branch is made from live, true once the parent publishes a change. A branch made from another branch starts as that branch is, so it is true when that branch was already behind live.
+        git_ref:
+          type:
+          - string
+          - 'null'
+          description: The ref the branch owns on its parent's repository, `fluid/branches/<id>`, which is the git branch its source is on. Null for a branch made before branches owned a ref, whose git branch is named after its slug. It is the `branch` the branch site's git credential answers, so a client can tell which git branch is the branch's without asking for a credential. It is a name only; reaching the repository takes a credential.
         created_at:
           type: string
           format: date-time
@@ -1384,7 +1390,8 @@ components:
           - reset
           - live_data_fallback
           - copy_live_data_confirmation
-          description: The state of the branch's database, for a client to show. A reset or a copy of live's rows is finished by a background sweep that runs every 15 minutes, after a wait of about a minute, so it can take a quarter of an hour or more, and a copy of live's rows can take up to ten minutes more.
+          - copy_branch_data_confirmation
+          description: The state of the branch's database, for a client to show. A reset or a copy of rows, live's or another branch's, is finished by a background sweep that runs every 15 minutes, after a wait of about a minute, so it can take a quarter of an hour or more, and a copy of rows can take up to ten minutes more.
           properties:
             reset:
               type:
@@ -1401,7 +1408,8 @@ components:
                   enum:
                   - tables_only
                   - live_data
-                  description: "`tables_only` is a reset to live's tables and none of its rows. `live_data` also copies live's current rows, and falls back to `tables_only` when it cannot (see `live_data_fallback`)."
+                  - branch_data
+                  description: "`tables_only` is a reset to the source's tables and none of its rows. `live_data` also copies live's current rows, and `branch_data` also copies another branch's current rows (`source_branch` with `copy_branch_data`). Either falls back to `tables_only` when it cannot (see `live_data_fallback`)."
                 requested_at:
                   type: string
                   format: date-time
@@ -1414,21 +1422,25 @@ components:
               required:
               - reason
               - message
-              description: Why the last requested copy of live's rows ended as a reset to live's tables only, or null. It stays until the next reset is requested.
+              description: Why the last requested copy of rows, live's or another branch's, ended as a reset to the source's tables only, or null. It is named for live because that was its only source until a reset could copy another branch's rows. It stays until the next reset is requested.
               properties:
                 reason:
                   type: string
                   enum:
                   - live_data_too_large
+                  - branch_data_too_large
                   - copy_overran
                   - copy_failed
-                  description: "`live_data_too_large` is live's database growing past the size whose rows can be copied while the request waited, `copy_overran` is the copy taking longer than the time allowed, and `copy_failed` is the copy failing twice."
+                  description: "`live_data_too_large` is live's database, and `branch_data_too_large` the source branch's, growing past the size whose rows can be copied while the request waited, `copy_overran` is the copy taking longer than the time allowed, and `copy_failed` is the copy failing twice. `message` names the source."
                 message:
                   type: string
                   description: A sentence for a person.
             copy_live_data_confirmation:
               type: string
               description: "The text to show a person, and have them confirm, before the request to copy live's rows (`copy_live_data: true`) is sent. It says that anyone with Can edit on the site can open the branch and may see the copied rows."
+            copy_branch_data_confirmation:
+              type: string
+              description: "The text to show a person, and have them confirm, before the request to copy another branch's rows (`source_branch` with `copy_branch_data: true`) is sent. It says that the rows of the chosen branch replace the rows this branch has, that rows copied into the chosen branch from live are copied too, and that anyone with Can edit on the site can open this branch and may see the copied rows. A client that makes the request reads it from the chosen branch."
     MemberSiteBundleFile:
       type: object
       description: One file of a bundle. The blob is stored once, by its SHA-256.
@@ -3520,13 +3532,23 @@ components:
       additionalProperties: false
     MemberSiteBranchDatabaseResetBody:
       type: object
-      description: The body of a database reset. The branch is named by the path, and its database is reset to a fresh tables-only copy of the live site's, unless `copy_live_data` is true. Any other field is refused.
+      description: The body of a database reset. The branch is named by the path, and its database is reset to a fresh tables-only copy of the live site's, unless `copy_live_data` is true, or `source_branch` names another branch to copy from. Any other field is refused.
       additionalProperties: false
       properties:
         copy_live_data:
           type: boolean
           description: |
-            When true, the reset also copies the live site's current rows into the branch, and replaces the rows the branch has. It needs `member_site_data.view` besides the reset's own permission, because the admin moves live's rows, and it is refused with 403 without it. Show the person `database.copy_live_data_confirmation` of the branch before sending it. A copied row can be read by anyone who can publish to the branch, which includes everyone with Can edit on the site. Omit it, or send false, for a reset to live's tables and none of its rows. A live database over 100,000 rows or 256 MiB (by its cached usage) is refused with 422 `live_data_too_large`.
+            When true, the reset also copies the live site's current rows into the branch, and replaces the rows the branch has. It needs `member_site_data.view` besides the reset's own permission, because the admin moves live's rows, and it is refused with 403 without it. Show the person `database.copy_live_data_confirmation` of the branch before sending it. A copied row can be read by anyone who can publish to the branch, which includes everyone with Can edit on the site. Omit it, or send false, for a reset to live's tables and none of its rows. A live database over 100,000 rows or 256 MiB (by its cached usage) is refused with 422 `live_data_too_large`. Not sent with `source_branch`.
+        source_branch:
+          type: string
+          minLength: 1
+          maxLength: 40
+          pattern: '^[a-z0-9]+(-[a-z0-9]+)*$'
+          description: The slug of another branch of the same site to copy the tables from instead of live. Omit it for a reset from live, which is the default. A slug that names no branch of the site, or one the caller may not open, is a 404. The branch must have a Git ref, an active database that nothing is changing and that records migration digests. It is not sent with `copy_live_data`.
+        copy_branch_data:
+          type: boolean
+          description: |
+            When true, the reset also copies the source branch's current rows into the branch, and replaces the rows the branch has. Taken only with `source_branch`. It needs `member_site_data.view` besides the reset's own permission, because the admin moves rows, and it is refused with 403 without it. Show the person the source branch's `database.copy_branch_data_confirmation` before sending it. A copied row can be read by anyone who can publish to the branch, which includes everyone with Can edit on the site. Omit it, or send false, for a reset to the source's tables and none of its rows. A source over 100,000 rows or 256 MiB (by its cached usage) is refused with 422 `branch_data_too_large`.
     MemberSiteBranchSchemaCheckBody:
       type: object
       description: The body of a schema check, sent unwrapped. `schema` is the folder's `db/schema.json`, which the check validates against the bundle's schema rules. Any other field is refused.
@@ -3649,7 +3671,7 @@ components:
               minLength: 1
               maxLength: 40
               pattern: '^[a-z0-9]+(-[a-z0-9]+)*$'
-              description: 'The slug of a branch of the same site to start the new branch from. Omit it, or send null, to start from live, which is the default; `live` is not a value, because it names no branch. The new branch is a copy of that branch''s latest published version: its files, its database tables with no rows, and a Git ref that starts at the commit that version was built from. Edits in a folder that were not published to the source are not included, so publish it first. The source''s own variables and secrets are not copied. The new branch is still a branch of the site, and promote still goes to live. Needs `SITE_BRANCHES` on for the company: without it the field is refused as an unknown field. A slug that names no branch of the site, or one the caller may not open, is a 404.'
+              description: 'The slug of a branch of the same site to start the new branch from. Omit it, or send null, to start from live, which is the default; `live` is not a value, because it names no branch. The new branch is a copy of that branch''s latest published version: its files, its database tables with no rows (to bring that branch''s rows in as well, reset the new branch from it with `source_branch` and `copy_branch_data`, `POST /member-sites/{id}/branches/{slug}/database-reset`), and a Git ref that starts at the commit that version was built from. Edits in a folder that were not published to the source are not included, so publish it first. The source''s own variables and secrets are not copied. The new branch is still a branch of the site, and promote still goes to live. Needs `SITE_BRANCHES` on for the company: without it the field is refused as an unknown field. A slug that names no branch of the site, or one the caller may not open, is a 404.'
     MemberSiteVersion:
       type: object
       description: One version of a site, a commit of its Git history. Who made it is in its message, which names an admin by name and a member by their public id. A droplet reading a sandbox test company gets `Admin` in place of an admin's name.
@@ -4078,7 +4100,7 @@ components:
           schema:
             $ref: '#/components/schemas/ErrorResponse'
     DataWriteGatewayFailed:
-      description: The sites gateway could not complete the call, because Rails is not configured to call it for a write, it was unreachable, it refused the call, it has writes turned off, or it answered with something unexpected. `details.error` names which. A write that timed out may have been applied.
+      description: The sites gateway could not complete the call, because Rails is not configured to call it for a write, it was unreachable, it refused the call (a wrong call secret, for one), it has writes turned off, or it answered with something unexpected. `details.error` names which. A write that timed out may have been applied.
       content:
         application/json:
           schema:
@@ -4786,7 +4808,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
         '409':
-          description: 'The site is a branch that another branch is being made from, which is not finished yet (`source_branch_in_use`): wait for that branch to finish, or delete it first. Or another request is changing the site. Retry.'
+          description: 'The site is a branch that another branch is being made from, which is not finished yet, or that a reset of another branch''s database from it is owed and was requested within the last hour (`source_branch_in_use`): wait for that branch to finish, or delete it first. Or another request is changing the site. Retry.'
           content:
             application/json:
               schema:
@@ -6123,6 +6145,7 @@ paths:
                   shell_path: "/sites/primex-launch-staging"
                   url: https://shop.example.com/sites/primex-launch-staging
                   parent_changed: false
+                  git_ref: fluid/branches/0192f4e5-9c12-7d3e-8f4a-6b7c8d9e0f12
                   created_at: '2026-10-16T10:00:00Z'
                   created_by:
                     type: member
@@ -6132,6 +6155,7 @@ paths:
                     reset: null
                     live_data_fallback: null
                     copy_live_data_confirmation: This copies live's current rows into this branch and replaces the rows it has. Anyone with Can edit on this site can open the branch and may be able to see the copied rows.
+                    copy_branch_data_confirmation: This copies the current rows of the branch you chose into this branch and replaces the rows it has. Rows that were copied into the chosen branch from live are copied too. Anyone with Can edit on this site can open the branch and may be able to see the copied rows.
                 staging_enabled: true
                 branch_limit: 10
                 status: 200
@@ -6194,6 +6218,7 @@ paths:
                   shell_path: "/sites/primex-launch-staging"
                   url: https://shop.example.com/sites/primex-launch-staging
                   parent_changed: false
+                  git_ref: fluid/branches/0192f4e5-9c12-7d3e-8f4a-6b7c8d9e0f12
                   created_at: '2026-10-16T10:00:00Z'
                   created_by:
                     type: member
@@ -6203,6 +6228,7 @@ paths:
                     reset: null
                     live_data_fallback: null
                     copy_live_data_confirmation: This copies live's current rows into this branch and replaces the rows it has. Anyone with Can edit on this site can open the branch and may be able to see the copied rows.
+                    copy_branch_data_confirmation: This copies the current rows of the branch you chose into this branch and replaces the rows it has. Rows that were copied into the chosen branch from live are copied too. Anyone with Can edit on this site can open the branch and may be able to see the copied rows.
                 status: 201
                 meta:
                   request_uuid: 3b8f1d27-6c4e-4a91-8e5d-2f7c9a1b0e64
@@ -7540,7 +7566,7 @@ paths:
       description: |
         Inserts 1 to 100 rows, all or none. The sites gateway checks every row against the site's schema, sets the four system columns, with `created_by` the admin's user id, and answers the rows it inserted. A row it refuses, because a column is not in the table, a value has the wrong type, a row is too big or the body names a system column, refuses the whole insert and nothing is written.
 
-        An insert is not idempotent: sending it again inserts the rows again. A 502 or 504 does not say the rows were not written, because the sites gateway may have applied the insert before the call failed, so read the table before you send it again.
+        An insert is not idempotent: sending it again inserts the rows again. A 422 means nothing was written. A 502 or 504 does not say the rows were not written, because the sites gateway may have applied the insert before the call failed, so read the table before you send it again.
 
         A row that nests more than 95 levels of objects and arrays is refused with 422, below the 100 levels a request body is parsed to. A row the site wrote itself is answered whole however deep its values nest.
 
@@ -7600,7 +7626,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
         '422':
-          description: A body with no `rows`, none or more than 100, a row that is not an object, another field, or a request the sites gateway refused as `validation`. `details.message` is the gateway's reason.
+          description: A body with no `rows`, none or more than 100, a row that is not an object, another field, or a request the sites gateway refused, and `details.error` is `validation` or `unique_violation` (the write would give two rows the same value in a unique set of the schema, such as a column marked unique). Nothing is written. `details.message` is the gateway's reason.
           content:
             application/json:
               schema:
@@ -7754,7 +7780,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
         '422':
-          description: A body with no `row`, an empty `row` or one that is not an object, another field, or a request the sites gateway refused as `validation`. `details.message` is the gateway's reason.
+          description: A body with no `row`, an empty `row` or one that is not an object, another field, or a request the sites gateway refused, and `details.error` is `validation` or `unique_violation` (the write would give two rows the same value in a unique set of the schema, such as a column marked unique). Nothing is written. `details.message` is the gateway's reason.
           content:
             application/json:
               schema:
@@ -7794,6 +7820,7 @@ paths:
                   shell_path: "/sites/primex-launch-staging"
                   url: https://shop.example.com/sites/primex-launch-staging
                   parent_changed: true
+                  git_ref: fluid/branches/0192f4e5-9c12-7d3e-8f4a-6b7c8d9e0f12
                   created_at: '2026-10-16T10:00:00Z'
                   created_by:
                     type: member
@@ -7803,6 +7830,7 @@ paths:
                     reset: null
                     live_data_fallback: null
                     copy_live_data_confirmation: This copies live's current rows into this branch and replaces the rows it has. Anyone with Can edit on this site can open the branch and may be able to see the copied rows.
+                    copy_branch_data_confirmation: This copies the current rows of the branch you chose into this branch and replaces the rows it has. Rows that were copied into the chosen branch from live are copied too. Anyone with Can edit on this site can open the branch and may be able to see the copied rows.
                 status: 200
                 meta:
                   request_uuid: 3b8f1d27-6c4e-4a91-8e5d-2f7c9a1b0e64
@@ -7853,7 +7881,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
         '409':
-          description: 'The branch is the source of a branch that is not finished yet (`source_branch_in_use`): its files, tables or Git ref are still being copied from it. Wait for that branch to finish, or delete it first. Or the site changed since it was read, or another request is changing it: read it again and retry.'
+          description: 'The branch is the source of a branch that is not finished yet, or of a reset of another branch''s database that is owed and was requested within the last hour (`source_branch_in_use`): its files, tables, rows or Git ref are still being copied from it. Wait for that branch to finish, or delete it first. Or the site changed since it was read, or another request is changing it: read it again and retry.'
           content:
             application/json:
               schema:
@@ -8060,6 +8088,7 @@ paths:
                   shell_path: "/sites/primex-launch-staging"
                   url: https://shop.example.com/sites/primex-launch-staging
                   parent_changed: false
+                  git_ref: fluid/branches/0192f4e5-9c12-7d3e-8f4a-6b7c8d9e0f12
                   created_at: '2026-10-16T10:00:00Z'
                   created_by:
                     type: member
@@ -8069,6 +8098,7 @@ paths:
                     reset: null
                     live_data_fallback: null
                     copy_live_data_confirmation: This copies live's current rows into this branch and replaces the rows it has. Anyone with Can edit on this site can open the branch and may be able to see the copied rows.
+                    copy_branch_data_confirmation: This copies the current rows of the branch you chose into this branch and replaces the rows it has. Rows that were copied into the chosen branch from live are copied too. Anyone with Can edit on this site can open the branch and may be able to see the copied rows.
                 status: 200
                 meta:
                   request_uuid: 3b8f1d27-6c4e-4a91-8e5d-2f7c9a1b0e64
@@ -8111,17 +8141,19 @@ paths:
     post:
       operationId: companyMemberSiteBranchDatabaseResetsCreate
       x-fluid-audience: company
-      summary: Give a site's branch a fresh copy of the live database
+      summary: Give a site's branch a fresh copy of the live database, or of another branch's
       description: |
         Replaces the branch's database with a fresh copy of the live site's, made as a new branch's is. It has the live site's tables and indexes and no rows, the live site's applied migrations and the digests of those the live site applied itself. The branch's own rows are lost, which is the point, because a branch's rows are test data. The body is empty, or holds `copy_live_data: true` to copy live's current rows too. The answer is the branch.
 
         With `copy_live_data: true` the sweep copies live's rows into the branch after its tables, so the branch holds a copy of live's data as it is when the copy runs. A copy is limited to a live database of 100,000 rows and 256 MiB, by its cached usage, so that it finishes well inside the ten minutes the gateway allows it, and the sweep starts one at a time. A copy that fails once is tried again by the next run, and one that overruns, fails twice or meets a live database that has since grown past the limit ends as a reset to live's tables only: the branch's `database.live_data_fallback` says why. A copied row can be read by anyone who can publish a schema or a function to the branch, which includes everyone with Can edit on the site; show `database.copy_live_data_confirmation` and have the person confirm it before sending the request.
 
+        With `source_branch` the tables are copied from that branch of the site instead of from live, so a branch made from a base branch can take that base's schema again without being made anew. The source must have a Git ref (a branch made before branches had one is refused with `403` `source_branch_not_shared`, because the branch would be open to people who could not read the source), and an active database that nothing is changing (`409` `source_branch_database_busy`) and that records migration digests (`422` `source_branch_database_legacy`, with `next_step` `database-reset`); a branch cannot be its own source (`422` `source_branch_is_target`), and a source with no database is `422` `no_source_database`. A branch made from a base branch starts with that branch's tables and no rows; add `copy_branch_data: true` to copy the source's current rows too, which replaces the rows the branch has. A copy of rows is the same request as live's: limited to a source of 100,000 rows and 256 MiB by its cached usage (`422` `branch_data_too_large`), one at a time with the copies of live's rows, tried again once and then ended as a reset to the source's tables only (`database.live_data_fallback` says why). It is not a snapshot: the gateway copies page by page, so a row written to the source while it runs may or may not be in the branch. Rows copied into the source from live are copied too. Show the source branch's `database.copy_branch_data_confirmation` and have the person confirm it before sending the request. The branch then holds the source's schema and applied migrations, and its next publish is planned from them: a bundle whose schema lacks a table or column the source has is refused unless a migration step names the drop. Merge the source branch's files into the branch (`git merge` of its ref), publish, or edit `db/schema.json`.
+
         Use it for a branch whose database was copied before migration digests were recorded. Such a database cannot tell which migrations it applied itself, and a reset gives it a fresh copy that can. A branch made after digests were recorded has no need of it.
 
-        The request only fences the branch's database, so nothing serves from it from then on, and answers `202`. The sites gateway can keep allowing queries to the old database for a short time, and a request it admitted can run for a few seconds after that, and what they serve is usage to be billed, so the background sweep finishes the reset after that time (65 seconds). It measures the usage the old database has not been billed for, destroys it, takes a new one from the gateway and copies the live tables into it. Until then publishing to the branch answers `copy_in_progress`. A request for a reset that is already in flight answers `202` again when it asks for the same mode, and `409` `reset_mode_conflict` when it asks for the other (with or without live's rows). One left unfinished for an hour is started again by the next request. The branch's `database.reset` shows a reset that is pending, with its `kind` and when it was requested.
+        The request only fences the branch's database, so nothing serves from it from then on, and answers `202`. The sites gateway can keep allowing queries to the old database for a short time, and a request it admitted can run for a few seconds after that, and what they serve is usage to be billed, so the background sweep finishes the reset after that time (65 seconds). It measures the usage the old database has not been billed for, destroys it, takes a new one from the gateway and copies the live tables into it. Until then publishing to the branch answers `copy_in_progress`. A request for a reset that is already in flight answers `202` again when it asks for the same mode and the same source, and `409` `reset_mode_conflict` when it asks for the other (with or without rows, or from another source). One left unfinished for an hour is started again by the next request. The branch's `database.reset` shows a reset that is pending, with its `kind` and when it was requested.
 
-        Needs `application_themes.update` and a signed-in admin who may edit the branch's drafts, and `member_site_data.view` for `copy_live_data`. It answers `404` until branches are released to the company (the `SITE_BRANCHES` company flag). Staging need not be released. A droplet installation token and an OAuth client token are refused with 403.
+        Needs `application_themes.update` and a signed-in admin who may edit the branch's drafts, and `member_site_data.view` for `copy_live_data` and `copy_branch_data`. It answers `404` until branches are released to the company (the `SITE_BRANCHES` company flag). Staging need not be released. A droplet installation token and an OAuth client token are refused with 403.
       tags:
       - member-site-branches
       parameters:
@@ -8133,7 +8165,9 @@ paths:
           application/json:
             schema:
               $ref: '#/components/schemas/MemberSiteBranchDatabaseResetBody'
-            example: {}
+            example:
+              source_branch: qa
+              copy_branch_data: true
       responses:
         '202':
           description: The branch's database is fenced and its reset is in flight, or was already. The branch is in the body.
@@ -8152,6 +8186,7 @@ paths:
                   shell_path: "/sites/primex-launch-staging"
                   url: https://shop.example.com/sites/primex-launch-staging
                   parent_changed: false
+                  git_ref: fluid/branches/0192f4e5-9c12-7d3e-8f4a-6b7c8d9e0f12
                   created_at: '2026-10-16T10:00:00Z'
                   created_by:
                     type: member
@@ -8163,6 +8198,7 @@ paths:
                       requested_at: '2026-11-13T10:00:00.000000Z'
                     live_data_fallback: null
                     copy_live_data_confirmation: This copies live's current rows into this branch and replaces the rows it has. Anyone with Can edit on this site can open the branch and may be able to see the copied rows.
+                    copy_branch_data_confirmation: This copies the current rows of the branch you chose into this branch and replaces the rows it has. Rows that were copied into the chosen branch from live are copied too. Anyone with Can edit on this site can open the branch and may be able to see the copied rows.
                 status: 202
                 meta:
                   request_uuid: 3b8f1d27-6c4e-4a91-8e5d-2f7c9a1b0e64
@@ -8170,7 +8206,7 @@ paths:
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':
-          description: The caller lacks the permission, has no signed-in admin, or is a droplet installation token or an OAuth client token, which are refused whatever their scopes once member sites are enabled. A request with `copy_live_data` set to true from an admin without `member_site_data.view` is refused too, and nothing is changed.
+          description: The caller lacks the permission, has no signed-in admin, or is a droplet installation token or an OAuth client token, which are refused whatever their scopes once member sites are enabled. A request with `copy_live_data` or `copy_branch_data` set to true from an admin without `member_site_data.view` is refused too, and nothing is changed. A `source_branch` made before branches had a Git ref is refused with `details.error` `source_branch_not_shared`.
           content:
             application/json:
               schema:
@@ -8178,19 +8214,19 @@ paths:
                 - $ref: '#/components/schemas/AuthorizationError'
                 - $ref: '#/components/schemas/ErrorResponse'
         '404':
-          description: No such site or branch in this company, the admin may not edit the branch's drafts, or member sites or branches are not released to this company.
+          description: No such site or branch in this company, the admin may not edit the branch's drafts, the site has no branch with the slug `source_branch` names or the admin may not edit its drafts, or member sites or branches are not released to this company.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
         '409':
-          description: Nothing was changed. `details.error` is `database_busy` (the branch's database or the live site's is being changed or restored, or has a schema apply in flight, or the background sweep or an operator holds it, so try again later), or `reset_mode_conflict` (a reset in the other mode, with or without live's rows, is already in flight; wait for it to finish, which `database.reset` shows), or `live_data_shared_with_editors` (live's rows are not copied while the site is shared with people who can edit it; the product may turn this refusal on).
+          description: Nothing was changed. `details.error` is `database_busy` (the branch's database or the live site's is being changed or restored, or has a schema apply in flight, or the background sweep or an operator holds it, so try again later), or `reset_mode_conflict` (a reset in the other mode, with or without rows, or from another source, is already in flight; wait for it to finish, which `database.reset` shows), or `live_data_shared_with_editors` or `branch_data_shared_with_editors` (live's or a branch's rows are not copied while the site is shared with people who can edit it; the product may turn this refusal on), or `source_branch_database_busy` (the source branch's database is being copied, reset, restored or changed; try again shortly), or `source_branch_deleted` (the source branch was deleted while the request waited; choose another branch).
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
         '422':
-          description: Nothing was changed. The body holds a field, or `copy_live_data` is not a boolean, or `details.error` is `no_database` (the branch has no database to reset), `no_source_database` (the live site has no database to copy), `database_generation_missing` (a database has no generation to fence the reset, so an operator must provision it again) or `live_data_too_large` (live's cached usage is over 100,000 rows or 256 MiB, so its rows are not copied; `details` holds `rows`, `bytes`, `max_rows` and `max_bytes`).
+          description: Nothing was changed. The body holds a field, or `copy_live_data` is not a boolean, or `details.error` is `no_database` (the branch has no database to reset), `no_source_database` (the live site has no database to copy), `database_generation_missing` (a database has no generation to fence the reset, so an operator must provision it again) or `live_data_too_large` (live's cached usage is over 100,000 rows or 256 MiB, so its rows are not copied; `details` holds `rows`, `bytes`, `max_rows` and `max_bytes`), or `branch_data_too_large` (the same for the source branch, with `source_branch` in `details` too), `source_branch_is_target` (the source is the branch itself), `source_branch_database_legacy` (the source's database was copied before migration digests were recorded; `details.next_step` is `database-reset`, so reset the source's database first), or `no_source_database` (the source branch has no database either). A `source_branch` that is not a branch slug, or is sent with `copy_live_data`, or a `copy_branch_data` that is not a boolean or is sent without `source_branch`, is refused too.
           content:
             application/json:
               schema:
