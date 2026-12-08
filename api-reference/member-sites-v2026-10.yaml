@@ -2109,6 +2109,11 @@ components:
         parent_changed:
           type: boolean
           description: Whether the parent's published content is no longer what the branch started from. False when a branch is made from live, true once the parent publishes a change. A branch made from another branch starts as that branch is, so it is true when that branch was already behind live.
+        git_ref:
+          type:
+          - string
+          - 'null'
+          description: The ref the branch owns on its parent's repository, `fluid/branches/<id>`, which is the git branch its source is on. Null for a branch made before branches owned a ref, whose git branch is named after its slug. It is the `branch` the branch site's git credential answers, so a client can tell which git branch is the branch's without asking for a credential. It is a name only; reaching the repository takes a credential.
         created_at:
           type: string
           format: date-time
@@ -2146,7 +2151,8 @@ components:
           - reset
           - live_data_fallback
           - copy_live_data_confirmation
-          description: The state of the branch's database, for a client to show. A reset or a copy of live's rows is finished by a background sweep that runs every 15 minutes, after a wait of about a minute, so it can take a quarter of an hour or more, and a copy of live's rows can take up to ten minutes more.
+          - copy_branch_data_confirmation
+          description: The state of the branch's database, for a client to show. A reset or a copy of rows, live's or another branch's, is finished by a background sweep that runs every 15 minutes, after a wait of about a minute, so it can take a quarter of an hour or more, and a copy of rows can take up to ten minutes more.
           properties:
             reset:
               type:
@@ -2163,7 +2169,8 @@ components:
                   enum:
                   - tables_only
                   - live_data
-                  description: "`tables_only` is a reset to live's tables and none of its rows. `live_data` also copies live's current rows, and falls back to `tables_only` when it cannot (see `live_data_fallback`)."
+                  - branch_data
+                  description: "`tables_only` is a reset to the source's tables and none of its rows. `live_data` also copies live's current rows, and `branch_data` also copies another branch's current rows (`source_branch` with `copy_branch_data`). Either falls back to `tables_only` when it cannot (see `live_data_fallback`)."
                 requested_at:
                   type: string
                   format: date-time
@@ -2176,21 +2183,25 @@ components:
               required:
               - reason
               - message
-              description: Why the last requested copy of live's rows ended as a reset to live's tables only, or null. It stays until the next reset is requested.
+              description: Why the last requested copy of rows, live's or another branch's, ended as a reset to the source's tables only, or null. It is named for live because that was its only source until a reset could copy another branch's rows. It stays until the next reset is requested.
               properties:
                 reason:
                   type: string
                   enum:
                   - live_data_too_large
+                  - branch_data_too_large
                   - copy_overran
                   - copy_failed
-                  description: "`live_data_too_large` is live's database growing past the size whose rows can be copied while the request waited, `copy_overran` is the copy taking longer than the time allowed, and `copy_failed` is the copy failing twice."
+                  description: "`live_data_too_large` is live's database, and `branch_data_too_large` the source branch's, growing past the size whose rows can be copied while the request waited, `copy_overran` is the copy taking longer than the time allowed, and `copy_failed` is the copy failing twice. `message` names the source."
                 message:
                   type: string
                   description: A sentence for a person.
             copy_live_data_confirmation:
               type: string
               description: "The text to show a person, and have them confirm, before the request to copy live's rows (`copy_live_data: true`) is sent. It says that anyone with Can edit on the site can open the branch and may see the copied rows."
+            copy_branch_data_confirmation:
+              type: string
+              description: "The text to show a person, and have them confirm, before the request to copy another branch's rows (`source_branch` with `copy_branch_data: true`) is sent. It says that the rows of the chosen branch replace the rows this branch has, that rows copied into the chosen branch from live are copied too, and that anyone with Can edit on the site can open this branch and may see the copied rows. A client that makes the request reads it from the chosen branch."
       required:
       - slug
       - site_id
@@ -2201,12 +2212,13 @@ components:
       - shell_path
       - url
       - parent_changed
+      - git_ref
       - created_at
       - created_by
       - database
     SiteBranchCreate:
       type: object
-      description: Optional choices for a branch. Any other field is refused as an unknown field.
+      description: Optional choices for a branch, with `source_branch` and `copy_branch_data` while `SITE_BRANCHES` is on for the company. Any other field is refused as an unknown field.
       additionalProperties: false
       properties:
         slug:
@@ -2222,7 +2234,10 @@ components:
           minLength: 1
           maxLength: 40
           pattern: '^[a-z0-9]+(-[a-z0-9]+)*$'
-          description: 'The slug of a branch of the same site to start the new branch from. Omit it, or send null, to start from live, which is the default; `live` is not a value, because it names no branch. The new branch is a copy of that branch''''s latest published version: its files, its database tables with no rows, and a Git ref that starts at the commit that version was built from. Edits in a folder that were not published to the source are not included, so publish it first. The source''''s own variables and secrets are not copied. The new branch is still a branch of the site, and promote still goes to live. Needs `SITE_BRANCHES` on for the company: without it the field is refused as an unknown field. A slug that names no branch of the site, or one the caller may not open, is a 404.'
+          description: 'The slug of a branch of the same site to start the new branch from. Omit it, or send null, to start from live, which is the default; `live` is not a value, because it names no branch. The new branch is a copy of that branch''s latest published version: its files, its database tables, and no rows unless `copy_branch_data` is sent (see that field; or reset the new branch later from it with `source_branch` and `copy_branch_data`, `POST /sites/{site_id}/branches/{slug}/database-reset`), and a Git ref that starts at the commit that version was built from. Edits in a folder that were not published to the source are not included, so publish it first. The source''s own variables and secrets are not copied. The new branch is still a branch of the site, and promote still goes to live unless the promote names `into_branch`. Needs `SITE_BRANCHES` on for the company: without it the field is refused as an unknown field. A slug that names no branch of the site, or one the caller may not open, is a 404.'
+        copy_branch_data:
+          type: boolean
+          description: 'Whether to copy the source branch''s current rows into the new branch as well as its tables. Needs `source_branch`: without it, or with a value that is not a boolean, the body is a 422. Omitted or false, the branch has the source''s tables and no rows. Rows are the site''s owner''s to ask for: any other member, an editor who makes the branch as the owner included, is refused with `403` `owner_only` and nothing is made. The branch is made as it always is, with its tables and files, and the answer is `201`: it never waits for rows. Once the branch is ready (`status` `published`, with an active database) its database is fenced for a reset from the source with its rows, which the background sweep copies, so `database.reset` is `{ kind: branch_data, requested_at }` in the answer; until that copy is done the branch''s database serves nothing and a publish to the branch answers `copy_in_progress`. When the branch is not ready as the request ends (`status` `draft`), or the source can no longer be copied from by then (its database became busy, or grew past the limit), the branch is made with its tables only and `database.reset` is null. Nothing is copied later by itself: ask again with a reset from the source. It is the same copy as a reset from a branch: a source of at most 100,000 rows and 256 MiB by its cached usage, one at a time with the copies of live''s rows, tried again once and then ended as a reset to the source''s tables only (`database.live_data_fallback` says why). It is not a snapshot: a row written to the source while it runs may or may not be in the branch. Rows copied into the source from live are copied too. Show the source branch''s `database.copy_branch_data_confirmation` and have the person confirm it before sending the request. Needs `SITE_BRANCHES` on for the company: without it the field is refused as an unknown field.'
     SiteBranchEnvelope:
       type: object
       description: One branch.
@@ -2240,7 +2255,7 @@ components:
       - meta
     SiteBranchPromote:
       type: object
-      description: The optional confirmation of a promote. Send `confirm_migrations`, from a `422` `destructive_change_unconfirmed` refusal, after the person said yes, with the refusal's `bundle_id` when you have it; omit both otherwise. Send `confirm_unsourced_live` as `true` with the refusal's `live_bundle_id`, from a `409` `live_unsourced` refusal with `details.confirmable`, after the person said yes, to promote over a live version published without its source. Any other field is refused as an unknown field.
+      description: The optional confirmation of a promote. Send `confirm_migrations`, from a `422` `destructive_change_unconfirmed` refusal, after the person said yes, with the refusal's `bundle_id` when you have it; omit both otherwise. Send `confirm_unsourced_live` as `true` with the refusal's `live_bundle_id`, from a `409` `live_unsourced` refusal with `details.confirmable`, after the person said yes, to promote over a live version published without its source. Send `into_branch` to promote into another branch of the site instead of live, and `confirm_no_undo` when the answer asked for it. Any other field is refused as an unknown field.
       additionalProperties: false
       properties:
         confirm_migrations:
@@ -2263,19 +2278,42 @@ components:
           type: string
           format: uuid
           description: The live bundle the refusal showed (`details.live_bundle_id`), taken only with `confirm_unsourced_live` set to `true`, which needs it. The promote goes ahead only while that bundle is still the live one; when another version went live since, it is refused again with `409` `live_unsourced` naming the new `details.live_bundle_id` (or `live_changed` if the new version has a source the branch lacks), so the person confirms what is live now.
+        into_branch:
+          type:
+          - string
+          - 'null'
+          minLength: 1
+          maxLength: 40
+          pattern: '^[a-z0-9]+(-[a-z0-9]+)*$'
+          description: |
+            The slug of another branch of the same site to promote into instead of live. Omit it, or send null, to promote to live, which is the default and what every promote did before this field; `live` is not a value, because it names no branch. Nothing records which branch a branch was made from, so the target is named every time. The target may be any other branch of the site that has a Git ref, and the person must be allowed to promote both branches. Taken only while Fluid has released site branches to the company (the `SITE_BRANCHES` company flag); elsewhere it is refused as an unknown field. It is refused with `confirm_unsourced_live` and `live_bundle_id`, because live is not read. A slug that names no branch of the site, or one the person may not open, is a `404`; the branch's own slug is a `422` `into_branch_is_source`.
+        confirm_no_undo:
+          type: boolean
+          description: |
+            Promote into the branch although its undo will be refused. Send `true` only after the person said yes to a `422` `into_branch_undo_unconfirmed` refusal, which lists in `details.irreversible` each step of the schema change that an undo of this promote would refuse, with the reason. `false` is the same as leaving it out. Taken only with `into_branch`.
     SiteBranchBase:
       type: object
       description: The body of a base record takes no field; the base is always the parent's live bundle.
       additionalProperties: false
     SiteBranchDatabaseReset:
       type: object
-      description: The body of a database reset. The branch is named by the path, and its database is reset to a fresh tables-only copy of the live site's, unless `copy_live_data` is true. Any other field is refused as an unknown field.
+      description: The body of a database reset. The branch is named by the path, and its database is reset to a fresh tables-only copy of the live site's, unless `copy_live_data` is true, or `source_branch` names another branch to copy from. Any other field is refused as an unknown field.
       additionalProperties: false
       properties:
         copy_live_data:
           type: boolean
           description: |
-            When true, the reset also copies the live site's current rows into the branch, and replaces the rows the branch has. Only the site's owner may send it; an editor who may open the branch is refused with 403 `owner_only`. Show the person `database.copy_live_data_confirmation` of the branch before sending it. A copied row can be read by anyone who can publish to the branch, which includes everyone with Can edit on the site. Omit it, or send false, for a reset to live's tables and none of its rows. A live database over 100,000 rows or 256 MiB (by its cached usage) is refused with 422 `live_data_too_large`.
+            When true, the reset also copies the live site's current rows into the branch, and replaces the rows the branch has. Only the site's owner may send it; an editor who may open the branch is refused with 403 `owner_only`. Show the person `database.copy_live_data_confirmation` of the branch before sending it. A copied row can be read by anyone who can publish to the branch, which includes everyone with Can edit on the site. Omit it, or send false, for a reset to live's tables and none of its rows. A live database over 100,000 rows or 256 MiB (by its cached usage) is refused with 422 `live_data_too_large`. Not sent with `source_branch`.
+        source_branch:
+          type: string
+          minLength: 1
+          maxLength: 40
+          pattern: '^[a-z0-9]+(-[a-z0-9]+)*$'
+          description: The slug of another branch of the same site to copy the tables from instead of live. Omit it for a reset from live, which is the default. A slug that names no branch of the site, or one the caller may not open, is a 404. The branch must have a Git ref, an active database that nothing is changing and that records migration digests. It is not sent with `copy_live_data`.
+        copy_branch_data:
+          type: boolean
+          description: |
+            When true, the reset also copies the source branch's current rows into the branch, and replaces the rows the branch has. Taken only with `source_branch`. Only the site's owner may send it; an editor who may open the branch is refused with 403 `owner_only`. Show the person the source branch's `database.copy_branch_data_confirmation` before sending it. A copied row can be read by anyone who can publish to the branch, which includes everyone with Can edit on the site. Omit it, or send false, for a reset to the source's tables and none of its rows. A source over 100,000 rows or 256 MiB (by its cached usage) is refused with 422 `branch_data_too_large`.
     SiteBranchSchemaCheck:
       type: object
       description: The body of a schema check. `schema` is the folder's `db/schema.json`, which the check validates against the bundle's schema rules. Any other field is refused as an unknown field.
@@ -2357,7 +2395,23 @@ components:
         commit:
           type: string
           pattern: "^[0-9a-f]{40}$"
-          description: The source commit now live, which the parent repository's default branch is at or contains.
+          description: The source commit now live, which the parent repository's default branch is at or contains. For a promote into a branch, the commit now at the target's Git ref.
+        into_branch:
+          type: string
+          description: The slug of the branch the promote went into. Present only for a promote with `into_branch`; then `bundle_id`, `replaced_bundle_id` and `commit` are the target's, and live is untouched.
+        site_id:
+          type: string
+          format: uuid
+          description: The target branch's site id. Present only for a promote into a branch. It is the site the undo is sent to, `POST /sites/{site_id}/bundles/{replaced_bundle_id}/current` with `expected_current_bundle_id` set to `bundle_id`.
+        undo:
+          type:
+          - string
+          - 'null'
+          enum:
+          - possible
+          - refused
+          - null
+          description: What the target's undo of this promote will do. Present only for a promote into a branch. `possible` when it moves the target's version back and reverses its renames, required columns and unique rules, and `refused` when the person confirmed with `confirm_no_undo` a plan the rollback cannot reverse (it is refused `422` `schema_changed` with `details.reason` `step_not_reversible`). Null when nothing changed. It is the verdict of the plan this request ran, so a promote into a database that already holds the schema (sent again after an attempt that applied it and then stopped, or after a reset copied it) plans no steps and is held with `into_branch_undo_unconfirmed` until `confirm_no_undo` is sent, and then answers `refused`, because its undo has no step to reverse. The undo never moves the target's Git ref back.
       required:
       - bundle_id
       - replaced_bundle_id
@@ -3329,7 +3383,7 @@ components:
           - name
         label:
           type: string
-          description: The audience in words. A member share is the member's name, or "A member" when they have none; a downline share is "Downline of" the member who shared it; a segment share is "Customer in United States", "Customer", "Members in United States" or "All members".
+          description: The audience in words. A member share is the member's name, or "A member" when they have none; a downline share is the name of the member who shared it followed by "'s team", such as "Riley Kim's team", or "A member's team" when they have no name; a segment share is "Customer in United States", "Customer", "Members in United States" or "All members".
         permission:
           type: string
           enum:
@@ -5739,7 +5793,7 @@ paths:
         '404':
           "$ref": "#/components/responses/NotFound"
         '409':
-          description: 'The branch is the source of a branch that is not finished yet (`source_branch_in_use`): its files, tables or Git ref are still being copied from it. Wait for that branch to finish, or delete it first. Or the site changed since it was read, or another request is changing it: read it again and retry.'
+          description: 'The branch is the source of a branch that is not finished yet, or of a reset of another branch''s database that is owed and was requested within the last hour (`source_branch_in_use`): its files, tables, rows or Git ref are still being copied from it. Wait for that branch to finish, or delete it first. Or the site changed since it was read, or another request is changing it: read it again and retry.'
           content:
             application/json:
               schema:
@@ -6297,7 +6351,7 @@ paths:
                   member:
                   member_type:
                   country:
-                  label: Downline of Riley Kim
+                  label: Riley Kim's team
                   permission: copy
                   pinned: false
                   created_at: '2026-09-01T10:05:00.000000Z'
@@ -7381,7 +7435,7 @@ paths:
         '404':
           "$ref": "#/components/responses/BundleNotFound"
         '409':
-          description: The bundle can no longer be published and nothing changed. `details.error` is `superseded` (a newer start deleted it, or another publish of the site changed its database after this one planned its schema change or before it switched; the bundle stays uploading, so send the same publish again and it is planned anew), `schema_change_pending` (another upload's change to the site's database may have run and is not recorded yet; `details.pendingBundle` is that upload's id, and the message says to send it again to finish it, after which this publish can be sent again; nothing was applied and the bundle stays uploading), `copy_in_progress` (the copied bundle's background file transfer or the branch's database copy has not completed; it stays uploading and the same publish may be retried), `not_uploading` (it failed, or is published and no longer the site's current version, as after a rollback), `frame_label_taken` (another site took the frame label at the same moment; send the publish again), or `stale_draft` (an editor's draft whose access declaration, functions or schema, named in `details.path`, differ from the ones the site serves now, because the owner published since the editor started it; publishing it would undo that, so the editor uploads the draft again).
+          description: The bundle can no longer be published and nothing changed. `details.error` is `superseded` (a newer start deleted it, or another publish of the site changed its database after this one planned its schema change or before it switched; the bundle stays uploading, so send the same publish again and it is planned anew), `schema_change_pending` (another upload's change to the site's database may have run and is not recorded yet; `details.pendingBundle` is that upload's id, and the message says to send it again to finish it, after which this publish can be sent again; nothing was applied and the bundle stays uploading), `copy_in_progress` (the copied bundle's background file transfer or the branch's database copy has not completed; it stays uploading and the same publish may be retried), `not_uploading` (it failed, or is published and no longer the site's current version, as after a rollback), `frame_label_taken` (another site took the frame label at the same moment; send the publish again), `live_changed` (the site serves another version than the one this upload started on, because a promote, a rollback or another publish landed meanwhile; publishing it would undo that, so nothing was changed and the bundle is marked failed; `details.based_on` is the bundle the upload started on, or null when the site served none then and serves one now, and the next step is a new upload from what is live now. An editor's draft is not held to this), or `stale_draft` (an editor's draft whose access declaration, functions or schema, named in `details.path`, differ from the ones the site serves now, because the owner published since the editor started it; publishing it would undo that, so the editor uploads the draft again).
           content:
             application/json:
               schema:
@@ -8029,6 +8083,7 @@ paths:
                   shell_path: "/sites/rileys-shop-staging"
                   url: https://shop.example.com/sites/rileys-shop-staging
                   parent_changed: false
+                  git_ref: fluid/branches/0192f4e5-9c12-7d3e-8f4a-6b7c8d9e0f12
                   created_at: '2026-09-03T10:00:00.000000Z'
                   created_by:
                     type: member
@@ -8038,6 +8093,7 @@ paths:
                     reset: null
                     live_data_fallback: null
                     copy_live_data_confirmation: This copies live's current rows into this branch and replaces the rows it has. Anyone with Can edit on this site can open the branch and may be able to see the copied rows.
+                    copy_branch_data_confirmation: This copies the current rows of the branch you chose into this branch and replaces the rows it has. Rows that were copied into the chosen branch from live are copied too. Anyone with Can edit on this site can open the branch and may be able to see the copied rows.
                 staging_enabled: true
                 branch_limit: 10
                 meta:
@@ -8068,6 +8124,8 @@ paths:
         For a gateway-served V1 parent, prepares an independent copy of its current bundle. While branches are released to the company (the `SITE_BRANCHES` company flag), the branch is ready when the request answers. Before it responds, the branch's database is given the parent's tables and indexes (no rows, because a branch's rows are its own, written by using the branch), the files are copied and the branch is published, so the answer's `status` is `published`. Only a gateway failure or timeout in that request leaves the branch a private draft (`status` `draft`); the background sweep then copies what is left and publishes it through the normal bundle publisher, and reading the branch's status shows when it is published. A database schema change on the parent during copying can prevent publication of the captured bundle; the branch remains unserved and its failed bundle is visible through the bundle list. Editing a V1 branch uses its app files and bundle operations, rather than the older Liquid file operations.
 
         Start from another branch. With `source_branch` the branch starts from that branch's latest published version instead of from live (see the field). A branch that is not usable as a source is refused with its own `error`: `source_branch_deleted` (409, it was deleted while the request ran), `source_branch_not_ready` (409, it is a draft or has nothing published yet), `source_branch_unsourced` (422, its published version records no source commit; publish it from its source files), `source_branch_ref_pending` (409, its Git ref is not created yet), `source_branch_database_busy` (409, its database is being copied, reset, restored or changed; try again shortly), `source_branch_database_legacy` (422, its database was copied before migration digests were recorded; reset it with `next_step` `database-reset`, then try again), `source_branch_unsupported` (422, the site is not a gateway site; branch from live) and `source_branch_not_shared` (403, it was made before branches had a Git ref, so nothing can start from it for anyone; start from live, or make that branch again from live so it gets one). A branch made from a source that is behind live starts with `parent_changed` true, and promote is refused with `live_changed` until it is updated from live.
+
+        Copy the source's rows. `copy_branch_data: true` with `source_branch` asks for the source's current rows as well as its tables (see the field). It is the site's owner's request: any other member, an editor who makes the branch as the owner included, is refused with `403` `owner_only` before anything is made. These are asked before anything is made, and a refusal leaves no site, branch, bundle or database behind: `422` `no_source_database` (the source has no database to copy rows from), `422` `branch_data_too_large` (the source's cached usage is over 100,000 rows or 256 MiB; `error.details` holds `rows`, `bytes`, `max_rows`, `max_bytes` and `source_branch`) and `409` `branch_data_shared_with_editors` (the site is shared with people who can edit it, which the product may turn into a refusal). A branch made from a base branch has that branch's tables and no rows unless `copy_branch_data` is sent.
       operationId: member_site_branches_create
       tags:
       - site-branches
@@ -8078,12 +8136,21 @@ paths:
           application/json:
             schema:
               "$ref": "#/components/schemas/SiteBranchCreate"
-            example:
-              slug: qa-fix
-              source_branch: qa
+            examples:
+              from_a_branch:
+                summary: Start from a branch, with its tables and no rows
+                value:
+                  slug: qa-fix
+                  source_branch: qa
+              from_a_branch_with_its_rows:
+                summary: Start from a branch and copy its rows too
+                value:
+                  slug: qa-fix
+                  source_branch: qa
+                  copy_branch_data: true
       responses:
         '201':
-          description: The new private branch. A V1 branch is published when this answers (`status` `published`) unless a gateway failure or timeout interrupted the copy, in which case it is a draft that the background sweep finishes (`status` `draft`). A failed database provisioning attempt keeps the accepted draft for automatic retry; publication waits until its database is ready.
+          description: The new private branch. A V1 branch is published when this answers (`status` `published`) unless a gateway failure or timeout interrupted the copy, in which case it is a draft that the background sweep finishes (`status` `draft`). A failed database provisioning attempt keeps the accepted draft for automatic retry; publication waits until its database is ready. When `copy_branch_data` was sent and the branch is ready, `database.reset` has `kind` `branch_data` and the time of the request while the source's rows are copied; it is null for a branch that was made without the rows (see `copy_branch_data`).
           content:
             application/json:
               schema:
@@ -8100,6 +8167,7 @@ paths:
                   shell_path: "/sites/rileys-shop-staging"
                   url: https://shop.example.com/sites/rileys-shop-staging
                   parent_changed: false
+                  git_ref: fluid/branches/0192f4e5-9c12-7d3e-8f4a-6b7c8d9e0f12
                   created_at: '2026-09-03T10:00:00.000000Z'
                   created_by:
                     type: member
@@ -8109,13 +8177,14 @@ paths:
                     reset: null
                     live_data_fallback: null
                     copy_live_data_confirmation: This copies live's current rows into this branch and replaces the rows it has. Anyone with Can edit on this site can open the branch and may be able to see the copied rows.
+                    copy_branch_data_confirmation: This copies the current rows of the branch you chose into this branch and replaces the rows it has. Rows that were copied into the chosen branch from live are copied too. Anyone with Can edit on this site can open the branch and may be able to see the copied rows.
                 meta:
                   request_uuid: '0192f4c8-5b6c-7d74-a3e8-0f1a2b3c4d5e'
                   timestamp: '2026-09-30T15:08:21Z'
         '401':
           "$ref": "#/components/responses/Unauthorized"
         '403':
-          description: 'The valid member credential is read-only (a member JWT, or a portal JWT minted read-only), or belongs to a sandbox test company that cannot be reached now, because sandbox access is turned off for its live company or the live company was deleted. Also `source_branch_not_shared`: the branch to start from was made before branches had a Git ref. Start from live, or make that branch again from live so it gets one.'
+          description: 'The valid member credential is read-only (a member JWT, or a portal JWT minted read-only), or belongs to a sandbox test company that cannot be reached now, because sandbox access is turned off for its live company or the live company was deleted. Also `source_branch_not_shared`: the branch to start from was made before branches had a Git ref. Start from live, or make that branch again from live so it gets one. Also `owner_only`, for `copy_branch_data` sent by a member who does not own the site (an editor included): nothing is made, and the owner asks for the rows.'
           content:
             application/json:
               schema:
@@ -8123,13 +8192,13 @@ paths:
         '404':
           "$ref": "#/components/responses/NotFound"
         '409':
-          description: The site already holds as many branches as it may (`branch_limit`, with the limit in `error.details.limit`), or the slug is taken (`branch_exists`), or the site was being changed and the branch was not made. Delete a branch or choose another slug, or read the site again and retry. Also a branch to start from that is not ready, with `error.details.error` `source_branch_deleted`, `source_branch_not_ready`, `source_branch_ref_pending` or `source_branch_database_busy` (try again shortly, or choose another branch). While `SITE_BRANCHES` is off for the company, a second branch answers `branch_exists` with "The site already has a branch".
+          description: The site already holds as many branches as it may (`branch_limit`, with the limit in `error.details.limit`), or the slug is taken (`branch_exists`), or the site was being changed and the branch was not made. Delete a branch or choose another slug, or read the site again and retry. Also a branch to start from that is not ready, with `error.details.error` `source_branch_deleted`, `source_branch_not_ready`, `source_branch_ref_pending` or `source_branch_database_busy` (try again shortly, or choose another branch). Also `branch_data_shared_with_editors`, for `copy_branch_data` on a site shared with people who can edit it, which the product may turn into a refusal; nothing is made. While `SITE_BRANCHES` is off for the company, a second branch answers `branch_exists` with "The site already has a branch".
           content:
             application/json:
               schema:
                 "$ref": "#/components/schemas/ErrorEnvelope"
         '422':
-          description: The site is a draft, was taken down, or is a branch; the member already owns 25 sites, a branch included unless the company has `SITE_BRANCHES` on; the site holds a file that cannot be copied (such as a binary asset) or more pages than a site may; the slug is malformed or reserved; or the body holds an unknown field, which includes `source_branch` while `SITE_BRANCHES` is off. Also a branch to start from that cannot be used, with `error.details.error` `source_branch_unsourced`, `source_branch_database_legacy` (with `next_step` `database-reset`) or `source_branch_unsupported`; or a malformed `source_branch`.
+          description: The site is a draft, was taken down, or is a branch; the member already owns 25 sites, a branch included unless the company has `SITE_BRANCHES` on; the site holds a file that cannot be copied (such as a binary asset) or more pages than a site may; the slug is malformed or reserved; or the body holds an unknown field, which includes `source_branch` while `SITE_BRANCHES` is off. Also a branch to start from that cannot be used, with `error.details.error` `source_branch_unsourced`, `source_branch_database_legacy` (with `next_step` `database-reset`) or `source_branch_unsupported`; or a malformed `source_branch`. Also `copy_branch_data` that is not a boolean or is sent without `source_branch`, which includes while `SITE_BRANCHES` is off, and with `error.details.error` `no_source_database` (the source has no database) or `branch_data_too_large` (the source holds more than 100,000 rows or 256 MiB; `details` holds `rows`, `bytes`, `max_rows`, `max_bytes` and `source_branch`); nothing is made.
           content:
             application/json:
               schema:
@@ -8171,6 +8240,7 @@ paths:
                   shell_path: "/sites/rileys-shop-staging"
                   url: https://shop.example.com/sites/rileys-shop-staging
                   parent_changed: true
+                  git_ref: fluid/branches/0192f4e5-9c12-7d3e-8f4a-6b7c8d9e0f12
                   created_at: '2026-09-03T10:00:00.000000Z'
                   created_by:
                     type: member
@@ -8180,6 +8250,7 @@ paths:
                     reset: null
                     live_data_fallback: null
                     copy_live_data_confirmation: This copies live's current rows into this branch and replaces the rows it has. Anyone with Can edit on this site can open the branch and may be able to see the copied rows.
+                    copy_branch_data_confirmation: This copies the current rows of the branch you chose into this branch and replaces the rows it has. Rows that were copied into the chosen branch from live are copied too. Anyone with Can edit on this site can open the branch and may be able to see the copied rows.
                 meta:
                   request_uuid: '0192f4c8-5b6c-7d74-a3e8-0f1a2b3c4d5e'
                   timestamp: '2026-09-30T15:08:21Z'
@@ -8198,7 +8269,7 @@ paths:
           "$ref": "#/components/responses/NotFound"
     delete:
       summary: Delete a site's branch
-      description: Deletes the branch and its own site, with its pages, files and menus. The parent does not change. Deleting the parent, or the branch's site, deletes the branch too. A branch that another branch is being made from cannot be deleted until that branch is finished (`source_branch_in_use`, 409); deleting the parent is never refused for it. While `SITE_STAGING` or `SITE_BRANCHES` is on for the company, an editor of a member's site deletes its branches as the site's owner does; an editor of a company site cannot.
+      description: Deletes the branch and its own site, with its pages, files and menus. The parent does not change. Deleting the parent, or the branch's site, deletes the branch too. A branch that another branch is being made from, or that a reset of another branch's database is owed from (requested within the last hour), cannot be deleted until that branch is finished (`source_branch_in_use`, 409); deleting the parent is never refused for it. While `SITE_STAGING` or `SITE_BRANCHES` is on for the company, an editor of a member's site deletes its branches as the site's owner does; an editor of a company site cannot.
       operationId: member_site_branches_destroy
       tags:
       - site-branches
@@ -8213,7 +8284,7 @@ paths:
         '404':
           "$ref": "#/components/responses/NotFound"
         '409':
-          description: 'The branch is the source of a branch that is not finished yet (`source_branch_in_use`): its files, tables or Git ref are still being copied from it. Wait for that branch to finish, or delete it first. Or the site changed since it was read, or another request is changing it: read it again and retry.'
+          description: 'The branch is the source of a branch that is not finished yet, or of a reset of another branch''s database that is owed and was requested within the last hour (`source_branch_in_use`): its files, tables, rows or Git ref are still being copied from it. Wait for that branch to finish, or delete it first. Or the site changed since it was read, or another request is changing it: read it again and retry.'
           content:
             application/json:
               schema:
@@ -8320,6 +8391,10 @@ paths:
 
         Anyone who may edit the site's drafts promotes: its owner, and a member with an edit share, who on the branch has the owner's rights. When the branch's schema holds destructive migrations, the first promote is refused with `422` naming them; promote again with `confirm_migrations` once the person said yes.
 
+        Promote into another branch. Send `into_branch` to make the branch's published version the published version of another branch of the site instead, the way `git merge` run on the other branch brings this one in. Omitted or null promotes to live, as above. Live is not read or changed, and both branches need a Git ref. The branch's commit must contain the target's published commit and the head of the target's Git ref, both asked of GitHub; the target's ref is then fast-forwarded to the branch's commit (never forced, and Fluid makes no merge commit), and the branch's bundle is published to the target, held to every rule of a publish of it: its schema is planned from the target's own database and applied, and the target keeps its rows. Every check, the confirmation of destructive migrations and the confirmation below run before the target's ref moves, so a refusal leaves both branches, both databases and both refs as they were. When the target has changes the branch lacks (`409` `into_branch_changed`), update the branch from the target, publish it, and promote again. The person must be allowed to promote both branches. The answer is the target's `bundle_id`, `replaced_bundle_id` and `commit`, with `into_branch`, the target's `site_id` and `undo`.
+
+        Undo a promote into a branch with the target's own rollback: `POST /sites/{site_id}/bundles/{replaced_bundle_id}/current` on the answer's `site_id`, sending `expected_current_bundle_id` set to the answer's `bundle_id`. It moves the target's version back and, after `confirm_schema_rollback`, reverses the target's renames, required columns and unique rules, and it never moves the target's Git ref back, so the target's folder still holds the promoted source. No data dropped or retyped on a branch's database is saved, so an undo of a promote that dropped or retyped a column, added a required column or changed a column's type twice is refused `422` `schema_changed` (`details.reason` `step_not_reversible`, and `details.step`), and the version and the database do not move; publish a fix as a new version instead. Such a promote is held before the target's ref moves, with `422` `into_branch_undo_unconfirmed` and the steps in `details.irreversible`, until the request sends `confirm_no_undo` as `true`; its answer then has `undo` `refused`.
+
         Bearer only: a request on the cookie mount is refused with `403`. It answers `404` unless staging and the sites gateway are released to the member's company, and for a site or branch the member may not promote.
       operationId: member_site_branches_promotions_create
       tags:
@@ -8354,13 +8429,13 @@ paths:
         '401':
           "$ref": "#/components/responses/Unauthorized"
         '403':
-          description: The valid member credential is read-only (a member JWT, or a portal JWT minted read-only); the credential belongs to a sandbox test company that cannot be reached now; or the request is on the cookie mount, which never promotes a branch, with or without the `X-Fluid-Member-Site` header.
+          description: The valid member credential is read-only (a member JWT, or a portal JWT minted read-only); the credential belongs to a sandbox test company that cannot be reached now; or the request is on the cookie mount, which never promotes a branch, with or without the `X-Fluid-Member-Site` header. A promote into a branch is also refused with `403` and `details.error` `into_branch_not_shared` (`details.branch` is its slug) when the branch or the target was made before branches had a Git ref; make that branch again from live so it gets one.
           content:
             application/json:
               schema:
                 "$ref": "#/components/schemas/ErrorEnvelope"
         '404':
-          description: No site of the member's company has this id or no branch this slug, the member may not promote the branch, or staging or the sites gateway is not released to the member's company.
+          description: No site of the member's company has this id or no branch this slug, the member may not promote the branch, or staging or the sites gateway is not released to the member's company. With `into_branch`, also no branch of the site has that slug, or the member may not promote the target.
           content:
             application/json:
               schema:
@@ -8381,6 +8456,15 @@ paths:
             - `migration_edited`: `details.migration_ids` were run on the live site before their steps were recorded, and the branch changed them, or the live site no longer lists them. Only while branches are released. Nothing moved. Put the steps back as live has them, or take the migration out of the schema, and add any change as a migration with a new id.
             - `branch_database_legacy`: the branch's database was copied before migration digests were recorded. Only while branches are released. Nothing moved. Reset it from live (`POST /sites/{site_id}/branches/{slug}/database-reset`; it answers `202` and the copy finishes in the background), publish the branch, and promote again.
             - `database_busy`: a database of the site is being changed or restored. Only while branches are released. Nothing moved. Try again later.
+
+            A promote with `into_branch` is refused with these instead of `live_unsourced`, `live_changed` and `source_changed`, because live is not read. Each is `409` and nothing moved, unless it is `promote_incomplete`:
+
+            - `into_branch_not_ready`: the target is a draft, has nothing published, its Git ref or files or database are still being made, or its Git ref is not on GitHub. Wait for it to finish, or publish it.
+            - `into_branch_unsourced`: the target's published version records no source commit GitHub knows. Publish the target from its source files.
+            - `into_branch_changed`: the branch's commit does not contain the target's published commit (`details.reason` `published`) or the head of its Git ref (`details.reason` `ref`), or its ref moved while the promote ran. Update the branch from the target, publish it, and promote again.
+            - `into_branch_deleted`: the target was deleted before its ref moved. Choose another branch.
+            - `database_busy` also says which database (`details.database`, `branch` or `target`), including for a promote whose branch has no schema while an older upload on the target has a database change waiting to be switched to (its description names that bundle; send it again to finish it, then promote again), and `schema_conflict` names `target` in `details.database` when the schema does not plan on the target's database.
+            - `promote_incomplete`: the target's ref is at the branch's commit but its publish did not finish (`details.cause`, such as `into_branch_changed` for a publish that landed on the target meanwhile, or for an older upload of the target whose database change began meanwhile (its description names the bundle to send again), `into_branch_deleted`, or `destructive_change_unconfirmed` for a plan that changed since it was confirmed). The target's published version is unchanged; send the same promote again. If that attempt applied the target's schema before it stopped, the resend is held with `into_branch_undo_unconfirmed` until `confirm_no_undo` is sent, because its undo has no step to reverse, and while that apply is not recorded yet it answers `database_busy` until the publish that holds it finishes.
           content:
             application/json:
               schema:
@@ -8395,7 +8479,7 @@ paths:
                   request_uuid: '0192f4c8-5b6c-7d74-a3e8-0f1a2b3c4d5e'
                   timestamp: '2026-11-13T10:00:00Z'
         '422':
-          description: The body breaks the contract, or the branch's schema holds destructive migrations nobody confirmed (`details.error` is `destructive_change_unconfirmed`, `details.unconfirmed` their ids and `details.bundle_id` the branch's bundle). The default branch may already be at the branch's commit; live is unchanged. Show the person what would be lost and, if they say yes, promote again with `confirm_migrations` and `bundle_id`.
+          description: The body breaks the contract, or the branch's schema holds destructive migrations nobody confirmed (`details.error` is `destructive_change_unconfirmed`, `details.unconfirmed` their ids and `details.bundle_id` the branch's bundle). The default branch may already be at the branch's commit; live is unchanged. Show the person what would be lost and, if they say yes, promote again with `confirm_migrations` and `bundle_id`. For a promote into a branch nothing has moved, and the refusals are also `into_branch_is_source` (the target is the branch itself), `into_branch_unsupported` (the site is not published through the sites gateway; promote to live) and `into_branch_undo_unconfirmed` (the plan has steps an undo of this promote would refuse, listed in `details.irreversible` as `step` (null when the schema was already applied) and `reason`, because no data dropped or retyped on a branch's database is saved; show them to the person and, if they say yes, promote again with `confirm_no_undo` set to `true`), and `into_branch`, `confirm_no_undo` and the live confirmations are refused as unknown or misplaced fields while branches are not released.
           content:
             application/json:
               schema:
@@ -8461,6 +8545,7 @@ paths:
                   shell_path: "/sites/rileys-shop-staging"
                   url: https://shop.example.com/sites/rileys-shop-staging
                   parent_changed: false
+                  git_ref: fluid/branches/0192f4e5-9c12-7d3e-8f4a-6b7c8d9e0f12
                   created_at: '2026-09-03T10:00:00.000000Z'
                   created_by:
                     type: member
@@ -8470,6 +8555,7 @@ paths:
                     reset: null
                     live_data_fallback: null
                     copy_live_data_confirmation: This copies live's current rows into this branch and replaces the rows it has. Anyone with Can edit on this site can open the branch and may be able to see the copied rows.
+                    copy_branch_data_confirmation: This copies the current rows of the branch you chose into this branch and replaces the rows it has. Rows that were copied into the chosen branch from live are copied too. Anyone with Can edit on this site can open the branch and may be able to see the copied rows.
                 meta:
                   request_uuid: '0192f4c8-5b6c-7d74-a3e8-0f1a2b3c4d5e'
                   timestamp: '2026-11-13T10:00:00Z'
@@ -8519,17 +8605,19 @@ paths:
     - "$ref": "#/components/parameters/SiteIdPath"
     - "$ref": "#/components/parameters/BranchSlug"
     post:
-      summary: Give a site's branch a fresh copy of the live database
+      summary: Give a site's branch a fresh copy of the live database, or of another branch's
       description: |
         Replaces the branch's database with a fresh copy of the live site's, made as a new branch's is. It has the live site's tables and indexes and no rows, the live site's applied migrations and the digests of those the live site applied itself. The branch's own rows are lost, which is the point, because a branch's rows are test data. The body is empty, or holds `copy_live_data: true` to copy live's current rows too. The answer is the branch.
 
         With `copy_live_data: true` the sweep copies live's rows into the branch after its tables, so the branch holds a copy of live's data as it is when the copy runs. A copy is limited to a live database of 100,000 rows and 256 MiB, by its cached usage, so that it finishes well inside the ten minutes the gateway allows it, and the sweep starts one at a time. A copy that fails once is tried again by the next run, and one that overruns, fails twice or meets a live database that has since grown past the limit ends as a reset to live's tables only: the branch's `database.live_data_fallback` says why. A copied row can be read by anyone who can publish a schema or a function to the branch, which includes everyone with Can edit on the site; show `database.copy_live_data_confirmation` and have the person confirm it before sending the request.
 
+        With `source_branch` the tables are copied from that branch of the site instead of from live, so a branch made from a base branch can take that base's schema again without being made anew. The source must have a Git ref (a branch made before branches had one is refused with `403` `source_branch_not_shared`, because the branch would be open to people who could not read the source), and an active database that nothing is changing (`409` `source_branch_database_busy`) and that records migration digests (`422` `source_branch_database_legacy`, with `next_step` `database-reset`); a branch cannot be its own source (`422` `source_branch_is_target`), and a source with no database is `422` `no_source_database`. A branch made from a base branch starts with that branch's tables and no rows; add `copy_branch_data: true` to copy the source's current rows too, which replaces the rows the branch has. A copy of rows is the same request as live's: limited to a source of 100,000 rows and 256 MiB by its cached usage (`422` `branch_data_too_large`), one at a time with the copies of live's rows, tried again once and then ended as a reset to the source's tables only (`database.live_data_fallback` says why). It is not a snapshot: the gateway copies page by page, so a row written to the source while it runs may or may not be in the branch. Rows copied into the source from live are copied too. Show the source branch's `database.copy_branch_data_confirmation` and have the person confirm it before sending the request. The branch then holds the source's schema and applied migrations, and its next publish is planned from them: a bundle whose schema lacks a table or column the source has is refused unless a migration step names the drop. Merge the source branch's files into the branch (`git merge` of its ref), publish, or edit `db/schema.json`.
+
         Use it for a branch whose database was copied before migration digests were recorded. Such a database cannot tell which migrations it applied itself, and a reset gives it a fresh copy that can. A branch made after digests were recorded has no need of it.
 
-        The request only fences the branch's database, so nothing serves from it from then on, and answers `202`. The sites gateway can keep allowing queries to the old database for a short time, and a request it admitted can run for a few seconds after that, and what they serve is usage to be billed, so the background sweep finishes the reset after that time (65 seconds). It measures the usage the old database has not been billed for, destroys it, takes a new one from the gateway and copies the live tables into it. Until then publishing to the branch answers `copy_in_progress`. A request for a reset that is already in flight answers `202` again when it asks for the same mode, and `409` `reset_mode_conflict` when it asks for the other (with or without live's rows). One left unfinished for an hour is started again by the next request. The branch's `database.reset` shows a reset that is pending, with its `kind` and when it was requested.
+        The request only fences the branch's database, so nothing serves from it from then on, and answers `202`. The sites gateway can keep allowing queries to the old database for a short time, and a request it admitted can run for a few seconds after that, and what they serve is usage to be billed, so the background sweep finishes the reset after that time (65 seconds). It measures the usage the old database has not been billed for, destroys it, takes a new one from the gateway and copies the live tables into it. Until then publishing to the branch answers `copy_in_progress`. A request for a reset that is already in flight answers `202` again when it asks for the same mode and the same source, and `409` `reset_mode_conflict` when it asks for the other (with or without rows, or from another source). One left unfinished for an hour is started again by the next request. The branch's `database.reset` shows a reset that is pending, with its `kind` and when it was requested.
 
-        Anyone who may edit the branch's drafts may reset its database, but only the site's owner may send `copy_live_data`. Bearer only, a request on the cookie mount is refused with `403`. It answers `404` until sites and branches (the `SITE_BRANCHES` company flag) are released to the member's company, and for a site or branch the member may not edit. Staging need not be released.
+        Anyone who may edit the branch's drafts may reset its database, but only the site's owner may send `copy_live_data` or `copy_branch_data`. Bearer only, a request on the cookie mount is refused with `403`. It answers `404` until sites and branches (the `SITE_BRANCHES` company flag) are released to the member's company, and for a site or branch the member may not edit. Staging need not be released.
       operationId: member_site_branches_database_resets_create
       tags:
       - site-branches
@@ -8541,7 +8629,8 @@ paths:
             schema:
               "$ref": "#/components/schemas/SiteBranchDatabaseReset"
             example:
-              copy_live_data: true
+              source_branch: qa
+              copy_branch_data: true
       responses:
         '202':
           description: The branch's database is fenced and its reset is in flight, or was already. The branch is in the body.
@@ -8561,6 +8650,7 @@ paths:
                   shell_path: "/sites/rileys-shop-staging"
                   url: https://shop.example.com/sites/rileys-shop-staging
                   parent_changed: false
+                  git_ref: fluid/branches/0192f4e5-9c12-7d3e-8f4a-6b7c8d9e0f12
                   created_at: '2026-09-03T10:00:00.000000Z'
                   created_by:
                     type: member
@@ -8572,25 +8662,26 @@ paths:
                       requested_at: '2026-11-13T10:00:00.000000Z'
                     live_data_fallback: null
                     copy_live_data_confirmation: This copies live's current rows into this branch and replaces the rows it has. Anyone with Can edit on this site can open the branch and may be able to see the copied rows.
+                    copy_branch_data_confirmation: This copies the current rows of the branch you chose into this branch and replaces the rows it has. Rows that were copied into the chosen branch from live are copied too. Anyone with Can edit on this site can open the branch and may be able to see the copied rows.
                 meta:
                   request_uuid: '0192f4c8-5b6c-7d74-a3e8-0f1a2b3c4d5e'
                   timestamp: '2026-11-13T10:00:00Z'
         '401':
           "$ref": "#/components/responses/Unauthorized"
         '403':
-          description: The valid member credential is read-only (a member JWT, or a portal JWT minted read-only), the credential belongs to a sandbox test company that cannot be reached now, or the request is on the cookie mount, which never resets a branch's database, with or without the `X-Fluid-Member-Site` header. A request with `copy_live_data` set to true from a member who may edit the branch's drafts but is not the site's owner is refused with `details.error` `owner_only`, and nothing is changed.
+          description: The valid member credential is read-only (a member JWT, or a portal JWT minted read-only), the credential belongs to a sandbox test company that cannot be reached now, or the request is on the cookie mount, which never resets a branch's database, with or without the `X-Fluid-Member-Site` header. A request with `copy_live_data` or `copy_branch_data` set to true from a member who may edit the branch's drafts but is not the site's owner is refused with `details.error` `owner_only`, and nothing is changed. A `source_branch` made before branches had a Git ref is refused with `details.error` `source_branch_not_shared`.
           content:
             application/json:
               schema:
                 "$ref": "#/components/schemas/ErrorEnvelope"
         '404':
-          description: No site of the member's company has this id or no branch this slug, the member may not edit the branch's drafts, or sites or branches are not released to the member's company.
+          description: No site of the member's company has this id or no branch this slug, the member may not edit the branch's drafts, the site has no branch with the slug `source_branch` names or the member may not edit its drafts, or sites or branches are not released to the member's company.
           content:
             application/json:
               schema:
                 "$ref": "#/components/schemas/ErrorEnvelope"
         '409':
-          description: Nothing was changed. `details.error` is `database_busy` (the branch's database or the live site's is being changed or restored, or has a schema apply in flight, or the background sweep or an operator holds it, so try again later), or `reset_mode_conflict` (a reset in the other mode, with or without live's rows, is already in flight; wait for it to finish, which `database.reset` shows), or `live_data_shared_with_editors` (live's rows are not copied while the site is shared with people who can edit it; the product may turn this refusal on).
+          description: Nothing was changed. `details.error` is `database_busy` (the branch's database or the live site's is being changed or restored, or has a schema apply in flight, or the background sweep or an operator holds it, so try again later), or `reset_mode_conflict` (a reset in the other mode, with or without rows, or from another source, is already in flight; wait for it to finish, which `database.reset` shows), or `live_data_shared_with_editors` or `branch_data_shared_with_editors` (live's or a branch's rows are not copied while the site is shared with people who can edit it; the product may turn this refusal on), or `source_branch_database_busy` (the source branch's database is being copied, reset, restored or changed; try again shortly), or `source_branch_deleted` (the source branch was deleted while the request waited; choose another branch).
           content:
             application/json:
               schema:
@@ -8605,7 +8696,7 @@ paths:
                   request_uuid: '0192f4c8-5b6c-7d74-a3e8-0f1a2b3c4d5e'
                   timestamp: '2026-11-13T10:00:00Z'
         '422':
-          description: Nothing was changed. The body holds a field, or `copy_live_data` is not a boolean, or `details.error` is `no_database` (the branch has no database to reset), `no_source_database` (the live site has no database to copy), `database_generation_missing` (a database has no generation to fence the reset, so an operator must provision it again) or `live_data_too_large` (live's cached usage is over 100,000 rows or 256 MiB, so its rows are not copied; `details` holds `rows`, `bytes`, `max_rows` and `max_bytes`).
+          description: Nothing was changed. The body holds a field, or `copy_live_data` is not a boolean, or `details.error` is `no_database` (the branch has no database to reset), `no_source_database` (the live site has no database to copy), `database_generation_missing` (a database has no generation to fence the reset, so an operator must provision it again) or `live_data_too_large` (live's cached usage is over 100,000 rows or 256 MiB, so its rows are not copied; `details` holds `rows`, `bytes`, `max_rows` and `max_bytes`), or `branch_data_too_large` (the same for the source branch, with `source_branch` in `details` too), `source_branch_is_target` (the source is the branch itself), `source_branch_database_legacy` (the source's database was copied before migration digests were recorded; `details.next_step` is `database-reset`, so reset the source's database first), or `no_source_database` (the source branch has no database either). A `source_branch` that is not a branch slug, or is sent with `copy_live_data`, or a `copy_branch_data` that is not a boolean or is sent without `source_branch`, is refused too.
           content:
             application/json:
               schema:

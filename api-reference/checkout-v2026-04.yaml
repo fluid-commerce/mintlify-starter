@@ -2219,7 +2219,7 @@ components:
           format: date-time
         code:
           type: string
-          description: Machine code for the refusal, for example `payment_unconfirmed`, `subscription_plan_inactive` (a subscribed line or requested plan is no longer active), `next_bill_date_blackout` when a merchant caller (an admin credential) picks a bill date on a blackout day, or `early_order_confirmation_required` when a shopper's earlier date is not confirmed. A shopper is never refused for a blackout day. Their date is saved on the next open day and the success response carries the saved date.
+          description: Machine code for the refusal, for example `payment_unconfirmed`, `subscription_plan_inactive` (a subscribed line or requested plan is no longer active), `next_bill_date_blackout` when a merchant caller (an admin credential) picks a bill date on a blackout day, `early_order_confirmation_required` when a shopper's earlier date is not confirmed, or `late_order_confirmation_required` when an undone skip's billing time has passed and the request did not send `confirm_late_order` set to true. A shopper is never refused for a blackout day. Their date is saved on the next open day and the success response carries the saved date.
         blocked_date:
           type: string
           format: date
@@ -2253,6 +2253,11 @@ components:
           format: date
           description: Present with `early_order_confirmation_required`. The earlier date the request asked to save.
           example: '2026-11-30'
+        restored_bill_date:
+          type: string
+          format: date-time
+          description: Present with `late_order_confirmation_required`. The skipped renewal's billing time the undo restores; confirmed, its order is placed at the next billing run.
+          example: '2026-11-20T13:00:00Z'
         payment_uuid:
           type: string
           description: Present with `payment_unconfirmed`. The payment to look up before charging again.
@@ -2595,8 +2600,9 @@ components:
           type: boolean
     SubscriptionProfileWriteResponse:
       description: |
-        The autoship profile after a profile write, or `null` when skipping one
-        item leaves fewer than two members together.
+        The autoship profile after a profile write, or `null` when skipping or
+        removing one item leaves fewer than two members together, or when the
+        profile is cancelled.
       type: object
       additionalProperties: false
       required:
@@ -2895,6 +2901,52 @@ components:
           description: A signed token that binds every term above. It is valid for
             one hour, and only the add for the same customer accepts it.
           type: string
+    SubscriptionProfileShippingMethodChangePreviewResponse:
+      description: |
+        What an autoship profile's next renewal would charge with another
+        shipping method, and the confirmation the change takes back.
+      type: object
+      additionalProperties: false
+      required:
+      - preview
+      - meta
+      properties:
+        preview:
+          type: object
+          additionalProperties: false
+          required:
+          - shipping_method
+          - estimate
+          - confirmation
+          properties:
+            shipping_method:
+              description: The method the renewal would ship with, as `shipping-methods` lists it.
+              type: object
+              additionalProperties: false
+              required:
+              - id
+              - title
+              - price
+              - delivery_time_estimate
+              properties:
+                id:
+                  type: string
+                title:
+                  type: string
+                price:
+                  description: The price quoted now for the whole profile, as a number.
+                  type: number
+                delivery_time_estimate:
+                  anyOf:
+                  - type: string
+                  - type: 'null'
+            estimate:
+              "$ref": "#/components/schemas/SubscriptionProfileRenewalEstimate"
+            confirmation:
+              description: Send it to `change-shipping-method` as `confirmation`. It binds the method and every term the quote read, so the change refuses with `quote_changed` when any of them changed in between. It expires after an hour.
+              type: string
+        meta:
+          "$ref": "#/components/schemas/Meta"
     SubscriptionProfileItemPreviewResponse:
       description: What joining an autoship profile would change for an item.
       type: object
@@ -2943,6 +2995,7 @@ components:
       - image_url
       - catalog_price
       - currency_code
+      - needs_picks
       properties:
         variant_id:
           type: integer
@@ -2976,6 +3029,12 @@ components:
         currency_code:
           description: ISO 4217 code of `catalog_price`.
           type: string
+        needs_picks:
+          description: |
+            True for a bundle whose contents the customer picks. Send its picks
+            as `bundled_items` with the preview and the add; read its groups from
+            the product.
+          type: boolean
     SubscriptionProfileEligibleItemsResponse:
       description: One page of the variants a customer may add to an autoship profile.
       type: object
@@ -3043,6 +3102,474 @@ components:
                     type: integer
                   total_pages:
                     type: integer
+    SubscriptionProfileBundleResponse:
+      description: A bundle a customer may add to an autoship profile once they
+        pick its items, with the groups its picker shows.
+      type: object
+      additionalProperties: false
+      required:
+      - bundle
+      - meta
+      properties:
+        bundle:
+          "$ref": "#/components/schemas/SubscriptionProfileBundle"
+        meta:
+          "$ref": "#/components/schemas/SubscriptionProfileBundleMeta"
+    SubscriptionProfileBundleMeta:
+      type: object
+      additionalProperties: false
+      required:
+      - request_id
+      - timestamp
+      properties:
+        request_id:
+          type:
+          - string
+          - 'null'
+        timestamp:
+          type: string
+          format: date-time
+    SubscriptionProfileBundle:
+      description: The bundle's groups and bundle config, in the shape the Portal
+        product detail gives them (its `product_bundle_groups` and
+        `bundle_config`), resolved to the profile's country and the customer's
+        pricing tier. Hidden groups and impossible exclusive branches are left
+        out.
+      type: object
+      additionalProperties: false
+      required:
+      - product_id
+      - title
+      - bundle_config
+      - product_bundle_groups
+      properties:
+        product_id:
+          type: integer
+        title:
+          type:
+          - string
+          - 'null'
+        product_bundle_groups:
+          type: array
+          items:
+            "$ref": "#/components/schemas/CheckoutProfileBundleGroup"
+        bundle_config:
+          type:
+          - object
+          - 'null'
+          description: Bundle-level flags the configurator reads. Only present
+            in detail (show) responses. Null for non-bundle products.
+          required:
+          - mutually_exclusive_groups
+          - is_enrollment
+          - include_parent_in_orders
+          - calculate_volume_from_items
+          - track_inventory_on_bundle_items
+          properties:
+            mutually_exclusive_groups:
+              type: array
+              description: Exclusive pairs of group sort_order values. Each
+                pair is either a bare two-value array (legacy form) or an
+                object with those ids plus an optional default branch.
+              items:
+                oneOf:
+                - type: array
+                  description: Legacy form — exactly two mutually exclusive group sort_order values.
+                  items:
+                    type: integer
+                - type: object
+                  description: Exclusive pair plus an optional pre-selected default branch.
+                  properties:
+                    ids:
+                      type: array
+                      items:
+                        type: integer
+                    default:
+                      type:
+                      - integer
+                      - 'null'
+                      description: Group sort_order pre-selected by default, or null.
+            is_enrollment:
+              type: boolean
+              description: Whether the bundle is an enrollment bundle.
+            include_parent_in_orders:
+              type: boolean
+              description: Whether the parent bundle product is recorded on the
+                order alongside its items.
+            calculate_volume_from_items:
+              type: boolean
+              description: Whether the bundle's volume is summed from its items
+                rather than set at the bundle level.
+            track_inventory_on_bundle_items:
+              type: boolean
+              description: Whether inventory is tracked on the individual bundle
+                items rather than the parent bundle.
+    CheckoutProfileBundlePlanPrice:
+      type: object
+      description: A recurring price for one subscription plan, as an unrounded decimal string.
+      required: [subscription_plan_id, price]
+      properties:
+        subscription_plan_id:
+          type: integer
+        price:
+          type: string
+          format: decimal
+          examples:
+          - '13.5'
+    CheckoutProfileBundleGroup:
+      type: object
+      description: One group within a bundle detail response, including both
+        static/included groups and customizable groups. Pricing and earned
+        volume are resolved to the shopper's tier (wholesale/retail) and
+        country. No group CV/QV threshold-rule data is exposed — the portal
+        MVP does not support native threshold rules.
+      required:
+      - id
+      - title
+      - description
+      - group_type
+      - selection_type
+      - min_selections
+      - max_selections
+      - sort_order
+      - allow_subscriptions
+      - force_subscriptions
+      - images
+      - available
+      - price
+      - subscription_price
+      - cv
+      - qv
+      - bundle_group_items
+      properties:
+        id:
+          type: integer
+        title:
+          type:
+          - string
+          - 'null'
+        description:
+          type:
+          - string
+          - 'null'
+        group_type:
+          type: string
+          description: 'One of: included (always in the bundle) or customizable
+            (the shopper picks items).'
+          examples:
+          - included
+          - customizable
+        selection_type:
+          type:
+          - string
+          - 'null'
+          description: 'Selection rule for a customizable group: exact, min_only,
+            max_only, or min_and_max. Null for an included group.'
+        min_selections:
+          type:
+          - integer
+          - 'null'
+        max_selections:
+          type:
+          - integer
+          - 'null'
+        sort_order:
+          type: integer
+        allow_subscriptions:
+          type: boolean
+        force_subscriptions:
+          type: boolean
+        images:
+          type: array
+          description: Group images with locale-aware URLs resolved to the
+            shopper's locale.
+          items:
+            type: object
+            properties:
+              url:
+                type:
+                - string
+                - 'null'
+                format: uri
+              alt:
+                type:
+                - string
+                - 'null'
+        available:
+          type: boolean
+          description: Whether this group may be selected for the shopper's
+            country. Under bundle-level pricing, an enabled, priced bundle
+            country entry decides and the group's own country_pricing is not
+            consulted, unless the bundle sums its CV/QV from its groups, when
+            every group's country_pricing gates it too. Otherwise group-level country_pricing is authoritative;
+            missing or disabled country entries make the group unavailable
+            rather than implicitly selectable with null pricing.
+        price:
+          type:
+          - string
+          - 'null'
+          format: decimal
+          description: |
+            Group-level price resolved to the shopper's tier and country, as a
+            decimal string. Wholesale is a strict cart-parity read:
+            missing/non-positive wholesale country pricing resolves to 0.0
+            rather than falling back to retail. For dynamic groups, a configured
+            min_price is a floor/from-price, not the exact selected total. Null
+            when the group carries no group-level display price, and null under
+            bundle-level pricing because product-level price_range is
+            authoritative.
+          examples:
+          - '49.99'
+        subscription_price:
+          type:
+          - string
+          - 'null'
+          format: decimal
+          description: Group-level subscription price resolved to the shopper's
+            tier and country, as a decimal string. Wholesale is strict and does
+            not fall back to retail. Null when the tier/country has no positive
+            subscription price, and null under bundle-level pricing because
+            product-level subscription_price_range is authoritative.
+        bundle_plan_prices:
+          type: array
+          description: >-
+            Present only while recurring bundle pricing is enabled for the company, where it replaces subscription_price (null). This group's unrounded recurring share of the bundle price per offered subscription plan; empty when the group has no share.
+          items:
+            $ref: '#/components/schemas/CheckoutProfileBundlePlanPrice'
+        bundle_plan_fallback_prices:
+          type: array
+          description: >-
+            Present only on dynamic groups while recurring bundle pricing is enabled for the company. The group's own fallback row price per offered subscription plan, unrounded and with the plan discount applied, which checkout charges for the group when at least one item is picked and the picked one-time sum is zero or less. Zero at Wholesale.
+          items:
+            $ref: '#/components/schemas/CheckoutProfileBundlePlanPrice'
+        cv:
+          type: [string, 'null']
+          format: decimal
+          description: Earned commission volume resolved to the shopper's tier
+            and country. Null for customer members. Null under bundle-level
+            pricing because product-level CV is authoritative; otherwise
+            cart-parity pricing resolves missing group country values to 0.
+        qv:
+          type: [string, 'null']
+          format: decimal
+          description: Earned qualifying volume resolved to the shopper's tier
+            and country. Null under bundle-level pricing because product-level
+            QV is authoritative; otherwise same gating and zero-coercion as cv.
+        bundle_group_items:
+          type: array
+          items:
+            "$ref": "#/components/schemas/CheckoutProfileBundleGroupItem"
+    CheckoutProfileBundleGroupItem:
+      type: object
+      description: A selectable item within a bundle group. Carries the
+        selection-construction metadata the configurator needs, tier- and
+        country-resolved. Per-item CV/QV are omitted (volume is a bundle/group
+        concern); per-item price, subscription_price, subscription_plans, and
+        subscription_plan_id are exposed so the configurator can render a
+        per-item "Subscribe & save" row.
+      required:
+      - id
+      - variant_id
+      - title
+      - image_url
+      - variant_title
+      - variant_image_url
+      - is_default
+      - quantity
+      - max_quantity
+      - sort_order
+      - allow_subscription
+      - force_subscription
+      - has_subscription_plans
+      - subscription_plan_id
+      - subscription_plans
+      - price
+      - subscription_price
+      - available
+      properties:
+        id:
+          type: integer
+        variant_id:
+          type: integer
+        title:
+          type:
+          - string
+          - 'null'
+          description: The bundled product's title, used as the option label.
+        image_url:
+          type:
+          - string
+          - 'null'
+          description: The admin-curated per-item image, or null when unset.
+            Does not fall back to the product image, to keep the response
+            N+1-safe.
+        variant_title:
+          type:
+          - string
+          - 'null'
+          description: The bundled variant's own display-ready name (e.g.
+            "Coca-Cola — Small"), shown alongside the product `title` so the
+            configurator can distinguish variants of the same product. Resolves
+            the admin's display-name override, falling back to the
+            variant's stored title.
+        variant_image_url:
+          type:
+          - string
+          - 'null'
+          description: The bundled variant's image, falling back to the product
+            image when the variant has none, or null when neither has an image.
+            Distinct from `image_url`, which stays admin-curated only.
+        is_default:
+          type: boolean
+          description: Whether this item is pre-selected when the group renders.
+        quantity:
+          type: integer
+          description: Default quantity selected for this item.
+        max_quantity:
+          type:
+          - integer
+          - 'null'
+          description: Per-item maximum selectable quantity, or null when
+            uncapped.
+        sort_order:
+          type: integer
+        allow_subscription:
+          type: boolean
+        force_subscription:
+          type: boolean
+        has_subscription_plans:
+          type: boolean
+          description: Whether the bundled product offers any subscription plan.
+        subscription_plan_id:
+          type:
+          - integer
+          - 'null'
+          description: The item's admin-configured default subscription plan,
+            or null when unset or not selectable. Only ever an id present in
+            subscription_plans (an active plan of the item's own product), so
+            the picker can seed it safely; a deactivated, foreign, or malformed
+            configured id is null. Mirrors the subscription_plan_id the
+            storefront sends per bundled item at checkout.
+        subscription_plans:
+          type: array
+          description: Subscription plans offered by this item's own product
+            (not the bundle product), so the configurator can render the
+            per-item plan/cadence picker. Same shape as the product-level
+            subscription_plans. Empty array when the item's product offers
+            none. Ordered with the item's configured plan (subscription_plan_id)
+            first, else the item product's own default plan, then the product's
+            other plans in the order they were linked.
+          items:
+            type: object
+            properties:
+              id:
+                type: integer
+              name:
+                type: string
+              billing_interval:
+                type: integer
+              billing_interval_unit:
+                type: string
+                description: 'One of: day, week, month, year'
+              billing_frequency:
+                type: string
+                description: Human-readable billing frequency
+                examples:
+                - 1 month
+              trial_period:
+                type:
+                - integer
+                - 'null'
+              trial_period_unit:
+                type:
+                - string
+                - 'null'
+              savings_display_mode:
+                type: string
+                enum:
+                - percent
+                - amount
+                description: |
+                  Controls how subscription savings are presented to customers.
+              allow_max_billing_cycles:
+                type: boolean
+                description: Whether the plan enforces a maximum number of successful billing cycles.
+              max_billing_cycles:
+                type:
+                - integer
+                - 'null'
+                minimum: 1
+                description: Maximum successful billing cycles when enabled; null when the limit is disabled.
+              price_adjustment_type:
+                type:
+                - string
+                - 'null'
+                enum:
+                - percentage
+                - fixed_amount
+                - null
+                description: |
+                  How the plan prices a subscription. percentage: discount
+                  price by price_adjustment_amount percent. fixed_amount: use
+                  the item's subscription_price for display. Null for legacy
+                  plans with no type stored; treat null as fixed_amount.
+              price_adjustment_amount:
+                type:
+                - string
+                - 'null'
+                format: decimal
+                description: The percentage (when price_adjustment_type is
+                  percentage) or fixed amount, as a decimal string.
+                examples:
+                - '10.0'
+        price:
+          type:
+          - string
+          - 'null'
+          format: decimal
+          description: |
+            This item's one-off price resolved to the shopper's tier and
+            country, as a decimal string, matching what the cart charges: a
+            positive config override wins, else the variant's country price.
+            Wholesale is a strict read (0.0 when unset, no retail fallback).
+            Shown as the compare-at price beside subscription_price. Null when
+            the company prices from its catalog and the catalog has no price
+            for the variant in this country.
+          examples:
+          - '24.00'
+        subscription_price:
+          type:
+          - string
+          - 'null'
+          format: decimal
+          description: |
+            Display-only per-item subscription price for the shopper's tier and
+            country, or null when the item has no positive subscription price.
+            Unlike `price` (which is cart-charge parity), this mirrors the
+            storefront's per-item display and is NOT what checkout charges — the
+            subscription is charged via the plan applied server-side (a
+            percentage plan discounts `price`; a fixed/group plan uses server
+            pricing). Treat it as a preview and still send plan ids to the cart.
+            Retail prefers the config country subscription map, then the variant
+            country's subscription price; wholesale reads the wholesale
+            subscription price strictly.
+          examples:
+          - '20.40'
+        bundle_plan_prices:
+          type: array
+          description: >-
+            Present only while recurring bundle pricing is enabled for the company, where it replaces subscription_price (null). This item's unrounded recurring share of the bundle price per offered subscription plan; empty when the item has no share.
+          items:
+            $ref: '#/components/schemas/CheckoutProfileBundlePlanPrice'
+        available:
+          type: boolean
+          description: Whether this serialized item may be selected for the
+            shopper's country. Items whose bundled variant/product is missing
+            or discarded are filtered out before serialization. For retained
+            items, this is false when the explicit available_country_codes
+            exclude the shopper country, when the bundled variant or product is
+            inactive, or when no active VariantCountry exists for the shopper
+            country. Does not encode inventory / stock.
     SubscriptionProfileErrorResponse:
       description: |
         A refused profile write. Nothing was written. `meta.code` names the
@@ -3087,11 +3614,17 @@ components:
               type: string
               format: date
               description: Present with `early_order_confirmation_required`. The earlier date the request asked to save.
+            restored_bill_date:
+              type: string
+              format: date-time
+              description: Present with `late_order_confirmation_required`. The skipped renewal's billing time the undo restores; confirmed, its order is placed at the next billing run.
             code:
               description: |
                 Why the write was refused. `early_order_confirmation_required`: the
                 date is earlier than a member's schedule and the request did not
-                send `confirm_early_order: true`. `profile_changed` (409): the tokens no
+                send `confirm_early_order: true`. `late_order_confirmation_required`:
+                the skipped renewal's billing time has passed and the undo did not send
+                `confirm_late_order: true`. `profile_changed` (409): the tokens no
                 longer name one profile; `errors.subscription_tokens` lists the
                 profile's current members. `profile_would_change`: the change
                 would split the profile. `plan_not_offered`: an item's product
@@ -3372,6 +3905,8 @@ components:
             - max_quantity
             - renewal_bundle
             - profile
+            - can_add_item
+            - can_cancel_profile
             - cancel_flow
             properties:
               points_enabled:
@@ -3388,6 +3923,10 @@ components:
                 anyOf:
                 - "$ref": "#/components/schemas/SubscriptionProfile"
                 - type: 'null'
+              can_add_item:
+                type: boolean
+              can_cancel_profile:
+                type: boolean
               cancel_flow:
                 "$ref": "#/components/schemas/SubscriptionCancelFlow"
               backup_cards_available:
@@ -5024,6 +5563,83 @@ components:
       properties:
         reason_code: { type: string, description: One of the reason codes the session lists. }
         reason_text: { type: [string, 'null'], maxLength: 500, description: Free text, only with reason_code other. }
+    ProfileCancellationSessionStartRequest:
+      description: The autoship profile a cancel flow session runs on.
+      type: object
+      additionalProperties: false
+      required:
+      - subscription_tokens
+      properties:
+        subscription_tokens:
+          description: The member tokens of the profile, as the client last read them. The session is bound to exactly these.
+          type: array
+          minItems: 2
+          items:
+            type: string
+    ProfileCancellationReasonRequest:
+      description: The profile and the member's reason.
+      type: object
+      additionalProperties: false
+      required:
+      - subscription_tokens
+      - reason_code
+      properties:
+        subscription_tokens:
+          description: The member tokens of the profile, as the client last read them. The session is bound to exactly these.
+          type: array
+          minItems: 2
+          items:
+            type: string
+        reason_code:
+          type: string
+          description: One of the reason codes the session lists.
+        reason_text:
+          type:
+          - string
+          - 'null'
+          maxLength: 500
+          description: Free text, only with reason_code other.
+    ProfileCancellationOfferAcceptRequest:
+      description: The profile and the offer to accept. Swap and free_gift are never offered on a profile, so no variant is sent.
+      type: object
+      additionalProperties: false
+      required:
+      - subscription_tokens
+      - offer_id
+      properties:
+        subscription_tokens:
+          description: The member tokens of the profile, as the client last read them. The session is bound to exactly these.
+          type: array
+          minItems: 2
+          items:
+            type: string
+        offer_id:
+          type: string
+          description: The offer_id the session issued.
+    ProfileCancellationSessionCancelRequest:
+      description: The profile and an optional reason picked without asking for offers. Recorded with no offers, in place of any reason the session has. Both reason fields are optional.
+      type: object
+      additionalProperties: false
+      required:
+      - subscription_tokens
+      properties:
+        subscription_tokens:
+          description: The member tokens of the profile, as the client last read them. The session is bound to exactly these.
+          type: array
+          minItems: 2
+          items:
+            type: string
+        reason_code:
+          type:
+          - string
+          - 'null'
+          description: One of the reason codes the session lists.
+        reason_text:
+          type:
+          - string
+          - 'null'
+          maxLength: 500
+          description: Free text, only with reason_code other.
     CancellationSessionCancelRequest:
       type: object
       additionalProperties: false
@@ -5566,6 +6182,30 @@ components:
               anyOf:
               - "$ref": "#/components/schemas/SubscriptionProfile"
               - type: 'null'
+            can_add_item:
+              description: |
+                Whether the customer may add an item to this subscription on its
+                own, through `POST /subscription-profiles/items` with its one
+                token: an active, physical subscription in no profile that renews
+                alone. The add starts an autoship profile of the two. Show-only;
+                the show response requires it via SubscriptionShowResponse.
+
+                False for a profile member, which adds through its profile, and
+                while Subscription Pro does not offer autoship profiles to the
+                company.
+              type: boolean
+            can_cancel_profile:
+              description: |
+                Whether the customer may cancel this subscription's whole autoship
+                profile, through `POST /subscription-profiles/cancel` with the
+                profile's member tokens. Show-only; the show response requires it
+                via SubscriptionShowResponse.
+
+                True for a profile member. False for a subscription in no profile,
+                and while Subscription Pro does not offer autoship profiles to the
+                company. A server that does not take the cancel sends no value, so
+                a client offers the cancel only on an explicit `true`.
+              type: boolean
             tenure:
               description: |
                 Which loyalty tier prices the next order and how far the next
@@ -8398,22 +9038,6 @@ components:
                   type: [string, 'null']
                   description: The resolved tax-line label (e.g. "VAT"), or null.
             payment_status:
-              type:
-              - string
-              - 'null'
-            delivery_status:
-              type:
-              - string
-              - 'null'
-            delivery_method:
-              type:
-              - string
-              - 'null'
-            channel:
-              type:
-              - string
-              - 'null'
-            tags:
               type:
               - string
               - 'null'
@@ -13996,6 +14620,9 @@ components:
         checkout_design_look_enabled:
           type: boolean
           description: Whether identity checkout is drawn from the design system's tokens; true only when checkout is identity-only for the company and the checkout-design-look release flag is on for it.
+        checkout_sms_sign_in_enabled:
+          type: boolean
+          description: Whether identity checkout texts a shopper a sign-in code; true only when checkout is identity-only for the company and the checkout-sms-sign-in release flag is on for it.
         sms_terms_url:
           type: [string, 'null']
           format: uri
@@ -30572,9 +31199,9 @@ paths:
         Lists the shipping methods the autoship profile can change to, each
         priced for the whole profile now, to the profile's address and in its
         currency. Nothing is written. `price_basis` says whether the renewal
-        charges the price shown or quotes it again. Refused with `meta.code`
-        `sealed_lane_unsupported` when the profile renews on the sealed
-        renewal lane.
+        charges the price shown or quotes it again. On a profile that renews on
+        the sealed renewal lane `current_shipping_method_id` is the listed method
+        the renewal quote prices from, and the price is an estimate.
 
         Requires a customer bearer token. The profile is the one whose members
         are exactly `subscription_tokens`. Returns `404` when a token is not the
@@ -30760,9 +31387,15 @@ paths:
         `shipping-methods` lists, at the price quoted for it now. Every
         member stores the same shipping snapshot, so the profile stays one
         profile. Refused with `meta.code` `shipping_method_not_offered` when the
-        method is not offered for the profile's address, and
-        `sealed_lane_unsupported` when the profile renews on the sealed renewal
-        lane.
+        method is not offered for the profile's address.
+
+        A profile that renews on the sealed renewal lane also needs
+        `confirmation`, the value the renewal total preview returned for this
+        method; the change applies from the next renewal. It is refused with
+        `meta.code` `confirmation_required` without one, `quote_changed` (`409`)
+        when the profile changed since the preview, `billing_in_progress` while
+        billing holds a member for the current cycle, and
+        `shipping_method_not_quotable` when the renewal cannot price the method.
 
         Requires a customer bearer token. The profile is the one whose members
         are exactly `subscription_tokens`. Returns `404` when a token is not the
@@ -30799,6 +31432,9 @@ paths:
                   type: string
                   maxLength: 255
                   description: The id of a method `shipping-methods` lists.
+                confirmation:
+                  type: string
+                  description: The confirmation the renewal total preview returned for this method. A profile that renews on the sealed renewal lane needs it; the legacy lane ignores it.
       responses:
         '200':
           description: The profile after the change.
@@ -30853,6 +31489,116 @@ paths:
         '422':
           description: Invalid parameters, or the change was refused. Nothing was
             written.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/SubscriptionProfileErrorResponse"
+  "/api/checkout/v2026-04/subscription-profiles/change-shipping-method/preview":
+    post:
+      x-fluid-audience: company
+      summary: Preview an autoship profile's shipping method change
+      tags:
+      - subscription-profiles
+      operationId: checkout_v2026_04_preview_subscription_profile_shipping_method
+      description: |
+        Prices the profile's next renewal, with tax and shipping, as if it
+        shipped with the method `shipping_method_id` names, without changing it.
+        Only a profile that renews on the sealed renewal lane has a renewal
+        quote to show; any other is refused with `meta.code`
+        `sealed_lane_required`. The same method must be one the renewal can
+        price (`shipping_method_not_quotable`) and the total must be available
+        (`renewal_estimate_unavailable`), or nothing is shown. Nothing is
+        written.
+
+        Send `preview.confirmation` to `change-shipping-method` as
+        `confirmation`. It binds the method and every fact the quote read, so
+        the change refuses with `quote_changed` when any of them changed in
+        between. The change applies from the next renewal.
+
+        Requires a customer bearer token. The profile is the one whose members
+        are exactly `subscription_tokens`. Returns `404` when a token is not the
+        customer's or Subscription Pro does not offer autoship profiles to the
+        company, `409` with `meta.code` `profile_changed` when the profile's
+        members changed since the client read them, `422` when the change is
+        refused (the reason is in `meta.code`), and `401` when unauthenticated.
+      security:
+      - bearer_auth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            example:
+              subscription_tokens:
+              - sb_7Qm2VxK9pRtL4wNc8HzJdF
+              - sb_4Mw9Tc2Kd7Rx5Hb8Lq3Pn
+              shipping_method_id: '51834'
+            schema:
+              type: object
+              additionalProperties: false
+              required:
+              - subscription_tokens
+              - shipping_method_id
+              properties:
+                subscription_tokens:
+                  description: The member tokens of the profile, as the client last read
+                    them.
+                  type: array
+                  minItems: 1
+                  items:
+                    type: string
+                shipping_method_id:
+                  type: string
+                  maxLength: 255
+                  description: The id of a method `shipping-methods` lists.
+      responses:
+        '200':
+          description: The renewal total with the new method, and the confirmation the change takes back.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/SubscriptionProfileShippingMethodChangePreviewResponse"
+              example:
+                preview:
+                  shipping_method:
+                    id: '51834'
+                    title: Express Shipping
+                    price: 12.99
+                    delivery_time_estimate: 1-2 business days
+                  estimate:
+                    subtotal: '180.0'
+                    discount_total: '0.0'
+                    shipping_amount: '12.99'
+                    tax_total: '0.0'
+                    tax_inclusive: false
+                    total: '192.99'
+                    currency_code: USD
+                    calculated_at: '2026-09-30T14:05:22Z'
+                  confirmation: eyJfcmFpbHMiOnsibWVzc2FnZSI6IkJBaDdDVG9KYzNWaWFtVmpkQ0lMY0hKbGRtbGxkdz09In19
+                meta:
+                  request_id: 0d6c3f92-8b1e-4a75-9d2c-4f7e1a5b8c30
+                  timestamp: '2026-09-30T14:05:22Z'
+        '401':
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/UnauthorizedResponse"
+        '404':
+          description: Not found, or autoship profiles are off for the company.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/SubscriptionProfileErrorResponse"
+        '409':
+          description: The profile changed since the client read it. Nothing was
+            written; reload the profile and try again.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/SubscriptionProfileErrorResponse"
+        '422':
+          description: Invalid parameters, or the item cannot join the profile.
+            Nothing was written.
           content:
             application/json:
               schema:
@@ -30969,6 +31715,11 @@ paths:
         (`undo_skip_refused`: no pending skip of one date, or billing holds or
         already billed that date), nothing is undone.
 
+        When the skipped renewal's billing time has passed, the undo needs
+        `confirm_late_order: true`. Without it the answer is `422` with
+        `meta.code` `late_order_confirmation_required` and nothing is undone;
+        with it each member's order is placed at the next billing run.
+
         Requires a customer bearer token. The profile is the one whose members
         are exactly `subscription_tokens`. Returns `404` when a token is not the
         customer's or Subscription Pro does not offer autoship profiles to the
@@ -30998,6 +31749,9 @@ paths:
                   minItems: 2
                   items:
                     type: string
+                confirm_late_order:
+                  type: boolean
+                  description: The shopper's acknowledgement that undoing a skip whose billing time has passed places each member's order at the next billing run. Without it such an undo is refused with 422 and meta.code late_order_confirmation_required; an undo before the billing time does not need it.
       responses:
         '200':
           description: The profile after the change.
@@ -31137,6 +31891,223 @@ paths:
         '422':
           description: Invalid parameters, or the change was refused. Nothing was
             written.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/SubscriptionProfileErrorResponse"
+  "/api/checkout/v2026-04/subscription-profiles/remove-item":
+    post:
+      x-fluid-audience: company
+      summary: Take one item out of an autoship profile
+      tags:
+      - subscription-profiles
+      operationId: checkout_v2026_04_remove_item_subscription_profile
+      description: |
+        Takes one member out of the autoship profile for good. The item keeps its
+        address, card and rep and bills on a date of its own, so it renews apart
+        from the profile from then on. The other members are not changed. With no
+        `next_bill_date` the item moves to the day after the profile's date. The
+        date may not be one the other members bill on now or after their next
+        renewal, because the item would renew with them again
+        (`item_would_not_leave`). The response carries the profile the other
+        members still form, or `null` when fewer than two of them remain.
+
+        A shopper's date earlier than the item's schedule places a new order, so
+        it needs `confirm_early_order` (`early_order_confirmation_required`). The
+        write is refused with `billing_in_progress` while a member's renewal is
+        being built.
+
+        Requires a customer bearer token. The profile is the one whose members
+        are exactly `subscription_tokens`. Returns `404` when a token is not the
+        customer's or Subscription Pro does not offer autoship profiles to the
+        company, `409` with `meta.code` `profile_changed` when the profile's
+        members changed since the client read them, `422` when the change is
+        refused (the reason is in `meta.code`), and `401` when unauthenticated.
+      security:
+      - bearer_auth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            example:
+              subscription_tokens:
+              - sb_7Qm2VxK9pRtL4wNc8HzJdF
+              - sb_4Mw9Tc2Kd7Rx5Hb8Lq3Pn
+              subscription_token: 'sb_4Mw9Tc2Kd7Rx5Hb8Lq3Pn'
+              next_bill_date: '2026-11-03'
+            schema:
+              type: object
+              additionalProperties: false
+              required:
+              - subscription_tokens
+              - subscription_token
+              properties:
+                subscription_tokens:
+                  description: The member tokens of the profile, as the client last read
+                    them.
+                  type: array
+                  minItems: 2
+                  items:
+                    type: string
+                subscription_token:
+                  type: string
+                  description: The member to take out. It must be one of `subscription_tokens`.
+                next_bill_date:
+                  type: string
+                  format: date
+                  description: The date the item bills next, in the item's timezone. Defaults to the day after the profile's date.
+                confirm_early_order:
+                  type: boolean
+                  description: >
+                    The shopper's acknowledgement that a next_bill_date earlier
+                    than the item's scheduled date places and charges a new order.
+                    Required for a shopper write that moves the date earlier;
+                    without it the write is refused with meta.code
+                    early_order_confirmation_required.
+      responses:
+        '200':
+          description: The profile after the change.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/SubscriptionProfileWriteResponse"
+              example:
+                profile:
+                meta:
+                  request_id: 0d6c3f92-8b1e-4a75-9d2c-4f7e1a5b8c30
+                  timestamp: '2026-09-30T14:05:22Z'
+        '401':
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/UnauthorizedResponse"
+        '404':
+          description: Not found, or autoship profiles are off for the company.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/SubscriptionProfileErrorResponse"
+        '409':
+          description: The profile changed since the client read it. Nothing was
+            written; reload the profile and try again.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/SubscriptionProfileErrorResponse"
+        '422':
+          description: Invalid parameters, or the change was refused. Nothing was
+            written.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/SubscriptionProfileErrorResponse"
+  "/api/checkout/v2026-04/subscription-profiles/cancel":
+    post:
+      x-fluid-audience: company
+      summary: Cancel an autoship profile
+      tags:
+      - subscription-profiles
+      operationId: checkout_v2026_04_cancel_subscription_profile
+      description: |
+        Cancels every member of the autoship profile, a paused member included,
+        with one customer reason. Each member is cancelled as `POST
+        /subscriptions/{token}/cancel` cancels it, so each records its own
+        cancellation note and sends its own cancelled event and email once the
+        write commits. The profile is cancelled as a whole: when the write is
+        refused, no member is cancelled and nothing is sent. The response carries
+        a `null` profile, because no member remains.
+
+        Requires a customer bearer token. The profile is the one whose members
+        are exactly `subscription_tokens`. Returns `404` when a token is not the
+        customer's or Subscription Pro does not offer autoship profiles to the
+        company, `409` with `meta.code` `profile_changed` when the profile's
+        members changed since the client read them (a member already cancelled
+        is one), `422` when the reason is not a customer reason code
+        (`meta.code` `invalid_cancellation_reason`), and `401` when
+        unauthenticated.
+      security:
+      - bearer_auth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            example:
+              subscription_tokens:
+              - sb_7Qm2VxK9pRtL4wNc8HzJdF
+              - sb_4Mw9Tc2Kd7Rx5Hb8Lq3Pn
+              reason_code: other
+              reason_text: Moving abroad
+            schema:
+              type: object
+              additionalProperties: false
+              required:
+              - subscription_tokens
+              properties:
+                subscription_tokens:
+                  description: The member tokens of the profile, as the client last read
+                    them.
+                  type: array
+                  minItems: 2
+                  items:
+                    type: string
+                reason_code:
+                  type:
+                  - string
+                  - 'null'
+                  description: A customer reason code. Omitted or null records `unknown`. Any other value returns 422.
+                  enum:
+                  - too_expensive
+                  - too_much_product
+                  - too_frequent
+                  - not_seeing_results
+                  - did_not_like_product
+                  - switching_brand
+                  - shipping_or_delivery_issue
+                  - taking_a_break
+                  - moving_or_life_change
+                  - other
+                  - null
+                reason_text:
+                  type:
+                  - string
+                  - 'null'
+                  maxLength: 500
+                  description: Free text, allowed only with `reason_code` `other`.
+      responses:
+        '200':
+          description: Every member cancelled. The profile is `null`.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/SubscriptionProfileWriteResponse"
+              example:
+                profile:
+                meta:
+                  request_id: 0d6c3f92-8b1e-4a75-9d2c-4f7e1a5b8c30
+                  timestamp: '2026-09-30T14:05:22Z'
+        '401':
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/UnauthorizedResponse"
+        '404':
+          description: Not found, or autoship profiles are off for the company.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/SubscriptionProfileErrorResponse"
+        '409':
+          description: The profile changed since the client read it. Nothing was
+            written; reload the profile and try again.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/SubscriptionProfileErrorResponse"
+        '422':
+          description: Invalid parameters, or the reason is not one a customer may
+            give (`invalid_cancellation_reason`). Nothing was written.
           content:
             application/json:
               schema:
@@ -31635,7 +32606,15 @@ paths:
         A variant is listed when all of these hold:
 
         - Its product belongs to the company, is active and public, is not a
-          draft, archived, discarded or scheduled for later, and is not a bundle.
+          draft, archived, discarded or scheduled for later, and is shown in the
+          Portal shop (the merchant's Portal switch is on).
+        - Its product is not a bundle, or is a bundle the cart can sell as a
+          subscription: one with fixed contents (every group an included one,
+          no two groups excluding each other), or one whose items the customer
+          picks, marked `needs_picks: true`. Read its groups from the bundle
+          endpoint and send the picks as `bundled_items`. No bundle is listed
+          while the company cannot sell a bundle as a subscription. A listed
+          bundle has a `null` `catalog_price`; the preview prices it.
         - The variant is active, not discarded, and physical (not digital).
         - Its product offers the profile's plan: an active link to an active plan.
         - It is active in the country of the profile's address.
@@ -31652,6 +32631,12 @@ paths:
         `catalog_price` is what one unit renews at on the profile's plan at the
         customer's pricing tier. It is before automatic discounts and quantity
         breaks. The preview prices the item exactly.
+
+        A subscription in no profile may send its own token alone. The add then
+        creates a second subscription on its bill date, address, card, plan and
+        timezone, and the two form a profile. Only an active, physical subscription
+        that renews on its own can start one; `422` with `meta.code` `join_refused`
+        and the refusal `subscription_not_addable` answers any other.
 
         Requires a customer bearer token. The profile is the one whose members
         are exactly `subscription_tokens`. Returns `404` when a token is not the
@@ -31686,7 +32671,7 @@ paths:
                   description: The member tokens of the profile, as the client last read
                     them.
                   type: array
-                  minItems: 2
+                  minItems: 1
                   items:
                     type: string
                 query:
@@ -31728,6 +32713,7 @@ paths:
                   image_url: https://cdn.fluid.app/dundermifflin/toner-black.jpg
                   catalog_price: '90.0'
                   currency_code: USD
+                  needs_picks: false
                 meta:
                   request_id: 0d6c3f92-8b1e-4a75-9d2c-4f7e1a5b8c30
                   timestamp: '2026-09-30T14:05:22Z'
@@ -31764,6 +32750,196 @@ paths:
             application/json:
               schema:
                 "$ref": "#/components/schemas/SubscriptionProfileErrorResponse"
+  "/api/checkout/v2026-04/subscription-profiles/items/bundle":
+    post:
+      x-fluid-audience: company
+      summary: Read a bundle's groups for an autoship profile's add
+      tags:
+      - subscription-profiles
+      operationId: checkout_v2026_04_get_subscription_profile_bundle
+      description: |
+        Reads one bundle the customer may add to the autoship profile once they
+        pick its items: a product the eligible items list gives with
+        `needs_picks: true`. The answer holds the groups and bundle config the
+        picker shows. Send the picks as `bundled_items` to the preview, then to
+        the add.
+
+        A product that is not on the profile's eligible list, is not a bundle,
+        or is a bundle with fixed contents answers `404`, as does a bundle the
+        customer cannot complete: a group they must pick from offers no item
+        they can buy in the profile's country. Items of a group unavailable in
+        that country are marked unavailable. Nothing is written.
+      security:
+      - bearer_auth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            example:
+              subscription_tokens:
+              - sb_7Qm2VxK9pRtL4wNc8HzJdF
+              product_id: 912
+            schema:
+              type: object
+              additionalProperties: false
+              required:
+              - subscription_tokens
+              - product_id
+              properties:
+                subscription_tokens:
+                  description: The member tokens of the profile, as the client last
+                    read them.
+                  type: array
+                  minItems: 1
+                  items:
+                    type: string
+                product_id:
+                  description: The product_id of an eligible item whose
+                    needs_picks is true.
+                  type: integer
+                  minimum: 1
+      responses:
+        '200':
+          description: The bundle and the groups its picker shows.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/SubscriptionProfileBundleResponse"
+              example:
+                bundle:
+                  product_id: 912
+                  title: Grilled Chicken Club Meal
+                  bundle_config:
+                    mutually_exclusive_groups: []
+                    is_enrollment: false
+                    include_parent_in_orders: false
+                    calculate_volume_from_items: false
+                    track_inventory_on_bundle_items: false
+                  product_bundle_groups:
+                  - id: 301
+                    title: Sandwich
+                    description:
+                    group_type: included
+                    selection_type:
+                    min_selections:
+                    max_selections:
+                    sort_order: 0
+                    allow_subscriptions: false
+                    force_subscriptions: false
+                    images: []
+                    available: true
+                    price:
+                    subscription_price:
+                    bundle_plan_prices: []
+                    bundle_plan_fallback_prices: []
+                    cv:
+                    qv:
+                    bundle_group_items:
+                    - id: 4101
+                      variant_id: 5201
+                      title: Grilled Chicken Club
+                      image_url:
+                      variant_title:
+                      variant_image_url:
+                      is_default: true
+                      quantity: 1
+                      max_quantity: 1
+                      sort_order: 0
+                      allow_subscription: false
+                      force_subscription: false
+                      has_subscription_plans: false
+                      subscription_plan_id:
+                      subscription_plans: []
+                      price: '0.0'
+                      subscription_price:
+                      bundle_plan_prices: []
+                      available: true
+                  - id: 302
+                    title: Choose your side
+                    description:
+                    group_type: customizable
+                    selection_type: exact
+                    min_selections: 1
+                    max_selections: 1
+                    sort_order: 1
+                    allow_subscriptions: false
+                    force_subscriptions: false
+                    images: []
+                    available: true
+                    price:
+                    subscription_price:
+                    bundle_plan_prices: []
+                    bundle_plan_fallback_prices: []
+                    cv:
+                    qv:
+                    bundle_group_items:
+                    - id: 4102
+                      variant_id: 5202
+                      title: Waffle Fries
+                      image_url:
+                      variant_title:
+                      variant_image_url:
+                      is_default: false
+                      quantity: 1
+                      max_quantity: 1
+                      sort_order: 0
+                      allow_subscription: false
+                      force_subscription: false
+                      has_subscription_plans: false
+                      subscription_plan_id:
+                      subscription_plans: []
+                      price: '0.0'
+                      subscription_price:
+                      bundle_plan_prices: []
+                      available: true
+                    - id: 4103
+                      variant_id: 5203
+                      title: Fruit Cup
+                      image_url:
+                      variant_title:
+                      variant_image_url:
+                      is_default: false
+                      quantity: 1
+                      max_quantity: 1
+                      sort_order: 0
+                      allow_subscription: false
+                      force_subscription: false
+                      has_subscription_plans: false
+                      subscription_plan_id:
+                      subscription_plans: []
+                      price: '0.0'
+                      subscription_price:
+                      bundle_plan_prices: []
+                      available: true
+                meta:
+                  request_id: 7f3c2a1e-5b8d-4c9e-a2f1-3d6b8e0c4a57
+                  timestamp: '2026-12-08T03:00:00Z'
+        '401':
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/UnauthorizedResponse"
+        '404':
+          description: Not found, not a bundle that needs picks on the profile's
+            list, or autoship profiles are off for the company.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/SubscriptionProfileErrorResponse"
+        '409':
+          description: The profile changed since the client read it. Reload the
+            profile and try again.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/SubscriptionProfileErrorResponse"
+        '422':
+          description: Invalid parameters, or the profile has no saved address.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/SubscriptionProfileErrorResponse"
   "/api/checkout/v2026-04/subscription-profiles/items/preview":
     post:
       x-fluid-audience: company
@@ -31782,6 +32958,12 @@ paths:
         Send `quote.confirmation` to the add as `confirmation`. It binds every
         term in the quote, so the add refuses with `quote_changed` when any of
         them changed in between.
+
+        A subscription in no profile may send its own token alone. The add then
+        creates a second subscription on its bill date, address, card, plan and
+        timezone, and the two form a profile. Only an active, physical subscription
+        that renews on its own can start one; `422` with `meta.code` `join_refused`
+        and the refusal `subscription_not_addable` answers any other.
 
         Requires a customer bearer token. The profile is the one whose members
         are exactly `subscription_tokens`. Returns `404` when a token is not the
@@ -31813,7 +32995,7 @@ paths:
                   description: The member tokens of the profile, as the client last read
                     them.
                   type: array
-                  minItems: 2
+                  minItems: 1
                   items:
                     type: string
                 variant_id:
@@ -31823,6 +33005,30 @@ paths:
                   description: How many units each renewal ships.
                   type: integer
                   minimum: 1
+                bundled_items:
+                  description: The picks for a bundle variant whose contents are not fixed, as a
+                    cart line takes them. The cart checks them against the bundle's groups and
+                    the subscription renews with them. Leave it out for any other variant; a
+                    bundle that needs picks and has none is refused with `item_unavailable`.
+                  type: array
+                  items:
+                    type: object
+                    additionalProperties: false
+                    required:
+                    - variant_id
+                    - quantity
+                    - product_bundle_group_id
+                    properties:
+                      variant_id:
+                        description: The picked variant.
+                        type: integer
+                      quantity:
+                        description: How many of the picked variant one bundle holds.
+                        type: integer
+                        minimum: 1
+                      product_bundle_group_id:
+                        description: The bundle group the pick belongs to.
+                        type: integer
       responses:
         '200':
           description: What joining the profile would change, and the confirmation
@@ -31922,6 +33128,12 @@ paths:
         `subscription_token` and adds nothing. A `request_key` that added
         another item is refused with `request_key_reused`.
 
+        A subscription in no profile may send its own token alone. The add then
+        creates a second subscription on its bill date, address, card, plan and
+        timezone, and the two form a profile. Only an active, physical subscription
+        that renews on its own can start one; `422` with `meta.code` `join_refused`
+        and the refusal `subscription_not_addable` answers any other.
+
         Requires a customer bearer token. The profile is the one whose members
         are exactly `subscription_tokens`. Returns `404` when a token is not the
         customer's or Subscription Pro does not offer autoship profiles to the
@@ -31955,7 +33167,7 @@ paths:
                   description: The member tokens of the profile, as the client last read
                     them.
                   type: array
-                  minItems: 2
+                  minItems: 1
                   items:
                     type: string
                 variant_id:
@@ -31965,6 +33177,30 @@ paths:
                   description: How many units each renewal ships.
                   type: integer
                   minimum: 1
+                bundled_items:
+                  description: The picks for a bundle variant whose contents are not fixed, as a
+                    cart line takes them. The cart checks them against the bundle's groups and
+                    the subscription renews with them. Leave it out for any other variant; a
+                    bundle that needs picks and has none is refused with `item_unavailable`.
+                  type: array
+                  items:
+                    type: object
+                    additionalProperties: false
+                    required:
+                    - variant_id
+                    - quantity
+                    - product_bundle_group_id
+                    properties:
+                      variant_id:
+                        description: The picked variant.
+                        type: integer
+                      quantity:
+                        description: How many of the picked variant one bundle holds.
+                        type: integer
+                        minimum: 1
+                      product_bundle_group_id:
+                        description: The bundle group the pick belongs to.
+                        type: integer
                 request_key:
                   description: Identifies this add. The client generates one per add
                     and sends it again on a retry.
@@ -34253,6 +35489,368 @@ paths:
                 "$ref": "#/components/schemas/ErrorResponse"
         '404':
           description: Not Found
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+  "/api/checkout/v2026-04/subscription-profiles/cancellation-sessions":
+    post:
+      x-fluid-audience: company
+      summary: Start a cancel flow session on an autoship profile
+      tags:
+      - subscription-profiles
+      operationId: checkout_v2026_04_create_profile_cancellation_session
+      description: |
+        Starts the Subscription Pro cancel flow on a whole autoship profile. One session covers every member, so
+        the whole profile is one pass: one saved or cancelled outcome in the merchant's retention report, one
+        cooldown record, and one experiment assignment for the customer. The response lists the reasons the merchant
+        shows. Every response carries `cancel_now_allowed: true`, and `cancel` works at every step.
+
+        Requires a customer bearer token. The profile is the one whose members are exactly `subscription_tokens`, among the customer's own subscriptions; every step of the session sends the same tokens. A step with other tokens finds no session (`404`), and a profile that changed since (a member cancelled, moved out, or joined) answers `409` with `errors.code` `profile_changed` and changes nothing. Returns `404` while Subscription Pro does not offer autoship profiles or the cancel flow to the company, and `401` when unauthenticated.
+      security:
+      - bearer_auth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              "$ref": "#/components/schemas/ProfileCancellationSessionStartRequest"
+            example:
+              subscription_tokens:
+              - sb_7Qm2VxK9pRtL4wNc8HzJdF
+              - sb_4Mw9Tc2Kd7Rx5Hb8Lq3Pn
+      responses:
+        '201':
+          description: The session is open
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/CancellationSessionResponse"
+              example:
+                cancellation_session:
+                  id: 0199c6a4-5b2e-7d41-9f3a-2c8e1b7d4a60
+                  outcome: open
+                  cancel_now_allowed: true
+                  expires_at: '2026-10-10T15:30:00Z'
+                  retention_flow_version: 3
+                  reasons:
+                  - { code: too_expensive, labels: {} }
+                  - { code: taking_a_break, labels: {} }
+                  reason_code: null
+                  reason_text: null
+                  offers: []
+                  accepted_offer_id: null
+                meta:
+                  request_id: 6d2f8a4c-3e1b-4c97-a5d0-9b4e2f7c1a38
+                  timestamp: '2026-10-10T15:00:00Z'
+        '401':
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/UnauthorizedResponse"
+        '403':
+          description: The caller is not a customer
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        '404':
+          description: A token or session that is not the customer's, an offer the session did not show, or Subscription Pro does not offer the cancel flow or autoship profiles to the company
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        '409':
+          description: The profile changed, or the session ended or already has another reason
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        '422':
+          description: The request is malformed, or the step is refused
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+  "/api/checkout/v2026-04/subscription-profiles/cancellation-sessions/{id}/reason":
+    post:
+      x-fluid-audience: company
+      summary: Give the cancel reason for an autoship profile
+      tags:
+      - subscription-profiles
+      operationId: checkout_v2026_04_give_profile_cancellation_reason
+      description: |
+        Takes the reason and returns the offers it earns for the whole profile, at most two. An offer is listed only
+        when every member can take it, because an offer that reached some members would split the profile:
+        `skip_next`, `delay`, `pause` and `change_frequency` follow the profile's own write rules, and `discount` is
+        listed outside the cooldown. `swap` and `free_gift` are never listed on a profile. The preview's
+        `next_order_total` is always `null`. Giving the same reason again returns the same offers.
+
+        Requires a customer bearer token. The profile is the one whose members are exactly `subscription_tokens`, among the customer's own subscriptions; every step of the session sends the same tokens. A step with other tokens finds no session (`404`), and a profile that changed since (a member cancelled, moved out, or joined) answers `409` with `errors.code` `profile_changed` and changes nothing. Returns `404` while Subscription Pro does not offer autoship profiles or the cancel flow to the company, and `401` when unauthenticated. `409` with `reason_already_given`, `session_expired` or `session_closed` for a session that ended or has another reason, and `422` with `invalid_cancellation_reason` for a code the session does not list.
+      security:
+      - bearer_auth: []
+      parameters:
+      - name: id
+        in: path
+        required: true
+        description: The cancellation session id
+        schema:
+          type: string
+          format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              "$ref": "#/components/schemas/ProfileCancellationReasonRequest"
+            example:
+              subscription_tokens:
+              - sb_7Qm2VxK9pRtL4wNc8HzJdF
+              - sb_4Mw9Tc2Kd7Rx5Hb8Lq3Pn
+              reason_code: taking_a_break
+      responses:
+        '200':
+          description: The session after the step
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/CancellationSessionResponse"
+              example:
+                cancellation_session:
+                  id: 0199c6a4-5b2e-7d41-9f3a-2c8e1b7d4a60
+                  outcome: open
+                  cancel_now_allowed: true
+                  expires_at: '2026-10-10T15:30:00Z'
+                  retention_flow_version: 3
+                  reasons:
+                  - { code: too_expensive, labels: {} }
+                  - { code: taking_a_break, labels: {} }
+                  reason_code: taking_a_break
+                  reason_text: null
+                  offers:
+                  - offer_id: rof_4kq9Zt2LmX8vB1nR7cWy
+                    type: skip_next
+                    terms: {}
+                    saves: true
+                    preview: { next_bill_date: '2026-11-03', next_order_total: null, currency: USD }
+                  accepted_offer_id: null
+                meta:
+                  request_id: 6d2f8a4c-3e1b-4c97-a5d0-9b4e2f7c1a38
+                  timestamp: '2026-10-10T15:00:00Z'
+        '401':
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/UnauthorizedResponse"
+        '403':
+          description: The caller is not a customer
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        '404':
+          description: A token or session that is not the customer's, an offer the session did not show, or Subscription Pro does not offer the cancel flow or autoship profiles to the company
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        '409':
+          description: The profile changed, or the session ended or already has another reason
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        '422':
+          description: The request is malformed, or the step is refused
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+  "/api/checkout/v2026-04/subscription-profiles/cancellation-sessions/{id}/accept":
+    post:
+      x-fluid-audience: company
+      summary: Accept an offer on an autoship profile
+      tags:
+      - subscription-profiles
+      operationId: checkout_v2026_04_accept_profile_cancellation_offer
+      description: |
+        Accepts one of the offers the reason step showed and applies it to every member, or to none: when any member
+        refuses, nothing is written. Each member fires its own events, as the profile's own writes do. `skip_next`, `pause`,
+        `delay` and `change_frequency` go through the profile writes. A `discount` creates one hidden discount and attaches it
+        to every member, so it takes the percentage off each member's line of the one profile order, for `once` the next order
+        or for `duration_cycles` orders, and never more than one discount per accepted offer. The session counts once for the
+        customer's money-off cooldown, which is checked again here under a lock, so an offer shown before the cooldown
+        started is refused (`offer_unavailable`). Accepting the same offer again returns the first answer.
+
+        Requires a customer bearer token. The profile is the one whose members are exactly `subscription_tokens`, among the customer's own subscriptions; every step of the session sends the same tokens. A step with other tokens finds no session (`404`), and a profile that changed since (a member cancelled, moved out, or joined) answers `409` with `errors.code` `profile_changed` and changes nothing. Returns `404` while Subscription Pro does not offer autoship profiles or the cancel flow to the company, and `401` when unauthenticated. `404` with `offer_not_found` for an offer the session did not show, `409` with `session_closed` or `session_expired`, and `422` with `offer_not_acceptable`, `offer_unavailable` or the refusal of the write the offer runs.
+      security:
+      - bearer_auth: []
+      parameters:
+      - name: id
+        in: path
+        required: true
+        description: The cancellation session id
+        schema:
+          type: string
+          format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              "$ref": "#/components/schemas/ProfileCancellationOfferAcceptRequest"
+            example:
+              subscription_tokens:
+              - sb_7Qm2VxK9pRtL4wNc8HzJdF
+              - sb_4Mw9Tc2Kd7Rx5Hb8Lq3Pn
+              offer_id: rof_4kq9Zt2LmX8vB1nR7cWy
+      responses:
+        '200':
+          description: The session after the step
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/CancellationSessionResponse"
+              example:
+                cancellation_session:
+                  id: 0199c6a4-5b2e-7d41-9f3a-2c8e1b7d4a60
+                  outcome: saved
+                  cancel_now_allowed: true
+                  expires_at: '2026-10-10T15:30:00Z'
+                  retention_flow_version: 3
+                  reasons:
+                  - { code: too_expensive, labels: {} }
+                  - { code: taking_a_break, labels: {} }
+                  reason_code: taking_a_break
+                  reason_text: null
+                  offers:
+                  - offer_id: rof_4kq9Zt2LmX8vB1nR7cWy
+                    type: skip_next
+                    terms: {}
+                    saves: true
+                    preview: { next_bill_date: '2026-11-03', next_order_total: null, currency: USD }
+                  accepted_offer_id: null
+                meta:
+                  request_id: 6d2f8a4c-3e1b-4c97-a5d0-9b4e2f7c1a38
+                  timestamp: '2026-10-10T15:00:00Z'
+        '401':
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/UnauthorizedResponse"
+        '403':
+          description: The caller is not a customer
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        '404':
+          description: A token or session that is not the customer's, an offer the session did not show, or Subscription Pro does not offer the cancel flow or autoship profiles to the company
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        '409':
+          description: The profile changed, or the session ended or already has another reason
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        '422':
+          description: The request is malformed, or the step is refused
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+  "/api/checkout/v2026-04/subscription-profiles/cancellation-sessions/{id}/cancel":
+    post:
+      x-fluid-audience: company
+      summary: Cancel an autoship profile through the session
+      tags:
+      - subscription-profiles
+      operationId: checkout_v2026_04_cancel_through_profile_cancellation_session
+      description: |
+        Cancels every member of the profile with the session's reason, or with one sent here (recorded with no offers).
+        It works at every step until an offer is accepted, whatever the state of the cancel flow, and after the session expired.
+        The cancel is all or none. When every member was already cancelled by another path, the session ends as cancelled;
+        a profile that is only partly cancelled is a changed profile (`profile_changed`). Cancelling again returns the same session.
+
+        Requires a customer bearer token. The profile is the one whose members are exactly `subscription_tokens`, among the customer's own subscriptions; every step of the session sends the same tokens. A step with other tokens finds no session (`404`), and a profile that changed since (a member cancelled, moved out, or joined) answers `409` with `errors.code` `profile_changed` and changes nothing. Returns `404` while Subscription Pro does not offer autoship profiles or the cancel flow to the company, and `401` when unauthenticated. `409` with `session_closed` once an offer was accepted, and `422` with `invalid_cancellation_reason` for a code the session does not list.
+      security:
+      - bearer_auth: []
+      parameters:
+      - name: id
+        in: path
+        required: true
+        description: The cancellation session id
+        schema:
+          type: string
+          format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              "$ref": "#/components/schemas/ProfileCancellationSessionCancelRequest"
+            example:
+              subscription_tokens:
+              - sb_7Qm2VxK9pRtL4wNc8HzJdF
+              - sb_4Mw9Tc2Kd7Rx5Hb8Lq3Pn
+              reason_code: other
+              reason_text: Moving abroad
+      responses:
+        '200':
+          description: The session after the step
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/CancellationSessionResponse"
+              example:
+                cancellation_session:
+                  id: 0199c6a4-5b2e-7d41-9f3a-2c8e1b7d4a60
+                  outcome: cancelled
+                  cancel_now_allowed: true
+                  expires_at: '2026-10-10T15:30:00Z'
+                  retention_flow_version: 3
+                  reasons:
+                  - { code: too_expensive, labels: {} }
+                  - { code: taking_a_break, labels: {} }
+                  reason_code: other
+                  reason_text: null
+                  offers: []
+                  accepted_offer_id: null
+                meta:
+                  request_id: 6d2f8a4c-3e1b-4c97-a5d0-9b4e2f7c1a38
+                  timestamp: '2026-10-10T15:00:00Z'
+        '401':
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/UnauthorizedResponse"
+        '403':
+          description: The caller is not a customer
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        '404':
+          description: A token or session that is not the customer's, an offer the session did not show, or Subscription Pro does not offer the cancel flow or autoship profiles to the company
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        '409':
+          description: The profile changed, or the session ended or already has another reason
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        '422':
+          description: The request is malformed, or the step is refused
           content:
             application/json:
               schema:
@@ -36784,6 +38382,10 @@ paths:
         when there is no skip to undo, or under `next_bill_date` when a renewal
         is being charged right now or the restored day already billed (the skip
         stays in place), `404` when not found, and `401` when unauthenticated.
+        When the skipped renewal's billing time has passed, the undo needs
+        `confirm_late_order: true`. Without it the answer is `422` with
+        `meta.code` `late_order_confirmation_required` and the skip stays; with it
+        the order is placed at the next billing run.
       security:
       - bearer_auth: []
       parameters:
@@ -36793,6 +38395,17 @@ paths:
         description: Subscription token
         schema:
           type: string
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                confirm_late_order:
+                  type: boolean
+                  description: The shopper's acknowledgement that undoing a skip whose billing time has passed places that order at the next billing run, at the skipped renewal's time. Without it such an undo is refused with 422 and meta.code late_order_confirmation_required; an undo before the billing time does not need it.
       responses:
         '401':
           description: Unauthorized
@@ -37676,7 +39289,7 @@ paths:
       operationId: checkout_v2026_04_manage_link_undo_skip_subscription
       x-fluid-audience: company
       description: >-
-        Undoes the subscription's pending skip. Requires a manage link token that names the subscription.
+        Undoes the subscription's pending skip. Requires a manage link token that names the subscription. When the skipped renewal's billing time has passed, the undo needs `confirm_late_order: true`: without it the answer is 422 with meta.code late_order_confirmation_required and nothing changes; with it the order is placed at the next billing run.
       security:
       - bearer_auth: []
       parameters:
@@ -37686,6 +39299,17 @@ paths:
         description: Subscription token, one of the manage link's subscriptions.
         schema:
           type: string
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                confirm_late_order:
+                  type: boolean
+                  description: The shopper's acknowledgement that undoing a skip whose billing time has passed places that order at the next billing run, at the skipped renewal's time. Without it such an undo is refused with 422 and meta.code late_order_confirmation_required; an undo before the billing time does not need it.
       responses:
         '200':
           description: The subscription after the action.

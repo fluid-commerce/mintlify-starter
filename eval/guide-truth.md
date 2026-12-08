@@ -3141,6 +3141,23 @@ sidebar. The navigation generator passes the section's `hidden: true` through to
 Mintlify; its regression test verifies that hiding preserves operation references.
 This applies to Member Sites compatibility only, not storefront theme APIs.
 
+### Member Site search engine indexing
+
+`api/member-sites.mdx` has a **Search engine indexing** section for the owner's
+`indexable` field, the `indexing` object and the company override (`PUT` and
+`DELETE` on `/api/company/v2026-10/member-sites/{id}/indexing-override`). The
+synced `member-sites-v2026-10.yaml` carries the `indexable` request field and the
+`indexing` response object, so those claims are `mechanical`. The guide is bound
+to that spec only, so the claims about the company override operations and the
+company site's `indexing.override` and `indexing.indexed` stay `semantic`; the
+links to those pages are checked by the broken-links step. The `indexing` object's
+own fields (`enabled`, `locked`, `effective`, `indexed`) sit behind a `oneOf` with
+`null`, which the checker doesn't open, so only `data.indexing` is anchored. The
+runtime rules are `semantic` too. The product rule is that every Site can be
+indexed, none is until someone turns it on, a Site must be public to be indexed,
+the owner's choice is kept while an override is set, and the override wins. It
+replaces the old "a member's Site is never indexed" wording.
+
 ### Company sites on the storefront
 
 `storefront/sites.mdx` documents company sites as a v2026-04 storefront resource
