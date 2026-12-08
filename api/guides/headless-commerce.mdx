@@ -293,8 +293,33 @@ Change the group as a whole, so its subscriptions keep renewing together. Each c
 | Move every subscription to one new `next_bill_date` | `POST /api/checkout/v2026-04/subscription-profiles/reschedule` |
 | Pause every subscription until one date (`resume_on`) | `POST /api/checkout/v2026-04/subscription-profiles/pause` |
 | Resume the paused subscriptions on the group's next bill date | `POST /api/checkout/v2026-04/subscription-profiles/resume` |
+| Ship every subscription to one of the shopper's saved addresses (`address_id`) in the group's country | `POST /api/checkout/v2026-04/subscription-profiles/change-address` |
+| Charge every subscription to one of the shopper's saved payment methods (`payment_method_id`) | `POST /api/checkout/v2026-04/subscription-profiles/change-payment-method` |
+| Move every subscription to one plan that every product offers (`subscription_plan_id`) | `POST /api/checkout/v2026-04/subscription-profiles/change-frequency` |
+| List the shipping methods the group can change to, each priced for the whole group | `POST /api/checkout/v2026-04/subscription-profiles/shipping-methods` |
+| Ship every subscription with one listed method (`shipping_method_id`) | `POST /api/checkout/v2026-04/subscription-profiles/change-shipping-method` |
+| Estimate the next combined order's total, with tax and shipping, without changing anything | `POST /api/checkout/v2026-04/subscription-profiles/renewal-estimate` |
+| Take one subscription (`subscription_token`) out of the group for good; it renews on its own date from then on | `POST /api/checkout/v2026-04/subscription-profiles/remove-item` |
+| Cancel every subscription in the group with one reason | `POST /api/checkout/v2026-04/subscription-profiles/cancel` |
 
 Check the group's flags before offering a change. `can_skip`, `can_undo_skip`, `can_pause` and `can_change_bill_date` are false when any subscription in the group can't make that change, and the call is then refused. A refused change returns `422` with the reason in `meta.code`, and nothing is written: if one subscription can't skip, none is skipped. A date earlier than a subscription's schedule places and charges an order early, so the call is refused with `early_order_confirmation_required` unless it sends `confirm_early_order` as true; ask the shopper first. The group undo works like the single one: if the skipped billing time has passed, it's refused with `late_order_confirmation_required` unless it sends `confirm_late_order` as true. A `409` with `profile_changed` means the group changed since the agent read it: read it again and retry with the current tokens. A `404` means a token isn't the shopper's or the company doesn't offer these groups.
+
+A few of these calls have more to them:
+
+- **Remove an item.** With no `next_bill_date`, the removed subscription bills the day after the group's date. The date can't be one the rest of the group bills on, or it would renew with them again (`item_would_not_leave`). The response's `profile` is the group the others still form, or `null` when fewer than two remain.
+- **Shipping method.** Some companies also need the `confirmation` that `POST /api/checkout/v2026-04/subscription-profiles/change-shipping-method/preview` returns for the method; without it the change is refused with `confirmation_required`, and the change applies from the next renewal.
+- **Renewal estimate.** The quote can call the company's tax and shipping providers, so ask once when you show the group. `estimate` is `null` when no estimate can be given, and the renewal can still charge a different amount if prices or rates change first.
+- **Cancel.** A cancel takes the same `reason_code` and `reason_text` as a single cancel, and cancels every subscription or none.
+
+### Add an item to the group
+
+A shopper's agent can add a product to the group, so it ships with the next combined order at the price one unit renews at. Nothing is charged until then.
+
+1. List what the shopper can add with `POST /api/checkout/v2026-04/subscription-profiles/items/eligible`. Only products the shopper can buy on the group's plan, in its country and currency, and in stock there are listed; `query` narrows the list by product title, variant title or SKU. An item with `needs_picks` as true is a bundle whose contents the shopper picks: read its groups with `POST /api/checkout/v2026-04/subscription-profiles/items/bundle` and send the picks as `bundled_items` in the next two steps.
+2. Price it with `POST /api/checkout/v2026-04/subscription-profiles/items/preview`, sending `variant_id` and `quantity`. Nothing is written. `quote.outcome` is `ok`, or `align_required` when joining the group changes one of the item's plan, address, card or date, and `quote.alignments` lists what changes. Show the shopper the price and those changes.
+3. Add it with `POST /api/checkout/v2026-04/subscription-profiles/items`, sending the same item, a `request_key` you generate once for this add, and, when the outcome was `align_required`, the preview's `quote.confirmation` as `confirmation`. The response is `201` with the group and the new item's `subscription_token`. A retry with the same `request_key` returns the same `subscription_token` and adds nothing. If the group's date, address, card or plan, or the item's price, changed since the preview, the add is refused with `quote_changed`: preview again and ask the shopper.
+
+A subscription that renews alone can start a group: send its own token alone in `subscription_tokens`, and the added item renews with it as one order.
 
 ### Cancel with the merchant's save offers
 
@@ -306,6 +331,8 @@ When the company uses the Subscription Pro cancel flow, cancel through a session
 4. Otherwise, call `POST /api/checkout/v2026-04/subscriptions/{subscription_token}/cancellation-sessions/{id}/cancel`.
 
 The shopper can cancel at every step: every session response carries `cancel_now_allowed` as true, so never make the shopper take an offer to leave. A session lasts 30 minutes. After that, the reason and accept steps return `409`, and cancel still works.
+
+To cancel a whole group of subscriptions that renew together, run the same steps on the group: start with `POST /api/checkout/v2026-04/subscription-profiles/cancellation-sessions`, then use `POST /api/checkout/v2026-04/subscription-profiles/cancellation-sessions/{id}/reason`, `POST /api/checkout/v2026-04/subscription-profiles/cancellation-sessions/{id}/accept` or `POST /api/checkout/v2026-04/subscription-profiles/cancellation-sessions/{id}/cancel`. Send the group's `subscription_tokens` in every step instead of a token in the path. An offer is listed only when every subscription in the group can take it, so `swap` and `free_gift` are never offered on a group, and an accepted offer applies to every subscription or to none. The shopper can still cancel at every step.
 
 ## Related surfaces
 
