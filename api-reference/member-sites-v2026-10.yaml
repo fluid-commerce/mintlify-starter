@@ -706,6 +706,38 @@ components:
         functions:
           type: object
           description: Server functions, by name (at most 20, each name lowercase letters and digits in hyphen-separated runs, at most 40 characters). Each entry is the function's `config/functions.json` settings and its built ES module, with `module` (`sha256` and `size`, at most 10 MiB), `access` (`public`, `signed_in` or `key`), `cors` (exact origins), `schedule` (a five-field UTC cron line, or null) and `timeoutMs` (1 to 30000). Each module is uploaded as a blob like a file, so the answer's `uploads` include it when the site does not hold it yet. The publish deploys the functions, and is refused with `functions_not_available` where Fluid does not run functions yet. `{}` is none. Each answers at `/api/<name>` and `/api/<name>/<sub-path>` on the site's host (`fluid.fn.fetch`), so a bundle that declares functions may hold no file under `/api/` (`functions_api_path_taken`, naming the file in `details.path`); a bundle with none serves files there.
+        apps:
+          type: object
+          description: "The site's `config/apps.json`, the apps its pages link or show: `version` 1 and `apps`, at most 50 entries, each a `name` and an https `url` with no user name, query or fragment, listed once by its address. Checked when the bundle starts. Kept on the bundle, never in the manifest, and only for a company the widget library is released to; for any other company it is checked and not kept. A site lists them for the widget library's `siteApps`."
+          required:
+          - version
+          - apps
+          properties:
+            version:
+              const: 1
+            apps:
+              type: array
+              description: The apps, at most 50, each address once.
+              maxItems: 50
+              items:
+                type: object
+                description: One app the site links or shows.
+                additionalProperties: false
+                required:
+                - name
+                - url
+                properties:
+                  name:
+                    type: string
+                    description: The app's name, at most 100 characters and not blank.
+                    maxLength: 100
+                    examples:
+                    - Match Predictor
+                  url:
+                    type: string
+                    description: The app's https address, at most 2048 characters, with no user name, query or fragment.
+                    examples:
+                    - https://acme-000747.example.dev
         widgets:
           type: object
           description: "The site's `config/widgets.json`, the widgets the site uses: `version` 1 and `widgets`, at most 50 entries. Each entry is a recipe, with its `id`, `slug`, `prefix` (the slug, `_` and a 6-character hash) and the `version` the site was built from, or a package widget, with its `package` and `type`; each is listed once. Checked when the bundle starts and kept in the published manifest. Omit it for a site that uses no widgets."
@@ -1155,7 +1187,7 @@ components:
         expected_current_bundle_id:
           type: string
           format: uuid
-          description: The bundle the site must still serve for the rollback to go ahead, as an undo of a promote names the promote's `bundle_id`. The check is made again under the lock that moves the pointer. When the site serves neither this bundle nor the one being made current, the rollback is refused with `409` (`live_changed`) and changes nothing. A bundle that is already current answers `200` whatever is named. Omit it to roll back whatever the site serves. Honoured only where Fluid has released site branches to the company; elsewhere it is ignored, a malformed value included.
+          description: The bundle the site must still serve for the rollback to go ahead, as an undo of a promote names the promote's `bundle_id`. The check is made again under the lock that moves the pointer. When the site serves neither this bundle nor the one being made current, the rollback is refused with `409` (`live_changed`) and changes nothing. A bundle that is already current answers `200` whatever is named. Omit it to roll back whatever the site serves. Honoured whenever it is sent, whether or not Fluid has released site branches to the company; where it has not, a malformed value is ignored and the rollback runs without the check.
         confirm_schema_rollback:
           type: string
           format: uuid
@@ -2148,12 +2180,16 @@ components:
           type: object
           additionalProperties: false
           required:
+          - exists
           - reset
           - live_data_fallback
           - copy_live_data_confirmation
           - copy_branch_data_confirmation
           description: The state of the branch's database, for a client to show. A reset or a copy of rows, live's or another branch's, is finished by a background sweep that runs every 15 minutes, after a wait of about a minute, so it can take a quarter of an hour or more, and a copy of rows can take up to ten minutes more.
           properties:
+            exists:
+              type: boolean
+              description: Whether the branch has a database. False for a branch with none, as when the sites gateway is off, and for one whose database was destroyed. A copy of rows from such a branch is refused with 422 `no_source_database`, and a reset of its database is refused too, so a client offers neither. The confirmation texts below are sent either way.
             reset:
               type:
               - object
@@ -3116,6 +3152,28 @@ components:
             recipesReleased:
               type: boolean
               description: Whether Fluid has turned on widget recipes for the member's company. While it is false, every recipe route (read, import, publish, visibility, unpublish) answers 404, and clients offer no recipe action.
+            siteApps:
+              type: array
+              description: The apps the site named by `site_id` lists in its `config/apps.json`, as its saved record holds them, in the order the site listed them. Present only when `site_id` was sent. An app runs on its own, at its own address; the site's pages link it or show it.
+              items:
+                type: object
+                description: One app the site lists.
+                additionalProperties: false
+                required:
+                - name
+                - url
+                properties:
+                  name:
+                    type: string
+                    description: The app's name, as the site gave it.
+                    examples:
+                    - Match Predictor
+                  url:
+                    type: string
+                    format: uri
+                    description: The app's https address, as the site gave it.
+                    examples:
+                    - https://acme-000747.example.dev
         meta:
           "$ref": "#/components/schemas/ResponseMeta"
       required:
@@ -7487,13 +7545,13 @@ paths:
 
         A bundle with server functions has them deployed again with every variable the site holds now, before the site points at it, so a rollback to it can take up to about 20 seconds; a bundle with none asks the sites gateway nothing. A redeploy that fails answers `502`, or `422` (`functions_not_available`) when the sites gateway that answered runs no server functions, and leaves the site on the version it served, so the same rollback can be sent again. A rollback to any bundle, with server functions or without, that comes while the site's variables are being changed or a bundle is being published answers `409` (`busy`) and changes nothing; send it again.
 
-        To undo a promote, send `expected_current_bundle_id` set to the promote's `bundle_id`, and make `replaced_bundle_id` current. The rollback then goes ahead only while the site still serves the bundle named, checked again under the lock that moves the pointer. When the site serves neither that bundle nor the one being made current, it is refused with `409` (`live_changed`) and changes nothing, because the undo would remove the version that went live since. Publish the change you want as a new version instead. Without the field, the rollback makes the bundle current whatever the site serves, which is the right call when picking a version from the history. `expected_current_bundle_id` is honoured only where Fluid has released site branches to the company; elsewhere it is ignored, a malformed value included, and the rollback runs without the check.
+        To undo a promote, send `expected_current_bundle_id` set to the promote's `bundle_id`, and make `replaced_bundle_id` current. The rollback then goes ahead only while the site still serves the bundle named, checked again under the lock that moves the pointer. When the site serves neither that bundle nor the one being made current, it is refused with `409` (`live_changed`) and changes nothing, because the undo would remove the version that went live since. Publish the change you want as a new version instead. Without the field, the rollback makes the bundle current whatever the site serves, which is the right call when picking a version from the history. `expected_current_bundle_id` is honoured whenever it is sent, whether or not Fluid has released site branches to the company; where it has not, a malformed value is ignored and the rollback runs without the check.
 
         After the site points at the bundle, a site that is not a branch, of a company that has site branches released, has its repository follow the rollback, so the undone change does not come back through Git: when the repository's default branch (`main`) is still at the commit of the version that was replaced, Fluid adds one commit on top of it whose files are the restored version's source, never forced. `source_restore` says what happened. A GitHub failure never fails the rollback; the restore is tried again in the background. A resent rollback to the bundle that is already current answers the outcome recorded for it.
 
         Making the site's current bundle current again is safe: it answers the same `200`, with no change, so a request whose answer was lost can be sent again, with `expected_current_bundle_id` or without it. A bundle that is uploading or failed was never published and is refused with `422` (`not_published`). A published bundle that is older than the site's 25 newest published versions and is not its current one is refused with `422` (`not_retained`), because the daily clean-up deletes the files of older versions. A rollback changes the site's database only to undo the renames and rules of the promote it replaces, as set out in the next paragraph. Otherwise a bundle whose manifest has a database `schema` is made current only when the site's active database still serves its code: it holds exactly that schema, or got there from it only by additions (a table, an optional column, an index or a search index), which the sites gateway's schema planner decides. Otherwise it is refused with `422` (`no_database` when the site has no active database, `schema_changed` when the database changed in a way the bundle's code cannot run on). A site a company admin took down is refused with `422` (`taken_down`): a rollback never lifts a take-down.
 
-        An undo that has to put the database back, where the promote renamed a table or column, made a column required, added a unique set, or dropped or retyped data that Fluid saved, is confirmed first. Send `expected_current_bundle_id` as above. Where the latest change to the site's database is that promote's, the request answers `422` (`schema_rollback_unconfirmed`) with `details.schema_apply_id`, `details.steps` (what going back changes, newest change first) and `details.data_lost` (`none`, or what the newer rows lose: the rows added since the promote get no value in a restored column, a retyped column gives the rows that existed their saved values back and converts the rest, and the values that cannot be converted are counted by column, never shown), and changes nothing. When the undo would leave values empty, `details.schema_apply_id` is not the apply log's id but one that also names those values: a value written after the person looked, even in the milliseconds before the change, makes the request answer `schema_rollback_unconfirmed` again with a new id and changes nothing. Show the steps to the person and, after they say yes, send the same request with `confirm_schema_rollback` set to `details.schema_apply_id`. Fluid then puts the database back in one transaction, and moves the site to the bundle only after that. If the move then fails or runs out of time (`busy`, `502` or a timeout), the database stays put back and the site still serves the version it served; send the same request again and it only moves the site. The tables, columns, indexes and search the promote added stay. Promoting the same change again runs the renames and rules again. Only an owner or company admin can confirm; an editor's undo that needs the database changed is refused `schema_changed`. A promote that dropped a column or table or retyped a column is undone from the data Fluid saved when it ran: the column comes back optional, filled by row, and the table comes back with its rows. One with no saved data (it ran before saving, a branch's database copy or an archive restore has none), or whose restore is too big for one database call (`details.reason` `restore_too_big`), is refused `schema_changed`, with `details.step` naming the step. The saved data is dropped once the undo is done, and when the promote's version is no longer one of the 25 newest. This is read only where Fluid has released site branches to the company; elsewhere the field is ignored and such an undo is refused `schema_changed`. If the database change runs out of time, the answer is `409` (`rollback_incomplete`); send the same request again, and Fluid asks the database what it holds and finishes.
+        An undo that has to put the database back, where the promote renamed a table or column, made a column required, added a unique set, or dropped or retyped data that Fluid saved, is confirmed first. Send `expected_current_bundle_id` as above. Where the latest change to the site's database is that promote's, the request answers `422` (`schema_rollback_unconfirmed`) with `details.schema_apply_id`, `details.steps` (what going back changes, newest change first) and `details.data_lost` (`none`, or what the newer rows lose: the rows added since the promote get no value in a restored column, a retyped column gives the rows that existed their saved values back and converts the rest, and the values that cannot be converted are counted by column, never shown), and changes nothing. When the undo would leave values empty, `details.schema_apply_id` is not the apply log's id but one that also names those values: a value written after the person looked, even in the milliseconds before the change, makes the request answer `schema_rollback_unconfirmed` again with a new id and changes nothing. Show the steps to the person and, after they say yes, send the same request with `confirm_schema_rollback` set to `details.schema_apply_id`. Fluid then puts the database back in one transaction, and moves the site to the bundle only after that. If the move then fails or runs out of time (`busy`, `502` or a timeout), the database stays put back and the site still serves the version it served; send the same request again and it only moves the site. The tables, columns, indexes and search the promote added stay. Promoting the same change again runs the renames and rules again. Only an owner or company admin can confirm; an editor's undo that needs the database changed is refused `schema_changed`. A promote that dropped a column or table or retyped a column is undone from the data Fluid saved when it ran: the column comes back optional, filled by row, and the table comes back with its rows. One with no saved data (it ran before saving, a branch's database copy or an archive restore has none), or whose restore is too big for one database call (`details.reason` `restore_too_big`), is refused `schema_changed`, with `details.step` naming the step. The saved data is dropped once the undo is done, and when the promote's version is no longer one of the 25 newest. This is read only where Fluid has released site branches to the company; elsewhere `confirm_schema_rollback` is ignored and such an undo is refused `schema_changed`. If the database change runs out of time, the answer is `409` (`rollback_incomplete`); send the same request again, and Fluid asks the database what it holds and finishes.
 
         While staging is released to the company, an editor of the site (a member who accepted an invitation to edit) rolls back the site and its branch to any earlier published bundle as its owner does, so the editor who promoted a branch can undo the promote with the bundle it replaced. An editor still never publishes a new bundle to the site itself. While staging is not released an editor is refused with `404`, as on a publish.
 
@@ -8090,6 +8148,7 @@ paths:
                     id: '0192f4e5-1a2b-7c3d-8e4f-5a6b7c8d9e01'
                     name: Riley Kim
                   database:
+                    exists: true
                     reset: null
                     live_data_fallback: null
                     copy_live_data_confirmation: This copies live's current rows into this branch and replaces the rows it has. Anyone with Can edit on this site can open the branch and may be able to see the copied rows.
@@ -8174,6 +8233,7 @@ paths:
                     id: '0192f4e5-1a2b-7c3d-8e4f-5a6b7c8d9e01'
                     name: Riley Kim
                   database:
+                    exists: true
                     reset: null
                     live_data_fallback: null
                     copy_live_data_confirmation: This copies live's current rows into this branch and replaces the rows it has. Anyone with Can edit on this site can open the branch and may be able to see the copied rows.
@@ -8247,6 +8307,7 @@ paths:
                     id: '0192f4e5-1a2b-7c3d-8e4f-5a6b7c8d9e01'
                     name: Riley Kim
                   database:
+                    exists: true
                     reset: null
                     live_data_fallback: null
                     copy_live_data_confirmation: This copies live's current rows into this branch and replaces the rows it has. Anyone with Can edit on this site can open the branch and may be able to see the copied rows.
@@ -8552,6 +8613,7 @@ paths:
                     id: '0192f4e5-1a2b-7c3d-8e4f-5a6b7c8d9e01'
                     name: Riley Kim
                   database:
+                    exists: true
                     reset: null
                     live_data_fallback: null
                     copy_live_data_confirmation: This copies live's current rows into this branch and replaces the rows it has. Anyone with Can edit on this site can open the branch and may be able to see the copied rows.
@@ -8657,6 +8719,7 @@ paths:
                     id: '0192f4e5-1a2b-7c3d-8e4f-5a6b7c8d9e01'
                     name: Riley Kim
                   database:
+                    exists: true
                     reset:
                       kind: live_data
                       requested_at: '2026-11-13T10:00:00.000000Z'
@@ -11232,7 +11295,7 @@ paths:
       description: |
         Not released yet: every request answers 404 until Fluid turns on the widget library for the member's company.
 
-        Every widget the member may add to a site, whatever its source: each widget of the company's own widget package, then of the packages of the Droplets the company installed, then, once Fluid releases recipes to the company, the recipes the member may use, newest first. Send `site_id` to have each widget say whether that site's published widget list includes it; the site must be one the member may edit. Adding a widget is the agent's work: this list changes nothing on a site.
+        Every widget the member may add to a site, whatever its source: each widget of the company's own widget package, then of the packages of the Droplets the company installed, then, once Fluid releases recipes to the company, the recipes the member may use, newest first. Send `site_id` to have each widget say whether that site's published widget list includes it; the site must be one the member may edit, or a company site when the member's user is a company admin who may manage the company's sites. The answer then also lists the apps that site uses, in `siteApps`. Adding a widget is the agent's work: this list changes nothing on a site.
       operationId: member_widgets_index
       tags:
       - site-widgets
@@ -11241,7 +11304,7 @@ paths:
       - name: site_id
         in: query
         required: false
-        description: The public id of a site the member may edit. Each widget then carries `usedBySite`.
+        description: The public id of a site the member may edit, or of a company site when the member's user is a company admin who may manage the company's sites. Each widget then carries `usedBySite`.
         schema:
           type: string
       - name: page[cursor]
