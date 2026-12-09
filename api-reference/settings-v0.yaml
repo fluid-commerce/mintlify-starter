@@ -5294,6 +5294,62 @@ components:
           items:
             type: string
       additionalProperties: false
+    CreateStorefrontPreviewHandoffRequest:
+      type: object
+      required:
+        - storefront_preview_handoff
+      properties:
+        storefront_preview_handoff:
+          type: object
+          required:
+            - path
+            - code_challenge
+          properties:
+            path:
+              type: string
+              maxLength: 512
+              description: The page to open, on the company's storefront host, starting with a single slash and including the query string. Spaces, control characters and anything that is not a path on the host are refused.
+            code_challenge:
+              type: string
+              pattern: ^[A-Za-z0-9_-]{43}$
+              description: The S256 code challenge of a random code verifier the browser keeps (RFC 7636). It is the unpadded base64url of the SHA-256 digest of the verifier, 43 characters. The token only redeems with the verifier that this challenge was made from.
+          additionalProperties: false
+      additionalProperties: false
+    StorefrontPreviewHandoff:
+      type: object
+      required:
+        - action_url
+        - token
+        - expires_at
+      properties:
+        action_url:
+          type: string
+          format: uri
+          description: The storefront URL to POST the token to, on the company's storefront host. It carries no token and no query string.
+        token:
+          type: string
+          description: A bearer credential bound to the `code_challenge` that was sent. Send it as the `token` field, with the `code_verifier` field, of an `application/x-www-form-urlencoded` POST to `action_url`; never put either in a URL. It works once, and is of no use without the verifier.
+        expires_at:
+          type: string
+          format: date-time
+          description: When the token stops working, 60 seconds after it was issued.
+      additionalProperties: false
+    StorefrontPreviewHandoffResponse:
+      type: object
+      required:
+        - storefront_preview_handoff
+        - status
+        - meta
+      properties:
+        storefront_preview_handoff:
+          $ref: '#/components/schemas/StorefrontPreviewHandoff'
+        status:
+          type: integer
+          enum:
+            - 201
+        meta:
+          $ref: '#/components/schemas/Meta'
+      additionalProperties: false
     ReservedWord:
       type: object
       required:
@@ -12157,6 +12213,63 @@ paths:
                 $ref: '#/components/schemas/StandardErrorResponse'
         '422':
           description: Invalid payment redirect hosts
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StandardErrorResponse'
+  /api/settings/storefront_preview_handoff:
+    post:
+      summary: Open a page of a protected storefront as the signed-in admin
+      description: |
+        Returns a one-time token and the storefront URL to POST it to. The POST first checks, without using the token up, that it is a token an admin minted for this storefront (signed, unexpired, for this company and host, naming an admin and a code challenge, not already used); anything else gets 401 and no cookie. It then keeps the token and the code verifier in a short-lived encrypted cookie that only `/auth/handoff` sees, named with an id derived from the token's id with a keyed hash (so posting one token again replaces its one cookie), and redirects (303) to `GET /auth/handoff?h=<id>`. The id is not a secret and is not derived from the token: it only says which cookie to read, so two previews opened at once cannot redeem each other's token. A browser holds at most three of these cookies, and a new one replaces the oldest. The token and the verifier are never in any URL. That GET signs the calling company admin in on the company's storefront host and redirects (303) to the requested page. The redeem waits for the GET because a browser sends no SameSite=Lax cookie with a cross-site form POST, so the admin's held storefront session is only seen on the GET. A GET whose id is missing, malformed or unknown is refused like a bad token. fluid-admin opens a blank tab and submits a form to it, so an admin can preview a storefront that a visitor must unlock, without signing in on the storefront first.
+        The token is a bearer credential, so it is returned in the body and never in a URL: a URL would leave it in history, logs and Referer headers. It is also bound to the browser that asked for it, the way a PKCE code is: the browser makes a random code verifier, sends its S256 `code_challenge` here, and sends the verifier itself as the `code_verifier` field next to the `token` in the POST to `action_url`. A copy of this response opens nothing without the verifier, which never leaves the browser. The storefront checks the verifier after it uses the token up, so a wrong or missing verifier burns the token and is refused like a bad token. It works once and stops working after 60 seconds. It is bound to the company, the admin, the storefront host and the page. The session it starts lasts 12 hours and is the admin's, so it opens nothing a visitor could not open as that admin. The response is not cached.
+        The storefront's edge must route `/auth/handoff` (POST and GET) to the application, like the other `/auth/*` routes.
+      tags:
+        - companies
+      operationId: settings_v0_create_storefront_preview_handoff
+      x-fluid-lint-exempt: Joins the unversioned merchant settings API (settings-v0.yaml) beside /api/settings/session_settings on Api::Settings::BaseSettingsController, which the fluid-admin settings pages call with the admin session; a dated path would split one settings surface across two versions.
+      security:
+        - bearer_auth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateStorefrontPreviewHandoffRequest'
+            example:
+              storefront_preview_handoff:
+                path: /home/shop?preview=true
+                code_challenge: E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM
+      responses:
+        '201':
+          description: The action URL and the token to POST to it
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StorefrontPreviewHandoffResponse'
+              example:
+                storefront_preview_handoff:
+                  action_url: https://shop.dundermifflin.com/auth/handoff
+                  token: BAh7CEkiBmMGOgZFVGkB
+                  expires_at: '2026-12-08T14:06:11Z'
+                status: 201
+                meta:
+                  request_id: f3b8c2d1-6a4e-4f7b-9c1d-2e5a8b7c4d90
+                  timestamp: '2026-12-08T14:05:11Z'
+        '401':
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StandardUnauthorizedResponse'
+        '403':
+          description: Not a kept, unlocked admin of the company, missing the application_themes.view permission, the credential is narrowed (on behalf, restricted, impersonation or role switch), or it names no company (a platform-scoped credential)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StandardErrorResponse'
+        '422':
+          description: The storefront is not protected, the path is not a path on the storefront host, or the code_challenge is missing or is not an S256 challenge
           content:
             application/json:
               schema:
