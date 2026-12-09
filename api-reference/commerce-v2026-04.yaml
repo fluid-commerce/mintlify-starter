@@ -112,7 +112,9 @@ components:
         One of the two 409 bodies:
         - the wrapped `ErrorResponse` when `expected_updated_at` mismatched
           the order's current value; `details.current_updated_at` carries
-          the value to re-fetch and echo back on retry
+          the value to re-fetch and echo back on retry. The same body, with
+          `details.code` `tax_quote_stale`, when the order or the edit's tax
+          inputs changed while a tax provider answered
         - a bare `{ status, message }` object when a request with the same
           `Idempotency-Key` is still in flight, or when the key is held
           because an earlier request's outcome is unknown or was confirmed
@@ -1770,10 +1772,17 @@ components:
             "$ref": "#/components/schemas/ErrorResponse"
     Conflict:
       description: |
-        Three cases collapse to this status, in two body shapes:
+        Four cases collapse to this status, in two body shapes:
           - `expected_updated_at` mismatched the order's current value —
             wrapped `ErrorResponse`; `details.current_updated_at` carries
             the value the client should re-fetch and echo back on retry.
+          - The order, or the edit's tax inputs, changed while a tax
+            provider answered — wrapped `ErrorResponse` with `details.code`
+            `tax_quote_stale`, `details.reason` and
+            `details.current_updated_at`. The order was not changed, and any
+            card authorization for the edit was voided. A retry under the same
+            `Idempotency-Key` replays this 409; re-fetch the order, review
+            the edit and send it under a new key.
           - An `Idempotency-Key` is already in flight on another request —
             bare `{ status, message }`. The client should retry once the
             in-flight request completes; the cached response will replay.
@@ -2260,6 +2269,16 @@ paths:
         fresh settlement in `details.settlement`, and nothing is charged,
         refunded or written.
 
+        An admin edit's tax is quoted again. When it comes from a tax
+        provider (Avalara, Sovos or the company's tax droplet), the provider
+        is asked once, with no transaction open and before any card
+        authorization, and the edit applies that answer under the order
+        lock. If the order or the edit's tax inputs changed in between, the
+        answer is `409` `tax_quote_stale`, any authorization is voided and
+        the order is not changed; a retry under the same `Idempotency-Key` replays
+        it, so send the reviewed edit under a new key. A failed tax quote
+        answers `422` `tax_quote_failed`.
+
         With admin order editing on for the company, every edit of the order
         (admin, droplet or system) stores the order's state before and after it.
         The `order_edited` webhook payload then carries `order_edit`, beside
@@ -2512,9 +2531,18 @@ paths:
 
         Authentication and authorization match the create endpoint
         (`orders.update`, company-scoped). Validation and business errors
-        return the same shapes (400 / 422). Variant / item / discount
-        lookups still happen, so 422s match what a real commit would
-        produce -- there is no "preview passed but commit failed" gap.
+        return the same shapes as the create endpoint's 400 and 422.
+        Variant, item and discount lookups still happen, so a 422 matches
+        what a real commit would produce.
+
+        A requoting edit whose tax comes from a tax provider (Avalara,
+        Sovos or the company's tax droplet) asks the provider once, with no
+        transaction open, and applies that answer to the edit. If the order
+        was saved while the provider answered, or the edit's tax inputs no
+        longer match what was quoted, the answer is `409` with
+        `details.code` `tax_quote_stale` and `details.current_updated_at`.
+        The order is not changed; send the preview again. A failed tax quote
+        answers `422` with `details.code` `tax_quote_failed`.
       tags:
       - order_edits
       security:
@@ -2579,5 +2607,31 @@ paths:
           "$ref": "#/components/responses/Forbidden"
         '404':
           "$ref": "#/components/responses/NotFound"
+        '409':
+          description: |
+            `tax_quote_stale`: the order was saved, or the edit's tax inputs
+            changed, while the tax provider answered. `details.reason` names
+            what changed and `details.current_updated_at` is the order's
+            `updated_at` as read. The order is not changed; send the preview
+            again.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+              examples:
+                tax_quote_stale:
+                  summary: The order changed while its tax was quoted
+                  value:
+                    error:
+                      message: The order changed while its tax was being quoted.
+                        Review the edit and send it again.
+                      details:
+                        code: tax_quote_stale
+                        reason: order_changed
+                        current_updated_at: '2026-04-01T12:00:00Z'
+                    status: 409
+                    meta:
+                      request_id: 018f2c1a-8b3a-7e6d-9f10-2a3b4c5d6e7f
+                      timestamp: '2026-04-01T12:00:01Z'
         '422':
           "$ref": "#/components/responses/UnprocessableEntity"
