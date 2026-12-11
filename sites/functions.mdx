@@ -275,6 +275,42 @@ Or use the API, as the Site's owner:
 
 Keep a key on the server. Anything in the Site's build is public, so never put a key in the page.
 
+### With only a company API token
+
+An agent or CI job that has only a company API token can't add a Site API key, so it can publish a `key` function that nothing it holds can call. A schedule needs no key, so a scheduled `key` function still runs. For a server that calls the function, ask an admin to add a key, or, on a public Site, make the function `public` and check a shared secret yourself:
+
+```js functions/partner.js
+// The partner sends the shared secret in X-Partner-Key: Fluid removes Authorization before a function sees it.
+export default async function (request, ctx) {
+  const expected = ctx.secrets.PARTNER_SECRET;
+  const sent = request.headers.get("x-partner-key") ?? "";
+  const enc = new TextEncoder();
+  // Compare SHA-256 digests in full, so the time taken doesn't depend on how much matches.
+  const [a, b] = await Promise.all(
+    [sent, expected ?? ""].map(async (s) => new Uint8Array(await crypto.subtle.digest("SHA-256", enc.encode(s)))),
+  );
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a[i] ^ b[i];
+  if (!expected || diff !== 0) {
+    return Response.json({ error: "unauthorized" }, { status: 401 });
+  }
+  return Response.json({ ok: true });
+}
+```
+
+```bash
+(umask 077; openssl rand -hex 32 > partner-secret)    # keep this file out of the Site's folder
+fluid sites env set PARTNER_SECRET --secret --stdin < partner-secret
+(umask 077; printf 'X-Partner-Key: %s\n' "$(cat partner-secret)" > partner-header)
+curl https://<label>.sites.fluid.app/api/partner -H @partner-header
+```
+
+- Send the secret in a header of your own, such as `X-Partner-Key`. Sent as `Authorization: Bearer`, it never reaches the function, so the call answers `401`.
+- Comparing the two SHA-256 digests in full takes the same time however much of the secret matches. The same code runs in `fluid sites dev`, with `PARTNER_SECRET=…` in `.fluid/secrets.env`.
+- `curl -H @partner-header` reads the header from the file, so the secret isn't in the command line that other users of the machine can list.
+- A `public` function on a private Site answers only the people it's shared with, so this works only on a public Site. Every call runs the function, a refused one included, and counts toward the Site's 600 calls a minute.
+- A Fluid API token is no Site API key. Sent to a `key` function, it gets `401` `fn_key_required`, as if no key was sent.
+
 ## Run a function on a schedule
 
 Give a function a `schedule`, a five-field cron line in UTC: minute, hour, day of month, month and day of week (`0` and `7` are both Sunday). Each field is `*`, a number or a range `a-b`, with an optional `/step`, in a comma list. Names such as `MON` aren't accepted.
@@ -443,7 +479,7 @@ Fluid answers these itself, with a body of `{"error": "<code>"}`. Anything else 
 | Status and code | What it means | What to do |
 | --- | --- | --- |
 | `401` `sign_in_required` | A `signed_in` function was called with no signed-in visitor, or with a key, or the Site itself needs sign-in | Call it from the page with `fluid.fn` once the visitor signs in |
-| `401` `fn_key_required` | A `key` function was called with no Site API key | Send `Authorization: Bearer fsk_…` |
+| `401` `fn_key_required` | A `key` function was called with no Site API key. A Fluid API token or the page's sign-in counts as none | Send `Authorization: Bearer fsk_…`. See [API keys](#api-keys) |
 | `401` `fn_key_invalid` | The key is unknown, revoked, or for another Site | Check the key, or add a new one |
 | `403` `forbidden`, `404` `not_found` | The Site doesn't let this caller open it, such as a guest on a private Site | Share the Site, make it public, or use a key |
 | `404` `fn_not_found` | The Site's published version has no function of that name | Check `config/functions.json` and publish |
