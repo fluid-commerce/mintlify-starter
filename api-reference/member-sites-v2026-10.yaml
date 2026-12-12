@@ -59,6 +59,9 @@ tags:
 - name: site-shares
   x-fluid-section: Members
   description: Who one of the member's sites is shared with, a named member, the member's downline or a segment of the company's members, each with a view or copy permission.
+- name: site-contributors
+  x-fluid-section: Members
+  description: The members who change and publish one of the member's sites beside its owner.
 - name: site-access-requests
   x-fluid-section: Members
   description: The requests other members make to see one of the member's private sites, which the site's owner lists, approves or declines. An approval shares the site with the requester.
@@ -333,6 +336,18 @@ components:
           oneOf:
           - "$ref": "#/components/schemas/SiteIndexing"
           - type: 'null'
+        contributor:
+          type:
+          - string
+          - 'null'
+          enum:
+          - publish
+          - drafts
+          - null
+          description: The member's standing as a contributor of the site. `publish` when they publish it as its owner does, `drafts` when they work on its drafts alone, which the owner publishes, and null when they are no contributor of it, or while site contributors are not released to the company.
+        can_manage_contributors:
+          type: boolean
+          description: Whether the member may add, change and remove the site's contributors, which is the owner of a member's site. Always false while site contributors are not released to the company.
         lock_version:
           type: integer
           maximum: 2147483647
@@ -363,6 +378,8 @@ components:
       - share_url
       - url
       - indexing
+      - contributor
+      - can_manage_contributors
       - lock_version
       - created_at
       - updated_at
@@ -706,6 +723,38 @@ components:
         functions:
           type: object
           description: Server functions, by name (at most 20, each name lowercase letters and digits in hyphen-separated runs, at most 40 characters). Each entry is the function's `config/functions.json` settings and its built ES module, with `module` (`sha256` and `size`, at most 10 MiB), `access` (`public`, `signed_in` or `key`), `cors` (exact origins), `schedule` (a five-field UTC cron line, or null) and `timeoutMs` (1 to 30000). Each module is uploaded as a blob like a file, so the answer's `uploads` include it when the site does not hold it yet. The publish deploys the functions, and is refused with `functions_not_available` where Fluid does not run functions yet. `{}` is none. Each answers at `/api/<name>` and `/api/<name>/<sub-path>` on the site's host (`fluid.fn.fetch`), so a bundle that declares functions may hold no file under `/api/` (`functions_api_path_taken`, naming the file in `details.path`); a bundle with none serves files there.
+        apps:
+          type: object
+          description: "The site's `config/apps.json`, the apps its pages link or show: `version` 1 and `apps`, at most 50 entries, each a `name` and an https `url` with no user name, query or fragment, listed once by its address. Checked when the bundle starts. Kept on the bundle, never in the manifest, and only for a company the widget library is released to; for any other company it is checked and not kept. A site lists them for the widget library's `siteApps`."
+          required:
+          - version
+          - apps
+          properties:
+            version:
+              const: 1
+            apps:
+              type: array
+              description: The apps, at most 50, each address once.
+              maxItems: 50
+              items:
+                type: object
+                description: One app the site links or shows.
+                additionalProperties: false
+                required:
+                - name
+                - url
+                properties:
+                  name:
+                    type: string
+                    description: The app's name, at most 100 characters and not blank.
+                    maxLength: 100
+                    examples:
+                    - Match Predictor
+                  url:
+                    type: string
+                    description: The app's https address, at most 2048 characters, with no user name, query or fragment.
+                    examples:
+                    - https://acme-000747.example.dev
         widgets:
           type: object
           description: "The site's `config/widgets.json`, the widgets the site uses: `version` 1 and `widgets`, at most 50 entries. Each entry is a recipe, with its `id`, `slug`, `prefix` (the slug, `_` and a 6-character hash) and the `version` the site was built from, or a package widget, with its `package` and `type`; each is listed once. Checked when the bundle starts and kept in the published manifest. Omit it for a site that uses no widgets."
@@ -1155,7 +1204,7 @@ components:
         expected_current_bundle_id:
           type: string
           format: uuid
-          description: The bundle the site must still serve for the rollback to go ahead, as an undo of a promote names the promote's `bundle_id`. The check is made again under the lock that moves the pointer. When the site serves neither this bundle nor the one being made current, the rollback is refused with `409` (`live_changed`) and changes nothing. A bundle that is already current answers `200` whatever is named. Omit it to roll back whatever the site serves. Honoured only where Fluid has released site branches to the company; elsewhere it is ignored, a malformed value included.
+          description: The bundle the site must still serve for the rollback to go ahead, as an undo of a promote names the promote's `bundle_id`. The check is made again under the lock that moves the pointer. When the site serves neither this bundle nor the one being made current, the rollback is refused with `409` (`live_changed`) and changes nothing. A bundle that is already current answers `200` whatever is named. Omit it to roll back whatever the site serves. Honoured whenever it is sent, whether or not Fluid has released site branches to the company; where it has not, a malformed value is ignored and the rollback runs without the check.
         confirm_schema_rollback:
           type: string
           format: uuid
@@ -1198,8 +1247,8 @@ components:
           description: |
             - `restored`: Fluid added a commit on `main` whose files are the restored version's source; `commit` is its sha. Its message ends with the trailer `Fluid-Restored-Bundle: <bundle id>`.
             - `pending`: GitHub could not be reached; Fluid tries again in the background. The rollback itself is done.
-            - `main_moved`: `main` was not at the replaced version's commit, because someone pushed to it since, or a push landed while the commit was made; `main` is unchanged.
-            - `unsourced`: the restored or the replaced version records no source commit, or the site has no connected repository; `main` is unchanged.
+            - `main_moved`: `main` was neither at the replaced version's commit nor at a commit Fluid made for a published version (a restore commit or a chat publish), because someone pushed to it since, or a push landed while the commit was made; `main` is unchanged.
+            - `unsourced`: the restored version records no source commit, or the site has no connected repository; `main` is unchanged.
             - `not_needed`: `main` already holds the restored version's commit.
             - `superseded`: the site changed again before a retry ran; `main` is unchanged.
             - `failed`: the retries ended without a commit; `main` is unchanged.
@@ -1599,6 +1648,17 @@ components:
           - string
           - 'null'
           description: The name of the person who published it. Null when that person's account is gone or has no name.
+        rolled_back_at:
+          type:
+          - string
+          - 'null'
+          format: date-time
+          description: When the site was last rolled back to this deployment. Null when it never was.
+        rolled_back_by:
+          type:
+          - string
+          - 'null'
+          description: The name of the person who last rolled the site back to it, by the same rule as `published_by`. Null when it was never rolled back to, or the rollback named no one.
         file_count:
           type: integer
           minimum: 0
@@ -1657,6 +1717,8 @@ components:
       - bundle_id
       - published_at
       - published_by
+      - rolled_back_at
+      - rolled_back_by
       - file_count
       - total_bytes
       - function_names
@@ -2148,12 +2210,16 @@ components:
           type: object
           additionalProperties: false
           required:
+          - exists
           - reset
           - live_data_fallback
           - copy_live_data_confirmation
           - copy_branch_data_confirmation
           description: The state of the branch's database, for a client to show. A reset or a copy of rows, live's or another branch's, is finished by a background sweep that runs every 15 minutes, after a wait of about a minute, so it can take a quarter of an hour or more, and a copy of rows can take up to ten minutes more.
           properties:
+            exists:
+              type: boolean
+              description: Whether the branch has a database. False for a branch with none, as when the sites gateway is off, and for one whose database was destroyed. A copy of rows from such a branch is refused with 422 `no_source_database`, and a reset of its database is refused too, so a client offers neither. The confirmation texts below are sent either way.
             reset:
               type:
               - object
@@ -2218,7 +2284,7 @@ components:
       - database
     SiteBranchCreate:
       type: object
-      description: Optional choices for a branch. Any other field is refused as an unknown field.
+      description: Optional choices for a branch, with `source_branch` and `copy_branch_data` while `SITE_BRANCHES` is on for the company. Any other field is refused as an unknown field.
       additionalProperties: false
       properties:
         slug:
@@ -2234,7 +2300,10 @@ components:
           minLength: 1
           maxLength: 40
           pattern: '^[a-z0-9]+(-[a-z0-9]+)*$'
-          description: 'The slug of a branch of the same site to start the new branch from. Omit it, or send null, to start from live, which is the default; `live` is not a value, because it names no branch. The new branch is a copy of that branch''''s latest published version: its files, its database tables with no rows (to bring that branch''s rows in as well, reset the new branch from it with `source_branch` and `copy_branch_data`, `POST /sites/{site_id}/branches/{slug}/database-reset`), and a Git ref that starts at the commit that version was built from. Edits in a folder that were not published to the source are not included, so publish it first. The source''''s own variables and secrets are not copied. The new branch is still a branch of the site, and promote still goes to live. Needs `SITE_BRANCHES` on for the company: without it the field is refused as an unknown field. A slug that names no branch of the site, or one the caller may not open, is a 404.'
+          description: 'The slug of a branch of the same site to start the new branch from. Omit it, or send null, to start from live, which is the default; `live` is not a value, because it names no branch. The new branch is a copy of that branch''s latest published version: its files, its database tables, and no rows unless `copy_branch_data` is sent (see that field; or reset the new branch later from it with `source_branch` and `copy_branch_data`, `POST /sites/{site_id}/branches/{slug}/database-reset`), and a Git ref that starts at the commit that version was built from. Edits in a folder that were not published to the source are not included, so publish it first. The source''s own variables and secrets are not copied. The new branch is still a branch of the site, and promote still goes to live unless the promote names `into_branch`. Needs `SITE_BRANCHES` on for the company: without it the field is refused as an unknown field. A slug that names no branch of the site, or one the caller may not open, is a 404.'
+        copy_branch_data:
+          type: boolean
+          description: 'Whether to copy the source branch''s current rows into the new branch as well as its tables. Needs `source_branch`: without it, or with a value that is not a boolean, the body is a 422. Omitted or false, the branch has the source''s tables and no rows. Rows are the site''s owner''s to ask for: any other member, an editor who makes the branch as the owner included, is refused with `403` `owner_only` and nothing is made. The branch is made as it always is, with its tables and files, and the answer is `201`: it never waits for rows. Once the branch is ready (`status` `published`, with an active database) its database is fenced for a reset from the source with its rows, which the background sweep copies, so `database.reset` is `{ kind: branch_data, requested_at }` in the answer; until that copy is done the branch''s database serves nothing and a publish to the branch answers `copy_in_progress`. When the branch is not ready as the request ends (`status` `draft`), or the source can no longer be copied from by then (its database became busy, or grew past the limit), the branch is made with its tables only and `database.reset` is null. Nothing is copied later by itself: ask again with a reset from the source. It is the same copy as a reset from a branch: a source of at most 100,000 rows and 256 MiB by its cached usage, one at a time with the copies of live''s rows, tried again once and then ended as a reset to the source''s tables only (`database.live_data_fallback` says why). It is not a snapshot: a row written to the source while it runs may or may not be in the branch. Rows copied into the source from live are copied too. Show the source branch''s `database.copy_branch_data_confirmation` and have the person confirm it before sending the request. Needs `SITE_BRANCHES` on for the company: without it the field is refused as an unknown field.'
     SiteBranchEnvelope:
       type: object
       description: One branch.
@@ -2252,7 +2321,7 @@ components:
       - meta
     SiteBranchPromote:
       type: object
-      description: The optional confirmation of a promote. Send `confirm_migrations`, from a `422` `destructive_change_unconfirmed` refusal, after the person said yes, with the refusal's `bundle_id` when you have it; omit both otherwise. Send `confirm_unsourced_live` as `true` with the refusal's `live_bundle_id`, from a `409` `live_unsourced` refusal with `details.confirmable`, after the person said yes, to promote over a live version published without its source. Any other field is refused as an unknown field.
+      description: The optional confirmation of a promote. Send `confirm_migrations`, from a `422` `destructive_change_unconfirmed` refusal, after the person said yes, with the refusal's `bundle_id` when you have it; omit both otherwise. Send `confirm_unsourced_live` as `true` with the refusal's `live_bundle_id`, from a `409` `live_unsourced` refusal with `details.confirmable`, after the person said yes, to promote over a live version published without its source. Send `into_branch` to promote into another branch of the site instead of live, and `confirm_no_undo` when the answer asked for it. Any other field is refused as an unknown field.
       additionalProperties: false
       properties:
         confirm_migrations:
@@ -2275,6 +2344,19 @@ components:
           type: string
           format: uuid
           description: The live bundle the refusal showed (`details.live_bundle_id`), taken only with `confirm_unsourced_live` set to `true`, which needs it. The promote goes ahead only while that bundle is still the live one; when another version went live since, it is refused again with `409` `live_unsourced` naming the new `details.live_bundle_id` (or `live_changed` if the new version has a source the branch lacks), so the person confirms what is live now.
+        into_branch:
+          type:
+          - string
+          - 'null'
+          minLength: 1
+          maxLength: 40
+          pattern: '^[a-z0-9]+(-[a-z0-9]+)*$'
+          description: |
+            The slug of another branch of the same site to promote into instead of live. Omit it, or send null, to promote to live, which is the default and what every promote did before this field; `live` is not a value, because it names no branch. Nothing records which branch a branch was made from, so the target is named every time. The target may be any other branch of the site that has a Git ref, and the person must be allowed to promote both branches. Taken only while Fluid has released site branches to the company (the `SITE_BRANCHES` company flag); elsewhere it is refused as an unknown field. It is refused with `confirm_unsourced_live` and `live_bundle_id`, because live is not read. A slug that names no branch of the site, or one the person may not open, is a `404`; the branch's own slug is a `422` `into_branch_is_source`.
+        confirm_no_undo:
+          type: boolean
+          description: |
+            Promote into the branch although its undo will be refused. Send `true` only after the person said yes to a `422` `into_branch_undo_unconfirmed` refusal, which lists in `details.irreversible` each step of the schema change that an undo of this promote would refuse, with the reason. `false` is the same as leaving it out. Taken only with `into_branch`.
     SiteBranchBase:
       type: object
       description: The body of a base record takes no field; the base is always the parent's live bundle.
@@ -2379,7 +2461,23 @@ components:
         commit:
           type: string
           pattern: "^[0-9a-f]{40}$"
-          description: The source commit now live, which the parent repository's default branch is at or contains.
+          description: The source commit now live, which the parent repository's default branch is at or contains. For a promote into a branch, the commit now at the target's Git ref.
+        into_branch:
+          type: string
+          description: The slug of the branch the promote went into. Present only for a promote with `into_branch`; then `bundle_id`, `replaced_bundle_id` and `commit` are the target's, and live is untouched.
+        site_id:
+          type: string
+          format: uuid
+          description: The target branch's site id. Present only for a promote into a branch. It is the site the undo is sent to, `POST /sites/{site_id}/bundles/{replaced_bundle_id}/current` with `expected_current_bundle_id` set to `bundle_id`.
+        undo:
+          type:
+          - string
+          - 'null'
+          enum:
+          - possible
+          - refused
+          - null
+          description: What the target's undo of this promote will do. Present only for a promote into a branch. `possible` when it moves the target's version back and reverses its renames, required columns and unique rules, and `refused` when the person confirmed with `confirm_no_undo` a plan the rollback cannot reverse (it is refused `422` `schema_changed` with `details.reason` `step_not_reversible`). Null when nothing changed. It is the verdict of the plan this request ran, so a promote into a database that already holds the schema (sent again after an attempt that applied it and then stopped, or after a reset copied it) plans no steps and is held with `into_branch_undo_unconfirmed` until `confirm_no_undo` is sent, and then answers `refused`, because its undo has no step to reverse. The undo never moves the target's Git ref back.
       required:
       - bundle_id
       - replaced_bundle_id
@@ -3084,6 +3182,28 @@ components:
             recipesReleased:
               type: boolean
               description: Whether Fluid has turned on widget recipes for the member's company. While it is false, every recipe route (read, import, publish, visibility, unpublish) answers 404, and clients offer no recipe action.
+            siteApps:
+              type: array
+              description: The apps the site named by `site_id` lists in its `config/apps.json`, as its saved record holds them, in the order the site listed them. Present only when `site_id` was sent. An app runs on its own, at its own address; the site's pages link it or show it.
+              items:
+                type: object
+                description: One app the site lists.
+                additionalProperties: false
+                required:
+                - name
+                - url
+                properties:
+                  name:
+                    type: string
+                    description: The app's name, as the site gave it.
+                    examples:
+                    - Match Predictor
+                  url:
+                    type: string
+                    format: uri
+                    description: The app's https address, as the site gave it.
+                    examples:
+                    - https://acme-000747.example.dev
         meta:
           "$ref": "#/components/schemas/ResponseMeta"
       required:
@@ -3351,7 +3471,7 @@ components:
           - name
         label:
           type: string
-          description: The audience in words. A member share is the member's name, or "A member" when they have none; a downline share is "Downline of" the member who shared it; a segment share is "Customer in United States", "Customer", "Members in United States" or "All members".
+          description: The audience in words. A member share is the member's name, or "A member" when they have none; a downline share is the name of the member who shared it followed by "'s team", such as "Riley Kim's team", or "A member's team" when they have no name; a segment share is "Customer in United States", "Customer", "Members in United States" or "All members".
         permission:
           type: string
           enum:
@@ -3431,6 +3551,329 @@ components:
         pinned:
           type: boolean
           description: Whether the share pins the site in the menu of every member it matches.
+    SiteContributor:
+      type: object
+      additionalProperties: false
+      description: A member of the company who changes the site's drafts and, while `publishes` is true, publishes it. A member is named by id and name, never by email address.
+      properties:
+        id:
+          type: string
+          format: uuid
+          description: The contributor's id.
+        member:
+          type: object
+          additionalProperties: false
+          description: The member.
+          properties:
+            id:
+              type: string
+              format: uuid
+              description: The member's id.
+            name:
+              type:
+              - string
+              - 'null'
+              description: The member's name, or null when none is set.
+          required:
+          - id
+          - name
+        member_type:
+          type:
+          - object
+          - 'null'
+          additionalProperties: false
+          description: The member's type, or null when they have none.
+          properties:
+            id:
+              type: string
+              format: uuid
+              description: The member type's id.
+            name:
+              type: string
+              description: The member type's name.
+          required:
+          - id
+          - name
+        publishes:
+          type: boolean
+          description: Whether they publish the site, or work on its drafts only.
+        left_at:
+          type:
+          - string
+          - 'null'
+          format: date-time
+          description: When the member left the company (discarded, locked or set inactive), or null. A member who left stops publishing for good, until the owner turns it on again.
+        created_at:
+          type: string
+          format: date-time
+          description: When they were added.
+      required:
+      - id
+      - member
+      - member_type
+      - publishes
+      - left_at
+      - created_at
+    SiteContributorInvitation:
+      type: object
+      additionalProperties: false
+      description: An invitation to a member of the company to contribute to the site. The member accepts it from the email it sends. A member is named by id and name, never by email address.
+      properties:
+        id:
+          type: string
+          format: uuid
+          description: The invitation's id.
+        member:
+          "$ref": "#/components/schemas/SiteContributor/properties/member"
+        member_type:
+          "$ref": "#/components/schemas/SiteContributor/properties/member_type"
+        publishes:
+          type: boolean
+          description: Whether the offer is to publish the site, or to change its drafts only.
+        state:
+          type: string
+          enum:
+          - pending
+          - accepted
+          - declined
+          - revoked
+          - superseded
+          description: Where the invitation stands.
+        sent_at:
+          type: string
+          format: date-time
+          description: When it was last sent.
+        expires_at:
+          type: string
+          format: date-time
+          description: When it can no longer be accepted.
+      required:
+      - id
+      - member
+      - member_type
+      - publishes
+      - state
+      - sent_at
+      - expires_at
+    SiteContributorInvitationEnvelope:
+      type: object
+      description: One contributor invitation.
+      properties:
+        status:
+          type: integer
+          description: HTTP status code (mirrors the response status line).
+        data:
+          "$ref": "#/components/schemas/SiteContributorInvitation"
+        meta:
+          "$ref": "#/components/schemas/ResponseMeta"
+      required:
+      - status
+      - data
+      - meta
+    SiteContributorInvitationsEnvelope:
+      type: object
+      description: The site's contributor invitations that may still be answered, newest sent first.
+      properties:
+        status:
+          type: integer
+          description: HTTP status code (mirrors the response status line).
+        data:
+          type: array
+          description: Every pending contributor invitation of the site.
+          items:
+            "$ref": "#/components/schemas/SiteContributorInvitation"
+        meta:
+          "$ref": "#/components/schemas/ResponseMeta"
+      required:
+      - status
+      - data
+      - meta
+    SiteContributorInvitationCreate:
+      type: object
+      additionalProperties: false
+      description: The member to invite and the offer.
+      properties:
+        member_id:
+          type: string
+          format: uuid
+          description: The member of the company to invite.
+        publishes:
+          type: boolean
+          default: true
+          description: true to offer publishing, false for drafts only.
+      required:
+      - member_id
+    SiteContributorEnvelope:
+      type: object
+      description: One contributor.
+      properties:
+        status:
+          type: integer
+          description: HTTP status code (mirrors the response status line).
+        data:
+          "$ref": "#/components/schemas/SiteContributor"
+        meta:
+          "$ref": "#/components/schemas/ResponseMeta"
+      required:
+      - status
+      - data
+      - meta
+    SiteContributorActivityEvent:
+      type: object
+      description: One thing that happened to a site's contributor or contributor invitation.
+      additionalProperties: false
+      properties:
+        kind:
+          type: string
+          enum:
+          - invited
+          - resent
+          - accepted
+          - declined
+          - revoked
+          - publishing_on
+          - publishing_off
+          - left_company
+          - removed
+          description: What happened. `left_company` is the member leaving the company, which turns their publishing off; `revoked` records no actor.
+        at:
+          type: string
+          format: date-time
+          description: When it happened.
+        member:
+          type: object
+          additionalProperties: false
+          description: The member it happened to.
+          properties:
+            id:
+              type: string
+              format: uuid
+              description: The member's id.
+            name:
+              type:
+              - string
+              - 'null'
+              description: The member's name.
+          required:
+          - id
+          - name
+        actor:
+          type:
+          - object
+          - 'null'
+          additionalProperties: false
+          description: Who did it. An admin is named by kind alone (`id` and `name` null); a member by id and name. Null for what no person did (leaving, a revoked invitation).
+          properties:
+            kind:
+              type: string
+              enum:
+              - admin
+              - member
+              description: An admin of the company or a member.
+            id:
+              type:
+              - string
+              - 'null'
+              description: The member's id; null for an admin.
+            name:
+              type:
+              - string
+              - 'null'
+              description: The member's name; null for an admin.
+          required:
+          - kind
+          - id
+          - name
+        invitation_id:
+          type:
+          - string
+          - 'null'
+          format: uuid
+          description: The contributor invitation, for an invitation event.
+        contributor_id:
+          type:
+          - string
+          - 'null'
+          format: uuid
+          description: The contributor, for a contributor event.
+      required:
+      - kind
+      - at
+      - member
+      - actor
+      - invitation_id
+      - contributor_id
+    SiteContributorActivityEnvelope:
+      type: object
+      description: The site's contributors activity, newest first.
+      properties:
+        status:
+          type: integer
+          description: HTTP status code (mirrors the response status line).
+        data:
+          type: array
+          maxItems: 200
+          description: The 200 most recent events.
+          items:
+            "$ref": "#/components/schemas/SiteContributorActivityEvent"
+        meta:
+          "$ref": "#/components/schemas/ResponseMeta"
+      required:
+      - status
+      - data
+      - meta
+    SiteContributorsEnvelope:
+      type: object
+      description: The site's contributors, oldest first, and its group Edit shares.
+      properties:
+        status:
+          type: integer
+          description: HTTP status code (mirrors the response status line).
+        data:
+          type: array
+          description: Every contributor of the site.
+          items:
+            "$ref": "#/components/schemas/SiteContributor"
+        had_edit:
+          type: array
+          description: The site's segment and downline Edit shares, oldest first. They name no person, so no contributor was written for them; shown as "Had Edit" with the label, so whoever manages the site can invite the people they want.
+          items:
+            type: object
+            required:
+            - share_id
+            - audience_kind
+            - label
+            properties:
+              share_id:
+                type: string
+                format: uuid
+                description: The Edit share's id.
+              audience_kind:
+                type: string
+                enum:
+                - segment
+                - downline
+                description: Who the share opens the site to.
+              label:
+                type: string
+                description: The share's label, as the shares list gives it.
+        meta:
+          "$ref": "#/components/schemas/ResponseMeta"
+      required:
+      - status
+      - data
+      - had_edit
+      - meta
+    SiteContributorUpdate:
+      type: object
+      additionalProperties: false
+      description: Whether the contributor publishes the site.
+      properties:
+        publishes:
+          type: boolean
+          description: true to let them publish, false for drafts only.
+      required:
+      - publishes
     SiteShareEnvelope:
       type: object
       description: One share.
@@ -3723,7 +4166,8 @@ components:
           enum:
           - view
           - edit
-          description: What the owner offered. `view` opens the site; `edit` also lets the member work on it with the owner in Mist.
+          - contribute
+          description: What the owner offered. `view` opens the site; `edit` also lets the member work on it with the owner in Mist. `contribute` makes the member a contributor, sent by the site's owner or a company admin; it is accepted only from the email it was sent in (`emailed_to`), and accepting it here answers `422 token_required`.
         site:
           type: object
           additionalProperties: false
@@ -3774,7 +4218,7 @@ components:
           - object
           - 'null'
           additionalProperties: false
-          description: The member who sent the invitation, or null once that member is deleted, when accepting it answers `422` superseded.
+          description: Who sent the invitation, the site's owner or, for a `contribute` invitation, a company admin (named by their account, with no picture); null once the sender is deleted, when accepting it answers `422` superseded.
           properties:
             display_name:
               type: string
@@ -3812,6 +4256,11 @@ components:
           - 'null'
           format: uuid
           description: Id of the share an accept added or found, or null.
+        emailed_to:
+          type:
+          - string
+          - 'null'
+          description: The address a `contribute` invitation's email went to, which holds the link it is accepted from; null for any other role.
       required:
       - id
       - state
@@ -3823,6 +4272,7 @@ components:
       - decided_at
       - created_at
       - share_id
+      - emailed_to
     SiteInvitationEnvelope:
       type: object
       description: One site invitation.
@@ -4132,7 +4582,8 @@ components:
           enum:
           - view
           - edit
-          description: What the member may do with the site. `edit` for a site they may edit, which is their own or one they accepted an invitation to edit, while they may work on its drafts; `view` for every other, including a site shared with them to view.
+          - contribute
+          description: What the member may do with the site. `edit` for a site they may edit, which is their own or one they accepted an invitation to edit, while they may work on its drafts; `view` for every other, including a site shared with them to view. In `contributing_sites`, `contribute` for a site they publish as a contributor and `edit` for one whose drafts alone they work on.
         access:
           "$ref": "#/components/schemas/SiteAccess"
         share_url:
@@ -4274,6 +4725,11 @@ components:
           description: Sites the member removed from their menu that are still shared with them, from their newest 200 such removals, oldest first. Each carries its `removal_id`.
           items:
             "$ref": "#/components/schemas/SiteMenuEntry"
+        contributing_sites:
+          type: array
+          description: The sites the member contributes to, oldest first, each with `role` `contribute` (they publish it) or `edit` (they work on its drafts, which the owner publishes). It has no limit and is apart from the shared sites' limit, so a builder such as the CLI finds a contributed site here. Never pinned, featured or the member's home. Empty while site contributors are not released to the company.
+          items:
+            "$ref": "#/components/schemas/SiteMenuEntry"
         landing_site_id:
           type:
           - string
@@ -4325,6 +4781,7 @@ components:
       - shared_sites
       - recent_sites
       - removed_sites
+      - contributing_sites
       - landing_site_id
       - shared_sites_omitted
       - pin_order
@@ -5031,13 +5488,13 @@ components:
           schema:
             "$ref": "#/components/schemas/ErrorEnvelope"
     BundleRefused:
-      description: The valid member credential is read-only (a member JWT, or a portal JWT minted read-only); the credential belongs to a sandbox test company that cannot be reached now; the request is on the cookie mount, which never serves a site's bundles, with or without the `X-Fluid-Member-Site` header; or an editor's start changes the access declaration, `functions` or `schema` the site serves (`details.error` is `owner_only`).
+      description: 'The valid member credential is read-only (a member JWT, or a portal JWT minted read-only); the credential belongs to a sandbox test company that cannot be reached now; the request is on the cookie mount, which never serves a site''s bundles, with or without the `X-Fluid-Member-Site` header; or an editor''s start changes the access declaration, `functions` or `schema` the site serves (`details.error` is `owner_only`); or a publishing contributor''s start, publish or rollback would put another access declaration in force than the one the site serves (`details.error` is `owner_only` on a start, `access_declaration` on a publish or a rollback): the declaration stays the owner''s, and nothing changed.'
       content:
         application/json:
           schema:
             "$ref": "#/components/schemas/ErrorEnvelope"
     BundleConflict:
-      description: The member already has 5 uploads of the site in progress (`details.error` is `uploads_in_progress`), so nothing was saved and the gateway was not asked; finish one or wait for one to expire, 60 minutes after it started (7 days for an editor's draft). Or the bundle was gone when the gateway answered, because its site was deleted (`superseded`), and no upload URLs are returned.
+      description: The member already has 5 uploads of the site in progress (`details.error` is `uploads_in_progress`), so nothing was saved and the gateway was not asked; finish one or wait for one to expire, 60 minutes after it started (7 days for an editor's draft), or for its refused publish to be idle for 15 minutes. Or the bundle was gone when the gateway answered, because its site was deleted (`superseded`), and no upload URLs are returned.
       content:
         application/json:
           schema:
@@ -5089,7 +5546,7 @@ components:
         Referrer-Policy:
           "$ref": "#/components/headers/PreviewReferrerPolicy"
     Conflict:
-      description: The site, its settings, the page or the file changed since it was read, or a file to be created already exists. Read it again and retry.
+      description: The site, its settings, the page or the file changed since it was read, or a file to be created already exists. Read it again and retry. `error.details.error` is `site_busy` when another request is holding the site and nothing was written; send the same request again.
       content:
         application/json:
           schema:
@@ -5315,6 +5772,22 @@ components:
       schema:
         type: string
         format: uuid
+    ContributorId:
+      name: id
+      in: path
+      required: true
+      description: Id of one of the site's contributors.
+      schema:
+        type: string
+        format: uuid
+    ContributorInvitationId:
+      name: id
+      in: path
+      required: true
+      description: Id of one of the site's contributor invitations.
+      schema:
+        type: string
+        format: uuid
     PageId:
       name: page_id
       in: path
@@ -5449,7 +5922,7 @@ paths:
                     primary_color: "#112233"
                   content_version: '0192f4e5-6f7a-7b8c-9d0e-1f2a3b4c5d68'
                   share_url:
-                  url: https://shop.example.com/sites/rileys-shop
+                  url: https://shop.example.com/home/sites/rileys-shop
                   company_lock: none
                   taken_down_reason: null
                   indexing:
@@ -5457,6 +5930,8 @@ paths:
                     locked: false
                     effective: false
                     indexed: false
+                  contributor: null
+                  can_manage_contributors: true
                   lock_version: 0
                   created_at: '2026-09-01T10:00:00.000000Z'
                   updated_at: '2026-09-01T10:00:00.000000Z'
@@ -5522,7 +5997,7 @@ paths:
                     primary_color: "#112233"
                   content_version: '0192f4e5-6f7a-7b8c-9d0e-1f2a3b4c5d68'
                   share_url:
-                  url: https://shop.example.com/sites/rileys-shop
+                  url: https://shop.example.com/home/sites/rileys-shop
                   company_lock: none
                   taken_down_reason: null
                   indexing:
@@ -5530,6 +6005,8 @@ paths:
                     locked: false
                     effective: false
                     indexed: false
+                  contributor: null
+                  can_manage_contributors: true
                   lock_version: 0
                   created_at: '2026-09-01T10:00:00.000000Z'
                   updated_at: '2026-09-01T10:00:00.000000Z'
@@ -5593,7 +6070,7 @@ paths:
                     primary_color: "#112233"
                   content_version: '0192f4e5-6f7a-7b8c-9d0e-1f2a3b4c5d68'
                   share_url:
-                  url: https://shop.example.com/sites/rileys-shop
+                  url: https://shop.example.com/home/sites/rileys-shop
                   company_lock: none
                   taken_down_reason: null
                   indexing:
@@ -5601,6 +6078,8 @@ paths:
                     locked: false
                     effective: false
                     indexed: false
+                  contributor: null
+                  can_manage_contributors: true
                   lock_version: 0
                   created_at: '2026-09-01T10:00:00.000000Z'
                   updated_at: '2026-09-01T10:00:00.000000Z'
@@ -5683,7 +6162,7 @@ paths:
                     primary_color: "#112233"
                   content_version: '0192f4e5-6f7a-7b8c-9d0e-1f2a3b4c5d68'
                   share_url:
-                  url: https://shop.example.com/sites/rileys-shop
+                  url: https://shop.example.com/home/sites/rileys-shop
                   company_lock: none
                   taken_down_reason: null
                   indexing:
@@ -5691,6 +6170,8 @@ paths:
                     locked: false
                     effective: false
                     indexed: false
+                  contributor: null
+                  can_manage_contributors: true
                   lock_version: 1
                   created_at: '2026-09-01T10:00:00.000000Z'
                   updated_at: '2026-09-01T10:05:00.000000Z'
@@ -5761,7 +6242,7 @@ paths:
         '404':
           "$ref": "#/components/responses/NotFound"
         '409':
-          description: 'The branch is the source of a branch that is not finished yet, or of a reset of another branch''s database that is owed and was requested within the last hour (`source_branch_in_use`): its files, tables, rows or Git ref are still being copied from it. Wait for that branch to finish, or delete it first. Or the site changed since it was read, or another request is changing it: read it again and retry.'
+          description: 'The branch is the source of a branch that is not finished yet, or of a reset of another branch''s database that is owed and was requested within the last hour (`source_branch_in_use`): its files, tables, rows or Git ref are still being copied from it. Wait for that branch to finish, or delete it first. Or the site changed since it was read: read it again and retry. Or another request is changing the site (`error.details.error` is `site_busy`, and nothing was deleted); send the same request again.'
           content:
             application/json:
               schema:
@@ -5804,7 +6285,7 @@ paths:
                     primary_color: "#112233"
                   content_version: '0192f4e5-6f7a-7b8c-9d0e-1f2a3b4c5d99'
                   share_url: https://shop.example.com/sam-lee/sites/rileys-shop
-                  url: https://shop.example.com/sites/rileys-shop
+                  url: https://shop.example.com/home/sites/rileys-shop
                   company_lock: none
                   taken_down_reason: null
                   indexing:
@@ -5812,6 +6293,8 @@ paths:
                     locked: false
                     effective: false
                     indexed: false
+                  contributor: null
+                  can_manage_contributors: true
                   lock_version: 1
                   created_at: '2026-09-01T10:00:00.000000Z'
                   updated_at: '2026-09-01T10:10:00.000000Z'
@@ -5884,7 +6367,7 @@ paths:
                     primary_color: "#112233"
                   content_version: '0192f4e5-6f7a-7b8c-9d0e-1f2a3b4c5e02'
                   share_url:
-                  url: https://shop.example.com/sites/fall-shop
+                  url: https://shop.example.com/home/sites/fall-shop
                   company_lock: none
                   taken_down_reason: null
                   indexing:
@@ -5892,6 +6375,8 @@ paths:
                     locked: false
                     effective: false
                     indexed: false
+                  contributor: null
+                  can_manage_contributors: true
                   lock_version: 0
                   created_at: '2026-09-02T10:00:00.000000Z'
                   updated_at: '2026-09-02T10:00:00.000000Z'
@@ -6319,7 +6804,7 @@ paths:
                   member:
                   member_type:
                   country:
-                  label: Downline of Riley Kim
+                  label: Riley Kim's team
                   permission: copy
                   pinned: false
                   created_at: '2026-09-01T10:05:00.000000Z'
@@ -6382,6 +6867,8 @@ paths:
         Any member may share with any audience, whatever the company's messaging policy says, so with a kept member of the company, the member's downline, or a segment. Sharing with oneself, with a member of another company or a member who is no longer kept, with an unknown member type or country, or with a target the audience kind does not take is refused with `422`. A site that is inactive, locked by a company admin or taken down is refused with `422` and `error.details.error` `site_closed`, since no share holder could open it; share it again once it reopens. A request that loses a race with another change to the site's shares, and finds no share for the audience afterwards, is refused with `409`: send it again.
 
         A bearer with write access only: a request on the cookie mount is refused with `403`, with or without an `X-Fluid-Member-Site` header, and so is a member JWT, or a portal JWT minted read-only.
+
+        While site contributors are released to the company, a new `edit` share, or a change to `edit`, is refused with 422 and `error.details.error` `use_contributors`, and the caller adds a contributor instead.
       operationId: member_site_shares_create
       tags:
       - site-shares
@@ -6483,7 +6970,7 @@ paths:
     - "$ref": "#/components/parameters/ShareId"
     patch:
       summary: Change a share's permission
-      description: Changes the permission of a share and nothing else; to change who it names, delete it and add another. A bearer with write access only. A request on the cookie mount, a member JWT and a portal JWT minted read-only are refused with `403`.
+      description: Changes the permission of a share and nothing else; to change who it names, delete it and add another. A bearer with write access only. A request on the cookie mount, a member JWT and a portal JWT minted read-only are refused with `403`. While site contributors are released to the company, a new `edit` share, or a change to `edit`, is refused with 422 and `error.details.error` `use_contributors`, and the caller adds a contributor instead.
       operationId: member_site_shares_update
       tags:
       - site-shares
@@ -6552,6 +7039,413 @@ paths:
           "$ref": "#/components/responses/ReadOnlyCredential"
         '404':
           description: No site of the member's has this id, the site has no such share, or member sites are not enabled for the member's company.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorEnvelope"
+  "/api/member/v2026-10/sites/{site_id}/contributors":
+    parameters:
+    - "$ref": "#/components/parameters/SiteIdPath"
+    get:
+      summary: List a site's contributors
+      description: |
+        The members who change and publish one of the member's sites, oldest first, each with whether they publish and when they left the company, if they did. A contributor is named by id and name, never by email address.
+
+        A bearer only: a request on the cookie mount is refused with `403`, with or without an `X-Fluid-Member-Site` header. A member JWT, which travels in email links, is refused with `403` too. A portal JWT can read.
+      operationId: member_site_contributors_index
+      tags:
+      - site-contributors
+      x-fluid-audience: member
+      responses:
+        '200':
+          description: The site's contributors.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/SiteContributorsEnvelope"
+              example:
+                status: 200
+                data:
+                - id: '0192f4e5-8a01-7b8c-9d0e-1f2a3b4c5da1'
+                  member:
+                    id: '0192f4e5-1a01-7b8c-9d0e-1f2a3b4c5d11'
+                    name: Nathan Cho
+                  member_type:
+                    id: '0192f4e5-1a01-7b8c-9d0e-1f2a3b4c5d77'
+                    name: Rep
+                  publishes: true
+                  left_at:
+                  created_at: '2026-12-01T10:00:00.000000Z'
+                had_edit:
+                - share_id: '0192f4e5-8a01-7b8c-9d0e-1f2a3b4c5db2'
+                  audience_kind: downline
+                  label: Riley Rep's team
+                meta:
+                  request_uuid: '0192f4c8-5b6c-7d74-a3e8-0f1a2b3c4d5e'
+                  timestamp: '2026-12-10T15:08:21Z'
+        '401':
+          "$ref": "#/components/responses/Unauthorized"
+        '403':
+          description: The credential belongs to a sandbox test company that cannot be reached now, it is a member JWT, or the request is on the cookie mount, which never manages contributors.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorEnvelope"
+        '404':
+          description: No site of the member's has this id, the site has no such contributor, or member sites or site contributors are not enabled for the member's company.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorEnvelope"
+  "/api/member/v2026-10/sites/{site_id}/contributors/activity":
+    parameters:
+    - "$ref": "#/components/parameters/SiteIdPath"
+    get:
+      summary: Read a site's contributors activity
+      description: |
+        What happened to one of the member's sites' contributors and contributor invitations, newest first, at most 200 events. It covers invitations sent, resent, accepted, declined and revoked; publishing turned on or off; members who left the company; and contributors removed. An invitation sent again to the same member keeps only its latest decision. An admin who did something is named by kind alone.
+
+        A bearer only: a request on the cookie mount is refused with `403`, with or without an `X-Fluid-Member-Site` header. A member JWT, which travels in email links, is refused with `403` too. A portal JWT can read.
+      operationId: member_site_contributors_activity
+      tags:
+      - site-contributors
+      x-fluid-audience: member
+      responses:
+        '200':
+          description: The site's contributors activity.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/SiteContributorActivityEnvelope"
+              example:
+                status: 200
+                data:
+                - kind: publishing_off
+                  at: '2026-12-10T15:05:00.000000Z'
+                  member:
+                    id: '0192f4e5-1a01-7b8c-9d0e-1f2a3b4c5d11'
+                    name: Nathan Cho
+                  actor:
+                    kind: member
+                    id: '0192f4e5-1a01-7b8c-9d0e-1f2a3b4c5d22'
+                    name: Riley Park
+                  invitation_id:
+                  contributor_id: '0192f4e5-8a01-7b8c-9d0e-1f2a3b4c5da1'
+                meta:
+                  request_uuid: '0192f4c8-5b6c-7d74-a3e8-0f1a2b3c4d5e'
+                  timestamp: '2026-12-10T15:08:21Z'
+        '401':
+          "$ref": "#/components/responses/Unauthorized"
+        '403':
+          description: The credential belongs to a sandbox test company that cannot be reached now, it is a member JWT, or the request is on the cookie mount, which never manages contributors.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorEnvelope"
+        '404':
+          description: No site of the member's has this id, or member sites or site contributors are not enabled for the member's company.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorEnvelope"
+  "/api/member/v2026-10/sites/{site_id}/contributors/{id}":
+    parameters:
+    - "$ref": "#/components/parameters/SiteIdPath"
+    - "$ref": "#/components/parameters/ContributorId"
+    patch:
+      summary: Change whether a contributor publishes
+      description: Turns a contributor's publishing on or off. Turning it off leaves them the site's drafts. Turning it on is refused with `422` and `error.details.error` `member_may_not_act` while the member can't act in the company. A change made since the contributor was read is refused with `409`. A bearer with write access only. A request on the cookie mount, a member JWT and a portal JWT minted read-only are refused with `403`.
+      operationId: member_site_contributors_update
+      tags:
+      - site-contributors
+      x-fluid-audience: member
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              "$ref": "#/components/schemas/SiteContributorUpdate"
+            example:
+              publishes: false
+      responses:
+        '200':
+          description: The changed contributor.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/SiteContributorEnvelope"
+              example:
+                status: 200
+                data:
+                  id: '0192f4e5-8a01-7b8c-9d0e-1f2a3b4c5da1'
+                  member:
+                    id: '0192f4e5-1a01-7b8c-9d0e-1f2a3b4c5d11'
+                    name: Nathan Cho
+                  member_type:
+                    id: '0192f4e5-1a01-7b8c-9d0e-1f2a3b4c5d77'
+                    name: Rep
+                  publishes: false
+                  left_at:
+                  created_at: '2026-12-01T10:00:00.000000Z'
+                meta:
+                  request_uuid: '0192f4c8-5b6c-7d74-a3e8-0f1a2b3c4d5e'
+                  timestamp: '2026-12-10T15:08:21Z'
+        '401':
+          "$ref": "#/components/responses/Unauthorized"
+        '403':
+          "$ref": "#/components/responses/ReadOnlyCredential"
+        '404':
+          description: No site of the member's has this id, the site has no such contributor, or member sites or site contributors are not enabled for the member's company.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorEnvelope"
+        '409':
+          description: The contributor changed since it was read, for example because the member left the company. Read it again.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorEnvelope"
+        '422':
+          description: A missing or non-boolean `publishes`, a field this operation does not take, or publishing asked for a member who can't act in the company.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorEnvelope"
+    delete:
+      summary: Remove a contributor
+      description: Removes a contributor from the site. They lose it on their next request, and their unpublished draft bundles on the site expire. A bearer with write access only. A request on the cookie mount, a member JWT and a portal JWT minted read-only are refused with `403`.
+      operationId: member_site_contributors_destroy
+      tags:
+      - site-contributors
+      x-fluid-audience: member
+      responses:
+        '204':
+          description: The contributor was removed.
+        '401':
+          "$ref": "#/components/responses/Unauthorized"
+        '403':
+          "$ref": "#/components/responses/ReadOnlyCredential"
+        '404':
+          description: No site of the member's has this id, the site has no such contributor, or member sites or site contributors are not enabled for the member's company.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorEnvelope"
+        '409':
+          description: The contributor changed since it was read. Read it again.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorEnvelope"
+  "/api/member/v2026-10/sites/{site_id}/contributor-invitations":
+    parameters:
+    - "$ref": "#/components/parameters/SiteIdPath"
+    get:
+      summary: List a site's contributor invitations
+      description: |
+        The site's contributor invitations that may still be answered, newest sent first, with who is invited and the offer.
+
+        A bearer only: a request on the cookie mount is refused with `403`, with or without an `X-Fluid-Member-Site` header. A member JWT, which travels in email links, is refused with `403` too. A portal JWT can read.
+      operationId: member_site_contributor_invitations_index
+      tags:
+      - site-contributors
+      x-fluid-audience: member
+      responses:
+        '200':
+          description: The site's pending contributor invitations.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/SiteContributorInvitationsEnvelope"
+              example:
+                status: 200
+                data:
+                - id: '0192f4e5-8a01-7b8c-9d0e-1f2a3b4c5db1'
+                  member:
+                    id: '0192f4e5-1a01-7b8c-9d0e-1f2a3b4c5d11'
+                    name: Nathan Cho
+                  member_type:
+                    id: '0192f4e5-1a01-7b8c-9d0e-1f2a3b4c5d77'
+                    name: Rep
+                  publishes: true
+                  state: pending
+                  sent_at: '2026-12-11T10:00:00.000000Z'
+                  expires_at: '2026-12-18T10:00:00.000000Z'
+                meta:
+                  request_uuid: '0192f4c8-5b6c-7d74-a3e8-0f1a2b3c4d5e'
+                  timestamp: '2026-12-11T15:08:21Z'
+        '401':
+          "$ref": "#/components/responses/Unauthorized"
+        '403':
+          description: The credential belongs to a sandbox test company that cannot be reached now, it is a member JWT, or the request is on the cookie mount, which never manages contributors.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorEnvelope"
+        '404':
+          description: No site of the member's has this id, the site has no such contributor invitation, or member sites or site contributors are not enabled for the member's company.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorEnvelope"
+    post:
+      summary: Invite a member to contribute
+      description: Invites a member of the company, picked by id from the members you may share with, to change the site and, with `publishes`, publish it, and emails them a link to accept. A member who already has an invitation to the site in any state has it sent again as this offer. Refused with `422` for yourself, a member who can't act in the company now, a kept contributor (`already_contributor`), or a site that is inactive, locked, taken down or password-protected (`site_closed`). A bearer with write access only.
+      operationId: member_site_contributor_invitations_create
+      tags:
+      - site-contributors
+      x-fluid-audience: member
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              "$ref": "#/components/schemas/SiteContributorInvitationCreate"
+            example:
+              member_id: '0192f4e5-1a01-7b8c-9d0e-1f2a3b4c5d11'
+              publishes: true
+      responses:
+        '201':
+          description: The invitation, pending, with its email sent.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/SiteContributorInvitationEnvelope"
+              example:
+                status: 201
+                data:
+                  id: '0192f4e5-8a01-7b8c-9d0e-1f2a3b4c5db1'
+                  member:
+                    id: '0192f4e5-1a01-7b8c-9d0e-1f2a3b4c5d11'
+                    name: Nathan Cho
+                  member_type:
+                    id: '0192f4e5-1a01-7b8c-9d0e-1f2a3b4c5d77'
+                    name: Rep
+                  publishes: true
+                  state: pending
+                  sent_at: '2026-12-11T10:00:00.000000Z'
+                  expires_at: '2026-12-18T10:00:00.000000Z'
+                meta:
+                  request_uuid: '0192f4c8-5b6c-7d74-a3e8-0f1a2b3c4d5e'
+                  timestamp: '2026-12-11T15:08:21Z'
+        '401':
+          "$ref": "#/components/responses/Unauthorized"
+        '403':
+          "$ref": "#/components/responses/ReadOnlyCredential"
+        '404':
+          description: No site of the member's has this id, the site has no such contributor invitation, or member sites or site contributors are not enabled for the member's company.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorEnvelope"
+        '409':
+          description: Another invitation to this member was sent at the same moment. Send it again.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorEnvelope"
+        '422':
+          description: A missing or unknown member, a field this operation does not take, or a member who can't be invited (see the description).
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorEnvelope"
+        '429':
+          description: Past a send limit, which is 25 pending contributor invitations or 50 contributors on the site, 20 sends an hour from one sender, 3 sends a day to one member for one site, or 200 a day for the company (`error.details.limit` names which); or more than 10 sends a minute from one credential (`details.retry_after` and the `Retry-After` header give the seconds to wait). Try again later.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorEnvelope"
+  "/api/member/v2026-10/sites/{site_id}/contributor-invitations/{id}/resend":
+    parameters:
+    - "$ref": "#/components/parameters/SiteIdPath"
+    - "$ref": "#/components/parameters/ContributorInvitationId"
+    post:
+      summary: Send a contributor invitation again
+      description: Sends the invitation again with its offer, a new link and a new expiry. The earlier link stops working. Refused as creating one is. A bearer with write access only.
+      operationId: member_site_contributor_invitations_resend
+      tags:
+      - site-contributors
+      x-fluid-audience: member
+      responses:
+        '200':
+          description: The invitation, pending again.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/SiteContributorInvitationEnvelope"
+              example:
+                status: 200
+                data:
+                  id: '0192f4e5-8a01-7b8c-9d0e-1f2a3b4c5db1'
+                  member:
+                    id: '0192f4e5-1a01-7b8c-9d0e-1f2a3b4c5d11'
+                    name: Nathan Cho
+                  member_type:
+                    id: '0192f4e5-1a01-7b8c-9d0e-1f2a3b4c5d77'
+                    name: Rep
+                  publishes: true
+                  state: pending
+                  sent_at: '2026-12-11T10:00:00.000000Z'
+                  expires_at: '2026-12-18T10:00:00.000000Z'
+                meta:
+                  request_uuid: '0192f4c8-5b6c-7d74-a3e8-0f1a2b3c4d5e'
+                  timestamp: '2026-12-11T15:08:21Z'
+        '401':
+          "$ref": "#/components/responses/Unauthorized"
+        '403':
+          "$ref": "#/components/responses/ReadOnlyCredential"
+        '404':
+          description: No site of the member's has this id, the site has no such contributor invitation, or member sites or site contributors are not enabled for the member's company.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorEnvelope"
+        '409':
+          description: Another invitation to this member was sent at the same moment. Send it again.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorEnvelope"
+        '422':
+          description: The member can no longer be invited (see creating one).
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorEnvelope"
+        '429':
+          description: Past a send limit, which is 25 pending contributor invitations or 50 contributors on the site, 20 sends an hour from one sender, 3 sends a day to one member for one site, or 200 a day for the company (`error.details.limit` names which); or more than 10 sends a minute from one credential (`details.retry_after` and the `Retry-After` header give the seconds to wait). Try again later.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorEnvelope"
+  "/api/member/v2026-10/sites/{site_id}/contributor-invitations/{id}":
+    parameters:
+    - "$ref": "#/components/parameters/SiteIdPath"
+    - "$ref": "#/components/parameters/ContributorInvitationId"
+    delete:
+      summary: Revoke a contributor invitation
+      description: Revokes the invitation, so its link stops working at once. An accepted invitation is refused with `409`; remove the contributor instead. A bearer with write access only.
+      operationId: member_site_contributor_invitations_destroy
+      tags:
+      - site-contributors
+      x-fluid-audience: member
+      responses:
+        '204':
+          description: The invitation was revoked.
+        '401':
+          "$ref": "#/components/responses/Unauthorized"
+        '403':
+          "$ref": "#/components/responses/ReadOnlyCredential"
+        '404':
+          description: No site of the member's has this id, the site has no such contributor invitation, or member sites or site contributors are not enabled for the member's company.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorEnvelope"
+        '409':
+          description: The invitation was accepted; remove the contributor instead.
           content:
             application/json:
               schema:
@@ -6845,6 +7739,8 @@ paths:
         The member must be a kept member of the company and not the caller. The company's messaging policy does not limit who may be invited. A member the site is already shared with by a member share answers `422` `already_shared`. A site that is inactive, locked by a company admin or taken down answers `422` `site_closed`, since no share holder could open it; invite again once it reopens. A branch takes no invitations.
 
         A bearer only, as sharing is: a request on the cookie mount is refused with `403`, with or without an `X-Fluid-Member-Site` header, and so is a member JWT. It answers `404` while member sites are not enabled for the member's company. A portal JWT minted read-only is refused with `403`.
+
+        While site contributors are released to the company, an `edit` invitation is refused with 422 and `error.details.error` `use_contributors`, since accepting one writes an Edit share, and the owner invites a contributor instead. A pending `edit` invitation can still be accepted.
       operationId: member_site_invitations_sent_create
       tags:
       - site-invitations
@@ -7072,7 +7968,7 @@ paths:
     post:
       summary: Start a bundle upload
       description: |
-        Starts publishing one of the member's sites as a built static bundle. Rails assigns the bundle id, checks the files against the limits and the content-type allowlist (each route against the files), the access declaration, `schema` and `meta`, records the bundle as uploading for 60 minutes, and asks the sites gateway for signed PUT URLs for the blobs the site does not store yet. Upload each blob to its URL, then publish the bundle. Nothing is served until it is published, and the site's current version keeps serving. A member may have 5 uploads of a site in progress at once, each lasting 60 minutes, so an older upload on another device keeps working; a start finds failed and expired uploads deleted, and a sixth is refused with `409` until one finishes or expires. Published bundles are kept and do not count.
+        Starts publishing one of the member's sites as a built static bundle. Rails assigns the bundle id, checks the files against the limits and the content-type allowlist (each route against the files), the access declaration, `schema` and `meta`, records the bundle as uploading for 60 minutes, and asks the sites gateway for signed PUT URLs for the blobs the site does not store yet. Upload each blob to its URL, then publish the bundle. Nothing is served until it is published, and the site's current version keeps serving. A member may have 5 uploads of a site in progress at once, each lasting 60 minutes, so an older upload on another device keeps working; a start finds failed and expired uploads deleted. At the limit, a start also deletes the member's own uploads whose publish was refused and left idle for 15 minutes, oldest first and only as many as it needs, never one a schema apply holds, an editor's draft, or one no publish was sent for, so a publish sent again for a deleted one is refused with `409` (`superseded`). A sixth is refused with `409` only when none of the five has a publish refused and left idle, until one finishes, expires or goes idle. Published bundles are kept and do not count.
 
         An editor of the site (a member who accepted an invitation to edit) starts a draft: it lasts 7 days, counts toward the editor's own 5, and only the owner publishes it. Its access declaration, `functions` and `schema` must be the ones the site serves (none when it serves none), or the start is refused with `403` (`details.error` is `owner_only`, `details.path` names the part): those stay the owner's to change. While staging is released to the company, an editor of a site's branch starts and publishes there as its owner does, with none of these rules.
 
@@ -7176,7 +8072,7 @@ paths:
                 data:
                   handoff: 9pQe3LkZ2bW7xR4tYc8vN1mH
                   redeem_url: https://shop.example.com/auth/redeem
-                  site_url: https://shop.example.com/sites/align-picks
+                  site_url: https://shop.example.com/home/sites/align-picks
                   expires_at: '2026-11-10T10:01:00.000Z'
                 meta:
                   request_uuid: '0192f4c8-5b6c-7d74-a3e8-0f1a2b3c4d5e'
@@ -7292,6 +8188,8 @@ paths:
 
         A site with no repository yet has one made from the static site template, and the request answers `409` `repo_not_ready` until GitHub has made it; ask again shortly. When the repository could not be made (no GitHub organization has room for it, or GitHub refused to create it), the request answers `503` `repo_unavailable` instead: stop asking and publish again later. Each request asks for the repository again without waiting for GitHub, so a later one succeeds once it can be made. The first bundle upload of a site makes its repository too.
 
+        A publishing contributor of a bundle site (one that serves a published bundle) gets a credential with `access` `read`: they clone and fetch the site's source and never push it. A contributor gets none for a branch, a Liquid site or a site not yet published, and a drafts contributor gets none at all. A contributor's request never makes the repository: a site with none answers `404`, and the owner's next request makes it.
+
         Bearer only: a request on the cookie mount is refused with `403`, so a site's own code never gets a token for its source. It answers `404` until the sites gateway is released to the member's company, and for a site the member may not change.
       operationId: member_sites_git_credential_create
       tags:
@@ -7324,7 +8222,7 @@ paths:
               schema:
                 "$ref": "#/components/schemas/ErrorEnvelope"
         '404':
-          description: No site of the member's company has this id, the member may not change it (an editor may only for a branch, while staging is released), or the sites gateway is not released to the member's company.
+          description: No site of the member's company has this id, the member may not change it (an editor may only for a branch, while staging is released; a publishing contributor only for a bundle site that is not a branch and has a repository), the request carries an order email's link credential and the site is not the member's own, or the sites gateway is not released to the member's company.
           content:
             application/json:
               schema:
@@ -7364,7 +8262,7 @@ paths:
 
         A failed step marks the bundle failed and publishes nothing, and the current version keeps serving; start a new bundle to try again. A step that runs out of time (the whole publish has 27 seconds) is a `504` with `publish_timeout`: the bundle stays uploading, the current version keeps serving, and sending the same publish again is safe and finishes what was started. Sending a publish again after it finished, because its answer was lost, is also safe: a bundle that is published and is the site's current version answers the same `200`, with no gateway call and no change.
 
-        Bearer only: a request on the cookie mount is refused with `403`. It answers `404` until the sites gateway is released to the member's company, for a site the member may not change, an editor's included (only the owner publishes, an editor's draft too), and for a bundle that is not the site's. While staging is released to the company, an editor publishes to a site's branch as its owner does.
+        Bearer only: a request on the cookie mount is refused with `403`. It answers `404` until the sites gateway is released to the member's company, for a site the member may not change, an editor's included (only the owner publishes, an editor's draft too), and for a bundle that is not the site's. A publishing contributor publishes as the owner does, a bundle whose access declaration is the one the site serves; any other is refused with `403` (`access_declaration`). While staging is released to the company and site contributors are not, an editor publishes to a site's branch as its owner does.
       operationId: member_sites_bundles_publish
       tags:
       - site-bundles
@@ -7391,7 +8289,7 @@ paths:
                   bundle:
                     id: 0199537f-0000-7000-8000-000000000004
                     manifestSha256: dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd
-                  url: https://shop.example.com/sites/rileys-shop
+                  url: https://shop.example.com/home/sites/rileys-shop
                   share_url: https://shop.example.com/riley-kim/sites/rileys-shop
                 meta:
                   request_uuid: '0192f4c8-5b6c-7d74-a3e8-0f1a2b3c4d5e'
@@ -7403,7 +8301,7 @@ paths:
         '404':
           "$ref": "#/components/responses/BundleNotFound"
         '409':
-          description: The bundle can no longer be published and nothing changed. `details.error` is `superseded` (a newer start deleted it, or another publish of the site changed its database after this one planned its schema change or before it switched; the bundle stays uploading, so send the same publish again and it is planned anew), `schema_change_pending` (another upload's change to the site's database may have run and is not recorded yet; `details.pendingBundle` is that upload's id, and the message says to send it again to finish it, after which this publish can be sent again; nothing was applied and the bundle stays uploading), `copy_in_progress` (the copied bundle's background file transfer or the branch's database copy has not completed; it stays uploading and the same publish may be retried), `not_uploading` (it failed, or is published and no longer the site's current version, as after a rollback), `frame_label_taken` (another site took the frame label at the same moment; send the publish again), or `stale_draft` (an editor's draft whose access declaration, functions or schema, named in `details.path`, differ from the ones the site serves now, because the owner published since the editor started it; publishing it would undo that, so the editor uploads the draft again).
+          description: The bundle can no longer be published and nothing changed. `details.error` is `superseded` (a newer start deleted it, or another publish of the site changed its database after this one planned its schema change or before it switched; the bundle stays uploading, so send the same publish again and it is planned anew), `schema_change_pending` (another upload's change to the site's database may have run and is not recorded yet; `details.pendingBundle` is that upload's id, and the message says to send it again to finish it, after which this publish can be sent again; nothing was applied and the bundle stays uploading), `copy_in_progress` (the copied bundle's background file transfer has not completed, or the branch's database is not active because it is being copied, reset, repaired or restored, and `message` says which; the bundle stays uploading and the same publish may be retried. When the branch's database is waiting for its tables and nothing else is copying it, the publish copies them itself, within its own time limit, and goes on if the copy finishes, so this answer is for a copy that did not finish, for rows that the background sweep copies, or for another run that holds the copy. A database that is being archived or removed, or was removed, answers it too, with a `message` that says so, because waiting does not change that, and the publish cannot go ahead until the site is restored), `not_uploading` (it failed, or is published and no longer the site's current version, as after a rollback), `frame_label_taken` (another site took the frame label at the same moment; send the publish again), `live_changed` (the site serves another version than the one this upload started on, because a promote, a rollback or another publish landed meanwhile; publishing it would undo that, so nothing was changed and the bundle is marked failed; `details.based_on` is the bundle the upload started on, or null when the site served none then and serves one now, and the next step is a new upload from what is live now. An editor's draft is not held to this), or `stale_draft` (an editor's draft whose access declaration, functions or schema, named in `details.path`, differ from the ones the site serves now, because the owner published since the editor started it; publishing it would undo that, so the editor uploads the draft again).
           content:
             application/json:
               schema:
@@ -7455,17 +8353,19 @@ paths:
 
         A bundle with server functions has them deployed again with every variable the site holds now, before the site points at it, so a rollback to it can take up to about 20 seconds; a bundle with none asks the sites gateway nothing. A redeploy that fails answers `502`, or `422` (`functions_not_available`) when the sites gateway that answered runs no server functions, and leaves the site on the version it served, so the same rollback can be sent again. A rollback to any bundle, with server functions or without, that comes while the site's variables are being changed or a bundle is being published answers `409` (`busy`) and changes nothing; send it again.
 
-        To undo a promote, send `expected_current_bundle_id` set to the promote's `bundle_id`, and make `replaced_bundle_id` current. The rollback then goes ahead only while the site still serves the bundle named, checked again under the lock that moves the pointer. When the site serves neither that bundle nor the one being made current, it is refused with `409` (`live_changed`) and changes nothing, because the undo would remove the version that went live since. Publish the change you want as a new version instead. Without the field, the rollback makes the bundle current whatever the site serves, which is the right call when picking a version from the history. `expected_current_bundle_id` is honoured only where Fluid has released site branches to the company; elsewhere it is ignored, a malformed value included, and the rollback runs without the check.
+        To undo a promote, send `expected_current_bundle_id` set to the promote's `bundle_id`, and make `replaced_bundle_id` current. The rollback then goes ahead only while the site still serves the bundle named, checked again under the lock that moves the pointer. When the site serves neither that bundle nor the one being made current, it is refused with `409` (`live_changed`) and changes nothing, because the undo would remove the version that went live since. Publish the change you want as a new version instead. Without the field, the rollback makes the bundle current whatever the site serves, which is the right call when picking a version from the history. `expected_current_bundle_id` is honoured whenever it is sent, whether or not Fluid has released site branches to the company; where it has not, a malformed value is ignored and the rollback runs without the check.
 
         After the site points at the bundle, a site that is not a branch, of a company that has site branches released, has its repository follow the rollback, so the undone change does not come back through Git: when the repository's default branch (`main`) is still at the commit of the version that was replaced, Fluid adds one commit on top of it whose files are the restored version's source, never forced. `source_restore` says what happened. A GitHub failure never fails the rollback; the restore is tried again in the background. A resent rollback to the bundle that is already current answers the outcome recorded for it.
 
         Making the site's current bundle current again is safe: it answers the same `200`, with no change, so a request whose answer was lost can be sent again, with `expected_current_bundle_id` or without it. A bundle that is uploading or failed was never published and is refused with `422` (`not_published`). A published bundle that is older than the site's 25 newest published versions and is not its current one is refused with `422` (`not_retained`), because the daily clean-up deletes the files of older versions. A rollback changes the site's database only to undo the renames and rules of the promote it replaces, as set out in the next paragraph. Otherwise a bundle whose manifest has a database `schema` is made current only when the site's active database still serves its code: it holds exactly that schema, or got there from it only by additions (a table, an optional column, an index or a search index), which the sites gateway's schema planner decides. Otherwise it is refused with `422` (`no_database` when the site has no active database, `schema_changed` when the database changed in a way the bundle's code cannot run on). A site a company admin took down is refused with `422` (`taken_down`): a rollback never lifts a take-down.
 
-        An undo that has to put the database back, where the promote renamed a table or column, made a column required, added a unique set, or dropped or retyped data that Fluid saved, is confirmed first. Send `expected_current_bundle_id` as above. Where the latest change to the site's database is that promote's, the request answers `422` (`schema_rollback_unconfirmed`) with `details.schema_apply_id`, `details.steps` (what going back changes, newest change first) and `details.data_lost` (`none`, or what the newer rows lose: the rows added since the promote get no value in a restored column, a retyped column gives the rows that existed their saved values back and converts the rest, and the values that cannot be converted are counted by column, never shown), and changes nothing. When the undo would leave values empty, `details.schema_apply_id` is not the apply log's id but one that also names those values: a value written after the person looked, even in the milliseconds before the change, makes the request answer `schema_rollback_unconfirmed` again with a new id and changes nothing. Show the steps to the person and, after they say yes, send the same request with `confirm_schema_rollback` set to `details.schema_apply_id`. Fluid then puts the database back in one transaction, and moves the site to the bundle only after that. If the move then fails or runs out of time (`busy`, `502` or a timeout), the database stays put back and the site still serves the version it served; send the same request again and it only moves the site. The tables, columns, indexes and search the promote added stay. Promoting the same change again runs the renames and rules again. Only an owner or company admin can confirm; an editor's undo that needs the database changed is refused `schema_changed`. A promote that dropped a column or table or retyped a column is undone from the data Fluid saved when it ran: the column comes back optional, filled by row, and the table comes back with its rows. One with no saved data (it ran before saving, a branch's database copy or an archive restore has none), or whose restore is too big for one database call (`details.reason` `restore_too_big`), is refused `schema_changed`, with `details.step` naming the step. The saved data is dropped once the undo is done, and when the promote's version is no longer one of the 25 newest. This is read only where Fluid has released site branches to the company; elsewhere the field is ignored and such an undo is refused `schema_changed`. If the database change runs out of time, the answer is `409` (`rollback_incomplete`); send the same request again, and Fluid asks the database what it holds and finishes.
+        An undo that has to put the database back, where the promote renamed a table or column, made a column required, added a unique set, or dropped or retyped data that Fluid saved, is confirmed first. Send `expected_current_bundle_id` as above. Where the latest change to the site's database is that promote's, the request answers `422` (`schema_rollback_unconfirmed`) with `details.schema_apply_id`, `details.steps` (what going back changes, newest change first) and `details.data_lost` (`none`, or what the newer rows lose: the rows added since the version being rolled back changed the database get no value in a restored column, a retyped column gives the rows that existed their saved values back and converts the rest, and the values that cannot be converted are counted by column, never shown), and changes nothing. When the undo would leave values empty, `details.schema_apply_id` is not the apply log's id but one that also names those values: a value written after the person looked, even in the milliseconds before the change, makes the request answer `schema_rollback_unconfirmed` again with a new id and changes nothing. Show the steps to the person and, after they say yes, send the same request with `confirm_schema_rollback` set to `details.schema_apply_id`. Fluid then puts the database back in one transaction, and moves the site to the bundle only after that. If the move then fails or runs out of time (`busy`, `502` or a timeout), the database stays put back and the site still serves the version it served; send the same request again and it only moves the site. The tables, columns, indexes and search the promote added stay. Promoting the same change again runs the renames and rules again. Only an owner or company admin can confirm; an editor's undo that needs the database changed is refused `schema_changed`. A promote that dropped a column or table or retyped a column is undone from the data Fluid saved when it ran: the column comes back optional, filled by row, and the table comes back with its rows. One with no saved data (it ran before saving, a branch's database copy or an archive restore has none), or whose restore is too big for one database call (`details.reason` `restore_too_big`), is refused `schema_changed`, with `details.step` naming the step. The saved data is dropped once the undo is done, and when the promote's version is no longer one of the 25 newest. This is read only where Fluid has released site branches to the company; elsewhere `confirm_schema_rollback` is ignored and such an undo is refused `schema_changed`. If the database change runs out of time, the answer is `409` (`rollback_incomplete`); send the same request again, and Fluid asks the database what it holds and finishes.
 
-        While staging is released to the company, an editor of the site (a member who accepted an invitation to edit) rolls back the site and its branch to any earlier published bundle as its owner does, so the editor who promoted a branch can undo the promote with the bundle it replaced. An editor still never publishes a new bundle to the site itself. While staging is not released an editor is refused with `404`, as on a publish.
+        A publishing contributor of the site rolls it back as its owner does, to a bundle whose access declaration is the one the site serves; any other is refused with `403` (`access_declaration`). It goes ahead only while the site still serves the version it served when the declarations were compared, as if `expected_current_bundle_id` named it: a publish that lands meanwhile refuses it with `409` (`live_changed`). A contributor's rollback never puts the site's database back: an undo that would need it is refused as a schema change is.
 
-        Bearer only: a request on the cookie mount is refused with `403`. It answers `404` until the sites gateway is released to the member's company, for a site the member may not change, an editor's included while staging is not released, and for a bundle that is not the site's.
+        While staging is released to the company and site contributors are not, an editor of the site (a member who accepted an invitation to edit) rolls back the site and its branch to any earlier published bundle as its owner does, so the editor who promoted a branch can undo the promote with the bundle it replaced. An editor still never publishes a new bundle to the site itself. Otherwise an editor is refused with `404`, as on a publish.
+
+        Bearer only: a request on the cookie mount is refused with `403`. It answers `404` until the sites gateway is released to the member's company, for a site the member may not change, an editor's included unless staging is released and site contributors are not, and for a bundle that is not the site's.
       operationId: member_sites_bundles_make_current
       tags:
       - site-bundles
@@ -7491,7 +8391,7 @@ paths:
                   bundle:
                     id: 0199537f-0000-7000-8000-000000000004
                     manifestSha256: cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
-                  url: https://shop.example.com/sites/rileys-shop
+                  url: https://shop.example.com/home/sites/rileys-shop
                   share_url: https://shop.example.com/riley-kim/sites/rileys-shop
                   source_restore:
                     state: restored
@@ -8049,7 +8949,7 @@ paths:
                   status: published
                   frame_path: "/accounts/_frame/0192f4e5-8b01-7b8c-9d0e-1f2a3b4c5d01"
                   shell_path: "/sites/rileys-shop-staging"
-                  url: https://shop.example.com/sites/rileys-shop-staging
+                  url: https://shop.example.com/home/sites/rileys-shop-staging
                   parent_changed: false
                   git_ref: fluid/branches/0192f4e5-9c12-7d3e-8f4a-6b7c8d9e0f12
                   created_at: '2026-09-03T10:00:00.000000Z'
@@ -8058,6 +8958,7 @@ paths:
                     id: '0192f4e5-1a2b-7c3d-8e4f-5a6b7c8d9e01'
                     name: Riley Kim
                   database:
+                    exists: true
                     reset: null
                     live_data_fallback: null
                     copy_live_data_confirmation: This copies live's current rows into this branch and replaces the rows it has. Anyone with Can edit on this site can open the branch and may be able to see the copied rows.
@@ -8092,6 +8993,8 @@ paths:
         For a gateway-served V1 parent, prepares an independent copy of its current bundle. While branches are released to the company (the `SITE_BRANCHES` company flag), the branch is ready when the request answers. Before it responds, the branch's database is given the parent's tables and indexes (no rows, because a branch's rows are its own, written by using the branch), the files are copied and the branch is published, so the answer's `status` is `published`. Only a gateway failure or timeout in that request leaves the branch a private draft (`status` `draft`); the background sweep then copies what is left and publishes it through the normal bundle publisher, and reading the branch's status shows when it is published. A database schema change on the parent during copying can prevent publication of the captured bundle; the branch remains unserved and its failed bundle is visible through the bundle list. Editing a V1 branch uses its app files and bundle operations, rather than the older Liquid file operations.
 
         Start from another branch. With `source_branch` the branch starts from that branch's latest published version instead of from live (see the field). A branch that is not usable as a source is refused with its own `error`: `source_branch_deleted` (409, it was deleted while the request ran), `source_branch_not_ready` (409, it is a draft or has nothing published yet), `source_branch_unsourced` (422, its published version records no source commit; publish it from its source files), `source_branch_ref_pending` (409, its Git ref is not created yet), `source_branch_database_busy` (409, its database is being copied, reset, restored or changed; try again shortly), `source_branch_database_legacy` (422, its database was copied before migration digests were recorded; reset it with `next_step` `database-reset`, then try again), `source_branch_unsupported` (422, the site is not a gateway site; branch from live) and `source_branch_not_shared` (403, it was made before branches had a Git ref, so nothing can start from it for anyone; start from live, or make that branch again from live so it gets one). A branch made from a source that is behind live starts with `parent_changed` true, and promote is refused with `live_changed` until it is updated from live.
+
+        Copy the source's rows. `copy_branch_data: true` with `source_branch` asks for the source's current rows as well as its tables (see the field). It is the site's owner's request: any other member, an editor who makes the branch as the owner included, is refused with `403` `owner_only` before anything is made. These are asked before anything is made, and a refusal leaves no site, branch, bundle or database behind: `422` `no_source_database` (the source has no database to copy rows from), `422` `branch_data_too_large` (the source's cached usage is over 100,000 rows or 256 MiB; `error.details` holds `rows`, `bytes`, `max_rows`, `max_bytes` and `source_branch`) and `409` `branch_data_shared_with_editors` (the site is shared with people who can edit it, which the product may turn into a refusal). A branch made from a base branch has that branch's tables and no rows unless `copy_branch_data` is sent.
       operationId: member_site_branches_create
       tags:
       - site-branches
@@ -8102,12 +9005,21 @@ paths:
           application/json:
             schema:
               "$ref": "#/components/schemas/SiteBranchCreate"
-            example:
-              slug: qa-fix
-              source_branch: qa
+            examples:
+              from_a_branch:
+                summary: Start from a branch, with its tables and no rows
+                value:
+                  slug: qa-fix
+                  source_branch: qa
+              from_a_branch_with_its_rows:
+                summary: Start from a branch and copy its rows too
+                value:
+                  slug: qa-fix
+                  source_branch: qa
+                  copy_branch_data: true
       responses:
         '201':
-          description: The new private branch. A V1 branch is published when this answers (`status` `published`) unless a gateway failure or timeout interrupted the copy, in which case it is a draft that the background sweep finishes (`status` `draft`). A failed database provisioning attempt keeps the accepted draft for automatic retry; publication waits until its database is ready.
+          description: The new private branch. A V1 branch is published when this answers (`status` `published`) unless a gateway failure or timeout interrupted the copy, in which case it is a draft that the background sweep finishes (`status` `draft`). A failed database provisioning attempt keeps the accepted draft for automatic retry; publication waits until its database is ready. When `copy_branch_data` was sent and the branch is ready, `database.reset` has `kind` `branch_data` and the time of the request while the source's rows are copied; it is null for a branch that was made without the rows (see `copy_branch_data`).
           content:
             application/json:
               schema:
@@ -8122,7 +9034,7 @@ paths:
                   status: published
                   frame_path: "/accounts/_frame/0192f4e5-8b01-7b8c-9d0e-1f2a3b4c5d01"
                   shell_path: "/sites/rileys-shop-staging"
-                  url: https://shop.example.com/sites/rileys-shop-staging
+                  url: https://shop.example.com/home/sites/rileys-shop-staging
                   parent_changed: false
                   git_ref: fluid/branches/0192f4e5-9c12-7d3e-8f4a-6b7c8d9e0f12
                   created_at: '2026-09-03T10:00:00.000000Z'
@@ -8131,6 +9043,7 @@ paths:
                     id: '0192f4e5-1a2b-7c3d-8e4f-5a6b7c8d9e01'
                     name: Riley Kim
                   database:
+                    exists: true
                     reset: null
                     live_data_fallback: null
                     copy_live_data_confirmation: This copies live's current rows into this branch and replaces the rows it has. Anyone with Can edit on this site can open the branch and may be able to see the copied rows.
@@ -8141,7 +9054,7 @@ paths:
         '401':
           "$ref": "#/components/responses/Unauthorized"
         '403':
-          description: 'The valid member credential is read-only (a member JWT, or a portal JWT minted read-only), or belongs to a sandbox test company that cannot be reached now, because sandbox access is turned off for its live company or the live company was deleted. Also `source_branch_not_shared`: the branch to start from was made before branches had a Git ref. Start from live, or make that branch again from live so it gets one.'
+          description: 'The valid member credential is read-only (a member JWT, or a portal JWT minted read-only), or belongs to a sandbox test company that cannot be reached now, because sandbox access is turned off for its live company or the live company was deleted. Also `source_branch_not_shared`: the branch to start from was made before branches had a Git ref. Start from live, or make that branch again from live so it gets one. Also `owner_only`, for `copy_branch_data` sent by a member who does not own the site (an editor included): nothing is made, and the owner asks for the rows.'
           content:
             application/json:
               schema:
@@ -8149,13 +9062,13 @@ paths:
         '404':
           "$ref": "#/components/responses/NotFound"
         '409':
-          description: The site already holds as many branches as it may (`branch_limit`, with the limit in `error.details.limit`), or the slug is taken (`branch_exists`), or the site was being changed and the branch was not made. Delete a branch or choose another slug, or read the site again and retry. Also a branch to start from that is not ready, with `error.details.error` `source_branch_deleted`, `source_branch_not_ready`, `source_branch_ref_pending` or `source_branch_database_busy` (try again shortly, or choose another branch). While `SITE_BRANCHES` is off for the company, a second branch answers `branch_exists` with "The site already has a branch".
+          description: The site already holds as many branches as it may (`branch_limit`, with the limit in `error.details.limit`), or the slug is taken (`branch_exists`), or the site was being changed and the branch was not made (`error.details.error` is `site_busy` when another request held the site before the branch was made; send the same request again). Delete a branch or choose another slug, or read the site again and retry. Also a branch to start from that is not ready, with `error.details.error` `source_branch_deleted`, `source_branch_not_ready`, `source_branch_ref_pending` or `source_branch_database_busy` (try again shortly, or choose another branch). Also `branch_data_shared_with_editors`, for `copy_branch_data` on a site shared with people who can edit it, which the product may turn into a refusal; nothing is made. While `SITE_BRANCHES` is off for the company, a second branch answers `branch_exists` with "The site already has a branch".
           content:
             application/json:
               schema:
                 "$ref": "#/components/schemas/ErrorEnvelope"
         '422':
-          description: The site is a draft, was taken down, or is a branch; the member already owns 25 sites, a branch included unless the company has `SITE_BRANCHES` on; the site holds a file that cannot be copied (such as a binary asset) or more pages than a site may; the slug is malformed or reserved; or the body holds an unknown field, which includes `source_branch` while `SITE_BRANCHES` is off. Also a branch to start from that cannot be used, with `error.details.error` `source_branch_unsourced`, `source_branch_database_legacy` (with `next_step` `database-reset`) or `source_branch_unsupported`; or a malformed `source_branch`.
+          description: The site is a draft, was taken down, or is a branch; the member already owns 25 sites, a branch included unless the company has `SITE_BRANCHES` on; the site holds a file that cannot be copied (such as a binary asset) or more pages than a site may; the slug is malformed or reserved; or the body holds an unknown field, which includes `source_branch` while `SITE_BRANCHES` is off. Also a branch to start from that cannot be used, with `error.details.error` `source_branch_unsourced`, `source_branch_database_legacy` (with `next_step` `database-reset`) or `source_branch_unsupported`; or a malformed `source_branch`. Also `copy_branch_data` that is not a boolean or is sent without `source_branch`, which includes while `SITE_BRANCHES` is off, and with `error.details.error` `no_source_database` (the source has no database) or `branch_data_too_large` (the source holds more than 100,000 rows or 256 MiB; `details` holds `rows`, `bytes`, `max_rows`, `max_bytes` and `source_branch`); nothing is made.
           content:
             application/json:
               schema:
@@ -8195,7 +9108,7 @@ paths:
                   status: published
                   frame_path: "/accounts/_frame/0192f4e5-8b01-7b8c-9d0e-1f2a3b4c5d01"
                   shell_path: "/sites/rileys-shop-staging"
-                  url: https://shop.example.com/sites/rileys-shop-staging
+                  url: https://shop.example.com/home/sites/rileys-shop-staging
                   parent_changed: true
                   git_ref: fluid/branches/0192f4e5-9c12-7d3e-8f4a-6b7c8d9e0f12
                   created_at: '2026-09-03T10:00:00.000000Z'
@@ -8204,6 +9117,7 @@ paths:
                     id: '0192f4e5-1a2b-7c3d-8e4f-5a6b7c8d9e01'
                     name: Riley Kim
                   database:
+                    exists: true
                     reset: null
                     live_data_fallback: null
                     copy_live_data_confirmation: This copies live's current rows into this branch and replaces the rows it has. Anyone with Can edit on this site can open the branch and may be able to see the copied rows.
@@ -8241,7 +9155,7 @@ paths:
         '404':
           "$ref": "#/components/responses/NotFound"
         '409':
-          description: 'The branch is the source of a branch that is not finished yet, or of a reset of another branch''s database that is owed and was requested within the last hour (`source_branch_in_use`): its files, tables, rows or Git ref are still being copied from it. Wait for that branch to finish, or delete it first. Or the site changed since it was read, or another request is changing it: read it again and retry.'
+          description: 'The branch is the source of a branch that is not finished yet, or of a reset of another branch''s database that is owed and was requested within the last hour (`source_branch_in_use`): its files, tables, rows or Git ref are still being copied from it. Wait for that branch to finish, or delete it first. Or the site changed since it was read: read it again and retry. Or another request is changing the site (`error.details.error` is `site_busy`, and nothing was deleted); send the same request again.'
           content:
             application/json:
               schema:
@@ -8348,6 +9262,10 @@ paths:
 
         Anyone who may edit the site's drafts promotes: its owner, and a member with an edit share, who on the branch has the owner's rights. When the branch's schema holds destructive migrations, the first promote is refused with `422` naming them; promote again with `confirm_migrations` once the person said yes.
 
+        Promote into another branch. Send `into_branch` to make the branch's published version the published version of another branch of the site instead, the way `git merge` run on the other branch brings this one in. Omitted or null promotes to live, as above. Live is not read or changed, and both branches need a Git ref. The branch's commit must contain the target's published commit and the head of the target's Git ref, both asked of GitHub; the target's ref is then fast-forwarded to the branch's commit (never forced, and Fluid makes no merge commit), and the branch's bundle is published to the target, held to every rule of a publish of it: its schema is planned from the target's own database and applied, and the target keeps its rows. Every check, the confirmation of destructive migrations and the confirmation below run before the target's ref moves, so a refusal leaves both branches, both databases and both refs as they were. When the target has changes the branch lacks (`409` `into_branch_changed`), update the branch from the target, publish it, and promote again. The person must be allowed to promote both branches. The answer is the target's `bundle_id`, `replaced_bundle_id` and `commit`, with `into_branch`, the target's `site_id` and `undo`.
+
+        Undo a promote into a branch with the target's own rollback: `POST /sites/{site_id}/bundles/{replaced_bundle_id}/current` on the answer's `site_id`, sending `expected_current_bundle_id` set to the answer's `bundle_id`. It moves the target's version back and, after `confirm_schema_rollback`, reverses the target's renames, required columns and unique rules, and it never moves the target's Git ref back, so the target's folder still holds the promoted source. No data dropped or retyped on a branch's database is saved, so an undo of a promote that dropped or retyped a column, added a required column or changed a column's type twice is refused `422` `schema_changed` (`details.reason` `step_not_reversible`, and `details.step`), and the version and the database do not move; publish a fix as a new version instead. Such a promote is held before the target's ref moves, with `422` `into_branch_undo_unconfirmed` and the steps in `details.irreversible`, until the request sends `confirm_no_undo` as `true`; its answer then has `undo` `refused`.
+
         Bearer only: a request on the cookie mount is refused with `403`. It answers `404` unless staging and the sites gateway are released to the member's company, and for a site or branch the member may not promote.
       operationId: member_site_branches_promotions_create
       tags:
@@ -8382,13 +9300,13 @@ paths:
         '401':
           "$ref": "#/components/responses/Unauthorized"
         '403':
-          description: The valid member credential is read-only (a member JWT, or a portal JWT minted read-only); the credential belongs to a sandbox test company that cannot be reached now; or the request is on the cookie mount, which never promotes a branch, with or without the `X-Fluid-Member-Site` header.
+          description: The valid member credential is read-only (a member JWT, or a portal JWT minted read-only); the credential belongs to a sandbox test company that cannot be reached now; or the request is on the cookie mount, which never promotes a branch, with or without the `X-Fluid-Member-Site` header. A promote into a branch is also refused with `403` and `details.error` `into_branch_not_shared` (`details.branch` is its slug) when the branch or the target was made before branches had a Git ref; make that branch again from live so it gets one.
           content:
             application/json:
               schema:
                 "$ref": "#/components/schemas/ErrorEnvelope"
         '404':
-          description: No site of the member's company has this id or no branch this slug, the member may not promote the branch, or staging or the sites gateway is not released to the member's company.
+          description: No site of the member's company has this id or no branch this slug, the member may not promote the branch, or staging or the sites gateway is not released to the member's company. With `into_branch`, also no branch of the site has that slug, or the member may not promote the target.
           content:
             application/json:
               schema:
@@ -8409,6 +9327,15 @@ paths:
             - `migration_edited`: `details.migration_ids` were run on the live site before their steps were recorded, and the branch changed them, or the live site no longer lists them. Only while branches are released. Nothing moved. Put the steps back as live has them, or take the migration out of the schema, and add any change as a migration with a new id.
             - `branch_database_legacy`: the branch's database was copied before migration digests were recorded. Only while branches are released. Nothing moved. Reset it from live (`POST /sites/{site_id}/branches/{slug}/database-reset`; it answers `202` and the copy finishes in the background), publish the branch, and promote again.
             - `database_busy`: a database of the site is being changed or restored. Only while branches are released. Nothing moved. Try again later.
+
+            A promote with `into_branch` is refused with these instead of `live_unsourced`, `live_changed` and `source_changed`, because live is not read. Each is `409` and nothing moved, unless it is `promote_incomplete`:
+
+            - `into_branch_not_ready`: the target is a draft, has nothing published, its Git ref or files or database are still being made, or its Git ref is not on GitHub. Wait for it to finish, or publish it.
+            - `into_branch_unsourced`: the target's published version records no source commit GitHub knows. Publish the target from its source files.
+            - `into_branch_changed`: the branch's commit does not contain the target's published commit (`details.reason` `published`) or the head of its Git ref (`details.reason` `ref`), or its ref moved while the promote ran. Update the branch from the target, publish it, and promote again.
+            - `into_branch_deleted`: the target was deleted before its ref moved. Choose another branch.
+            - `database_busy` also says which database (`details.database`, `branch` or `target`), including for a promote whose branch has no schema while an older upload on the target has a database change waiting to be switched to (its description names that bundle; send it again to finish it, then promote again), and `schema_conflict` names `target` in `details.database` when the schema does not plan on the target's database.
+            - `promote_incomplete`: the target's ref is at the branch's commit but its publish did not finish (`details.cause`, such as `into_branch_changed` for a publish that landed on the target meanwhile, or for an older upload of the target whose database change began meanwhile (its description names the bundle to send again), `into_branch_deleted`, or `destructive_change_unconfirmed` for a plan that changed since it was confirmed). The target's published version is unchanged; send the same promote again. If that attempt applied the target's schema before it stopped, the resend is held with `into_branch_undo_unconfirmed` until `confirm_no_undo` is sent, because its undo has no step to reverse, and while that apply is not recorded yet it answers `database_busy` until the publish that holds it finishes.
           content:
             application/json:
               schema:
@@ -8423,7 +9350,7 @@ paths:
                   request_uuid: '0192f4c8-5b6c-7d74-a3e8-0f1a2b3c4d5e'
                   timestamp: '2026-11-13T10:00:00Z'
         '422':
-          description: The body breaks the contract, or the branch's schema holds destructive migrations nobody confirmed (`details.error` is `destructive_change_unconfirmed`, `details.unconfirmed` their ids and `details.bundle_id` the branch's bundle). The default branch may already be at the branch's commit; live is unchanged. Show the person what would be lost and, if they say yes, promote again with `confirm_migrations` and `bundle_id`.
+          description: The body breaks the contract, or the branch's schema holds destructive migrations nobody confirmed (`details.error` is `destructive_change_unconfirmed`, `details.unconfirmed` their ids and `details.bundle_id` the branch's bundle). The default branch may already be at the branch's commit; live is unchanged. Show the person what would be lost and, if they say yes, promote again with `confirm_migrations` and `bundle_id`. For a promote into a branch nothing has moved, and the refusals are also `into_branch_is_source` (the target is the branch itself), `into_branch_unsupported` (the site is not published through the sites gateway; promote to live) and `into_branch_undo_unconfirmed` (the plan has steps an undo of this promote would refuse, listed in `details.irreversible` as `step` (null when the schema was already applied) and `reason`, because no data dropped or retyped on a branch's database is saved; show them to the person and, if they say yes, promote again with `confirm_no_undo` set to `true`), and `into_branch`, `confirm_no_undo` and the live confirmations are refused as unknown or misplaced fields while branches are not released.
           content:
             application/json:
               schema:
@@ -8487,7 +9414,7 @@ paths:
                   status: published
                   frame_path: "/accounts/_frame/0192f4e5-8b01-7b8c-9d0e-1f2a3b4c5d01"
                   shell_path: "/sites/rileys-shop-staging"
-                  url: https://shop.example.com/sites/rileys-shop-staging
+                  url: https://shop.example.com/home/sites/rileys-shop-staging
                   parent_changed: false
                   git_ref: fluid/branches/0192f4e5-9c12-7d3e-8f4a-6b7c8d9e0f12
                   created_at: '2026-09-03T10:00:00.000000Z'
@@ -8496,6 +9423,7 @@ paths:
                     id: '0192f4e5-1a2b-7c3d-8e4f-5a6b7c8d9e01'
                     name: Riley Kim
                   database:
+                    exists: true
                     reset: null
                     live_data_fallback: null
                     copy_live_data_confirmation: This copies live's current rows into this branch and replaces the rows it has. Anyone with Can edit on this site can open the branch and may be able to see the copied rows.
@@ -8592,7 +9520,7 @@ paths:
                   status: published
                   frame_path: "/accounts/_frame/0192f4e5-8b01-7b8c-9d0e-1f2a3b4c5d01"
                   shell_path: "/sites/rileys-shop-staging"
-                  url: https://shop.example.com/sites/rileys-shop-staging
+                  url: https://shop.example.com/home/sites/rileys-shop-staging
                   parent_changed: false
                   git_ref: fluid/branches/0192f4e5-9c12-7d3e-8f4a-6b7c8d9e0f12
                   created_at: '2026-09-03T10:00:00.000000Z'
@@ -8601,6 +9529,7 @@ paths:
                     id: '0192f4e5-1a2b-7c3d-8e4f-5a6b7c8d9e01'
                     name: Riley Kim
                   database:
+                    exists: true
                     reset:
                       kind: live_data
                       requested_at: '2026-11-13T10:00:00.000000Z'
@@ -9199,6 +10128,7 @@ paths:
                   company_pin_order:
                   - '0192f4e5-6f7a-7b8c-9d0e-1f2a3b4c5d01'
                   home_site_id: '0192f4e5-6f7a-7b8c-9d0e-1f2a3b4c5d67'
+                  contributing_sites: []
                   landing_site_id: '0192f4e5-6f7a-7b8c-9d0e-1f2a3b4c5d67'
                   shared_sites_omitted: 0
                   unread_updates:
@@ -9558,6 +10488,7 @@ paths:
                   decided_at:
                   created_at: '2026-11-10T22:00:00.000000Z'
                   share_id:
+                  emailed_to:
                 meta:
                   request_uuid: '0192f4c8-5b6c-7d74-a3e8-0f1a2b3c4d5e'
                   timestamp: '2026-11-10T22:05:00Z'
@@ -9634,6 +10565,7 @@ paths:
                   decided_at: '2026-11-10T22:05:00.000000Z'
                   created_at: '2026-11-10T22:00:00.000000Z'
                   share_id: '0193a1b2-9f00-7e6f-8a9b-0c1d2e3f4a5c'
+                  emailed_to:
                 meta:
                   request_uuid: '0192f4c8-5b6c-7d74-a3e8-0f1a2b3c4d5e'
                   timestamp: '2026-11-10T22:05:00Z'
@@ -9700,6 +10632,7 @@ paths:
                   decided_at: '2026-11-10T22:05:00.000000Z'
                   created_at: '2026-11-10T22:00:00.000000Z'
                   share_id:
+                  emailed_to:
                 meta:
                   request_uuid: '0192f4c8-5b6c-7d74-a3e8-0f1a2b3c4d5e'
                   timestamp: '2026-11-10T22:05:00Z'
@@ -9766,6 +10699,7 @@ paths:
                   decided_at:
                   created_at: '2026-11-10T22:00:00.000000Z'
                   share_id:
+                  emailed_to:
                 meta:
                   request_uuid: '0192f4c8-5b6c-7d74-a3e8-0f1a2b3c4d5e'
                   timestamp: '2026-11-10T22:05:00Z'
@@ -10911,6 +11845,8 @@ paths:
                   bundle_id: 0199537f-0000-7000-8000-000000000005
                   published_at: '2026-11-05T10:02:00.000Z'
                   published_by: Riley Kim
+                  rolled_back_at:
+                  rolled_back_by:
                   file_count: 12
                   total_bytes: 482113
                   function_names:
@@ -10921,7 +11857,7 @@ paths:
                     schedule: null
                   current: true
                   retained: true
-                  url: https://shop.example.com/sites/rileys-shop
+                  url: https://shop.example.com/home/sites/rileys-shop
                 meta:
                   request_uuid: '0192f4c8-5b6c-7d74-a3e8-0f1a2b3c4d5e'
                   timestamp: '2026-11-05T10:05:00Z'
@@ -11176,7 +12112,7 @@ paths:
       description: |
         Not released yet: every request answers 404 until Fluid turns on the widget library for the member's company.
 
-        Every widget the member may add to a site, whatever its source: each widget of the company's own widget package, then of the packages of the Droplets the company installed, then, once Fluid releases recipes to the company, the recipes the member may use, newest first. Send `site_id` to have each widget say whether that site's published widget list includes it; the site must be one the member may edit. Adding a widget is the agent's work: this list changes nothing on a site.
+        Every widget the member may add to a site, whatever its source: each widget of the company's own widget package, then of the packages of the Droplets the company installed, then, once Fluid releases recipes to the company, the recipes the member may use, newest first. Send `site_id` to have each widget say whether that site's published widget list includes it; the site must be one the member may edit, or a company site when the member's user is a company admin who may manage the company's sites. The answer then also lists the apps that site uses, in `siteApps`. Adding a widget is the agent's work: this list changes nothing on a site.
       operationId: member_widgets_index
       tags:
       - site-widgets
@@ -11185,7 +12121,7 @@ paths:
       - name: site_id
         in: query
         required: false
-        description: The public id of a site the member may edit. Each widget then carries `usedBySite`.
+        description: The public id of a site the member may edit, or of a company site when the member's user is a company admin who may manage the company's sites. Each widget then carries `usedBySite`.
         schema:
           type: string
       - name: page[cursor]
@@ -11545,11 +12481,11 @@ paths:
     parameters:
     - "$ref": "#/components/parameters/SiteIdPath"
     get:
-      summary: Plan a widget recipe's import into one of the member's sites
+      summary: Plan a widget recipe's import into a site the member may change
       description: |
         Not released yet: every request answers 404 until Fluid turns on the widget library and recipes for the member's company.
 
-        The plan for importing a recipe the member may use into a site they may edit: the scopes the site's `config/access.json` lacks, which of the site's scopes viewers other than the owner won't get, the recipe's tables renamed under its prefix, the `config/widgets.json` entry, and the recipe for the member's agent to rebuild in the site's own style. Nothing changes: the agent applies the plan to the site's source, and it goes live through the site's normal publish. The author's migrations are never included. Once a recipe's tables are published they can't be rolled back.
+        The plan for importing a recipe the member may use into a site they may change (one they own, one shared with them to edit, or, when their user is a company admin, a company site or another member's): the scopes the site's `config/access.json` lacks, which of the site's scopes viewers other than the owner won't get, the recipe's tables renamed under its prefix, the `config/widgets.json` entry, and the recipe for the member's agent to rebuild in the site's own style. Nothing changes: the agent applies the plan to the site's source, and it goes live through the site's normal publish. The author's migrations are never included. Once a recipe's tables are published they can't be rolled back.
 
         A first import is refused when a prefixed table already exists on the site, and any import that would take the site past 32 tables. Re-applying a recipe the site's saved widget record already lists plans against its own tables.
 

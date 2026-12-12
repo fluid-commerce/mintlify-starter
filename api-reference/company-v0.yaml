@@ -905,7 +905,12 @@ components:
           schema:
             $ref: '#/components/schemas/StandardErrorResponse'
     UpdateOrderFulfillmentUnprocessable:
-      description: Order cannot be fulfilled or fulfillment is invalid
+      description: |
+        The order is cancelled or held for fraud review, the order is on hold
+        and the request changes `order_items`, or the fulfillment is invalid.
+        A cancelled or fraud-held order refuses every change, including a
+        tracking-only change and a notification resend. Nothing is changed and
+        no notification is sent.
       content:
         application/json:
           schema:
@@ -12453,6 +12458,17 @@ components:
                 - number
                 - integer
                 - 'null'
+            zero_volume:
+              type:
+                - boolean
+                - 'null'
+              description: |
+                Whether an order marked free has its CV and QV set to zero, on
+                the order and on every order item. Applies only when the
+                financial status (or `payment_status`) is `marked_free`; `true`
+                with any other status is refused. Omitted or `null`, the
+                company's `marked_free_zero_volume` checkout setting decides,
+                which is off unless the company turned it on.
             cash_payment:
               type:
                 - object
@@ -17859,7 +17875,7 @@ components:
             points_restored_decimal:
               type: string
               pattern: ^\d+\.\d{4}$
-              description: The redeemed points this refund returned, with four decimal places. Exact for a company that uses fractional points, else the whole figure, such as `500.0000`.
+              description: The redeemed points this refund returned, with four decimal places. Exact, whether or not the company uses fractional points now; a whole return reads whole, such as `500.0000`.
               example: '500.0000'
             points_reclaim_shortfall:
               type: integer
@@ -20458,7 +20474,7 @@ components:
             confirm_early_order:
               type: boolean
               description: |
-                The caller's acknowledgement that an earlier next_bill_date places and charges a new order. Required for a shopper write, or a write from a machine credential (a droplet, partner, company API or client token; rolling out per company), that moves the date earlier than the scheduled one; without it the write is refused with meta.code early_order_confirmation_required. A staff write is not judged.
+                The caller's acknowledgement that an earlier next_bill_date places and charges a new order. Required for a shopper write, or a write from a machine credential (a droplet, partner, company API or client token; rolling out per company), that moves the date earlier than the scheduled one; without it the write is refused with meta.code early_order_confirmation_required. An admin write must confirm too where the admin rollout is on for the company; any other staff write is not judged.
             volume_rep_id:
               type:
                 - integer
@@ -23413,7 +23429,7 @@ components:
           anyOf:
             - $ref: '#/components/schemas/CompanyV0LeadContact'
             - type: 'null'
-          description: Contact the task is about, if any.
+          description: Contact the task is about, if any. Its token, a credential, is always null here.
     CompanyV0MediaComment:
       type: object
       description: A comment on a media item.
@@ -27080,7 +27096,7 @@ components:
               type:
                 - object
                 - 'null'
-              description: Stored fraud screening details. After a review, `review_action` records the decision, the reason and when it was made.
+              description: Stored fraud screening details. After a review, `review_action` records the decision, the reason, when it was made and, for a review made through the API, who made it.
             created_at:
               type:
                 - string
@@ -27165,6 +27181,9 @@ components:
                         - string
                         - 'null'
                       format: date-time
+                    reviewed_by:
+                      type: string
+                      description: Who made a review through the API, as `user:<id>` for the admin, or as `identity:<subject>` when a person acted for that admin. Treat the value as a label, not a format to parse. Absent for a decision the fraud provider made, and for reviews made before this field was added.
             live:
               description: The provider's current record for the order, fetched at request time. Null when the order has no provider order ID or fraud screening is not configured.
               anyOf:
@@ -27207,6 +27226,18 @@ components:
             - string
             - 'null'
           description: Name of the subscription plan.
+        plan:
+          type:
+            - object
+            - 'null'
+          description: The subscription's own plan cadence, with the same keys as Subscription.plan. A bundle shares a bill date, not a plan, so a subscription can bill daily beside a monthly one. Null when the plan is gone.
+          properties:
+            billing_interval:
+              type: integer
+              example: 1
+            billing_interval_unit:
+              type: string
+              example: month
         variant:
           type:
             - object
@@ -33352,7 +33383,7 @@ paths:
     post:
       operationId: commerce_v0_catch_ups_catch_up_actions_execute_post
       summary: Execute a catch-up action
-      description: Carries out the action and marks it `executed`. What the action does, and what the response contains, depends on its `type`. The contact group action reads `group_ids`, the to-do action `task`, and the comment action `kind` and `comment`; the other body fields are not read yet, and other actions need none. Actions with nothing to create return `true`. A link action is marked `resolved`, not `executed`. Requires a user Bearer token for a company admin or rep; admin callers also need the `catchup` update permission.
+      description: Carries out the action and marks it `executed`. What the action does, and what the response contains, depends on its `type`. The contact group action reads `group_ids`, the to-do action `task`, the comment action `kind` and `comment`, the direct message and SMS actions `message`, and the review action `reviews`; other actions need none. Actions with nothing to create return `true`. A link action is marked `resolved`, not `executed`. Requires a user Bearer token for a company admin or rep; admin callers also need the `catchup` update permission. The direct message and SMS actions send a message, so they also need the permission the messages API needs (`messaging` update, or `member.messaging` for a rep).
       tags:
         - catch-ups
       parameters:
@@ -33411,18 +33442,57 @@ paths:
                         - 'null'
                       description: The comment text.
                       example: Thanks for watching!
+                message:
+                  type:
+                    - string
+                    - 'null'
+                  description: Direct message and SMS actions. The message to send. The direct message action sends it to the Member the action names, within the company's Member messaging policy; the SMS action sends it to the action's contact, by SMS when the contact has a phone and by email otherwise. A blank message, a contact with no phone or email, a Member who left the company or whom the policy puts out of reach, or a message that cannot be saved returns 422.
+                  example: Congrats on the new rank!
+                reviews:
+                  type: array
+                  description: Review action. One entry per product in the catch-up's order. An entry with no rating (0 or null) and no body is a skipped product and saves nothing. Each saved entry reviews its order item's product, or updates that product's earlier review. Other keys, such as `relateable_id`, are ignored. No rated or written entry, an item outside the catch-up's order, a rating below 1 or over its type's cap, or a review that cannot be saved returns 422; every entry is checked before the first review saves.
+                  items:
+                    type: object
+                    properties:
+                      item_id:
+                        type:
+                          - integer
+                          - 'null'
+                        description: The id of an item in the catch-up's order.
+                        example: 25
+                      rating:
+                        type:
+                          - integer
+                          - 'null'
+                        description: The rating; 0 or null for none. Otherwise from 1 to 10 for `nps` and 1 to 5 for `likert`.
+                        example: 5
+                      body:
+                        type:
+                          - string
+                          - 'null'
+                        description: The review text.
+                        example: Love it
+                      review_type:
+                        type:
+                          - string
+                          - 'null'
+                        description: '`nps` or `likert`, in any case; any other value takes the default, `likert`.'
+                        example: nps
       responses:
         '200':
           description: Action executed
           content:
             application/json:
               schema:
-                description: '`true`, or what the action created, depending on its type: a task, a conversation, a comment or a share link. The contact group action returns only the contact''s `id`. A to-do or comment action that was already executed returns `null`.'
+                description: '`true`, or what the action created, depending on its type: a task, a conversation, a comment, the saved reviews or a share link. The contact group action returns only the contact''s `id`. A to-do, comment, direct message, SMS or review action that was already executed returns `null`.'
                 anyOf:
                   - type: boolean
                   - type: string
                   - type: object
                     additionalProperties:
+                      $ref: '#/components/schemas/JsonValue'
+                  - type: array
+                    items:
                       $ref: '#/components/schemas/JsonValue'
                   - type: 'null'
               example: true
@@ -33432,8 +33502,14 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/UnauthorizedResponse'
+        '403':
+          description: A direct message or SMS action, and the caller lacks the messaging permission.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StandardForbiddenResponse'
         '422':
-          description: '`group_ids` is not an array of integers, or the action could not be carried out; `error_message` says why. The action stays pending; work done before the failure is not rolled back.'
+          description: '`group_ids` is not an array of integers, or the action could not be carried out; `error_message` says why. The action stays pending. The to-do, comment, direct message and SMS actions keep nothing they wrote; other actions do not roll back work done before the failure.'
           content:
             application/json:
               schema:
@@ -34417,7 +34493,7 @@ paths:
               example:
                 error: Not authorized.
         '422':
-          description: The announcement is invalid, for example a `rank_ids` entry that is not one of the company's ranks.
+          description: The announcement is invalid, for example a `rank_ids` entry that is not one of the company's ranks, or an `application_theme_template_id` that is not one of the company's theme templates.
           content:
             application/json:
               schema:
@@ -34519,7 +34595,7 @@ paths:
               example:
                 error: Not authorized.
         '422':
-          description: The announcement is invalid, for example a `rank_ids` entry that is not one of the company's ranks.
+          description: The announcement is invalid, for example a `rank_ids` entry that is not one of the company's ranks, or an `application_theme_template_id` that is not one of the company's theme templates.
           content:
             application/json:
               schema:
@@ -36921,7 +36997,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/UnauthorizedResponse'
         '422':
-          description: Unsupported non-video overlay or invalid media parameters, including a label id that is not this company's
+          description: Unsupported non-video overlay or invalid media parameters, including a label id or theme template id that is not this company's
           content:
             application/json:
               schema:
@@ -37164,7 +37240,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/UnauthorizedResponse'
         '422':
-          description: Unsupported non-video overlay or invalid media parameters, including a label id that is not this company's
+          description: Unsupported non-video overlay or invalid media parameters, including a label id or theme template id that is not this company's
           content:
             application/json:
               schema:
@@ -37831,6 +37907,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/UnauthorizedResponse'
+        '404':
+          description: The company has no conversation with this id.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StandardErrorResponse'
       security:
         - bearer_auth: []
   /api/company/messaging/conversations/{id}:
@@ -37941,7 +38023,7 @@ paths:
     get:
       operationId: company_v0_company_messaging_recipients_search_get
       summary: Search message recipients
-      description: Searches for people the acting admin can message. By default it searches the company's members, excluding the admin and anyone blocked either way. Set `kind` to `external` to search the admin's contacts instead, or `sms` / `email` to search only contacts with a phone number or email address. Requires a company token with messaging view permission. Uses offset pagination with `page` and `per_page` (default 20); the response is a two-item array of pagination details and recipients. Pass `user[email]` to name the company admin the request acts as; it must match an admin recipient in the company's messaging, or the request is rejected with 403.
+      description: Searches for people the acting admin can message. By default it searches the company's members, excluding the admin and anyone blocked either way. Set `kind` to `external` to search the admin's contacts in this company or with no company instead, or `sms` / `email` to search only contacts with a phone number or email address. Requires a company token with messaging view permission. Uses offset pagination with `page` and `per_page` (default 20); the response is a two-item array of pagination details and recipients. Pass `user[email]` to name the company admin the request acts as; it must match an admin recipient in the company's messaging, or the request is rejected with 403.
       tags:
         - company
       parameters:
@@ -49876,8 +49958,8 @@ paths:
         '404':
           description: |
             No cart has this `cart_token`, or the cart belongs to a company
-            other than the authenticated admin's (`errors.cart`). Nothing was
-            charged.
+            other than the caller's, or the caller is a root admin with no
+            company (`errors.cart`). Nothing was charged.
           content:
             application/json:
               schema:
@@ -50047,7 +50129,7 @@ paths:
     put:
       operationId: commerce_v0_orders_review_order_put
       summary: Review an order
-      description: Records a manual fraud review decision on an order held for review. `approve` releases the order for processing; `cancel` cancels it. The decision, reason and time are saved to the order's fraud check details. Requires a Bearer token with the `orders` update permission, and `cancel` also needs `orders.delete`. Returns 404 when the order does not belong to the caller's company, and 422 when `review_action` is missing or invalid or the decision cannot be applied.
+      description: Records a manual fraud review decision on an order held for review. `approve` releases the order for processing; `cancel` cancels it. The decision, reason and time are saved to the order's fraud check details. Requires an admin login whose role has the `orders` update permission, and `cancel` also needs `orders.delete`. A droplet, company, partner or client token gets 403. Returns 404 when the order does not belong to the caller's company, and 422 when `review_action` is missing or invalid or the decision cannot be applied.
       tags:
         - orders
       parameters:
@@ -50100,6 +50182,7 @@ paths:
                       action: approve
                       reason: Verified billing address with the customer by phone.
                       reviewed_at: '2026-09-14T16:20:03Z'
+                      reviewed_by: user:20977
                   created_at: '2026-09-14T15:40:52Z'
                   updated_at: '2026-09-14T16:20:03Z'
         '401':
@@ -50109,7 +50192,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/UnauthorizedResponse'
         '403':
-          description: The admin's role lacks `orders.update`, or the decision is `cancel` and the role lacks `orders.delete`. The order is unchanged.
+          description: The caller lacks `orders.update`, or the decision is `cancel` and the caller lacks `orders.delete`. A droplet, company, partner or client token that passes those checks still gets 403 (`errors.review_action`), because it has no admin login. The order is unchanged.
           content:
             application/json:
               schema:
@@ -53186,6 +53269,9 @@ paths:
                         quantity: 1
                         original_price: 54.99
                         subscription_plan_name: Monthly Paper Refill
+                        plan:
+                          billing_interval: 1
+                          billing_interval_unit: month
                         variant:
                           id: 70152
                           sku: DM-20LB-CASE
@@ -53202,6 +53288,9 @@ paths:
                         quantity: 2
                         original_price: 12
                         subscription_plan_name: Monthly Merch Drop
+                        plan:
+                          billing_interval: 1
+                          billing_interval_unit: month
                         variant:
                           id: 70188
                           sku: DM-MUG-SCR
@@ -53314,6 +53403,9 @@ paths:
                       quantity: 1
                       original_price: 54.99
                       subscription_plan_name: Monthly Paper Refill
+                      plan:
+                        billing_interval: 1
+                        billing_interval_unit: month
                       variant:
                         id: 70152
                         sku: DM-20LB-CASE
@@ -53330,6 +53422,9 @@ paths:
                       quantity: 2
                       original_price: 12
                       subscription_plan_name: Monthly Merch Drop
+                      plan:
+                        billing_interval: 1
+                        billing_interval_unit: month
                       variant:
                         id: 70188
                         sku: DM-MUG-SCR
@@ -53431,6 +53526,9 @@ paths:
                     quantity: 1
                     original_price: 54.99
                     subscription_plan_name: Monthly Paper Refill
+                    plan:
+                      billing_interval: 1
+                      billing_interval_unit: month
                     variant:
                       id: 70152
                       sku: DM-20LB-CASE
@@ -53447,6 +53545,9 @@ paths:
                     quantity: 2
                     original_price: 12
                     subscription_plan_name: Monthly Merch Drop
+                    plan:
+                      billing_interval: 1
+                      billing_interval_unit: month
                     variant:
                       id: 70188
                       sku: DM-MUG-SCR
@@ -56561,7 +56662,7 @@ paths:
                   description: The date every member bills next, in the members' shared timezone.
                 confirm_early_order:
                   type: boolean
-                  description: The caller's acknowledgement that a next_bill_date earlier than a member's scheduled date places and charges a new order for that member. Required when a machine credential (a droplet, partner, company API or client token; rolling out per company) moves any member earlier; without it the write is refused with meta.code early_order_confirmation_required. An admin editing a profile their own member owns picks dates as its shopper and must confirm too; any other admin is not judged.
+                  description: The caller's acknowledgement that a next_bill_date earlier than a member's scheduled date places and charges a new order for that member. Required when a machine credential (a droplet, partner, company API or client token; rolling out per company) moves any member earlier; without it the write is refused with meta.code early_order_confirmation_required. An admin editing a profile their own member owns picks dates as its shopper and must confirm too; any other admin must confirm where the admin rollout is on for the company, and is not judged otherwise.
       responses:
         '200':
           description: The profile after the change.
@@ -57872,7 +57973,7 @@ paths:
                   description: The date billing resumes for every member.
                 confirm_early_order:
                   type: boolean
-                  description: The caller's acknowledgement that a date earlier than the scheduled one places and charges a new order. An earlier date from a machine credential (a droplet, partner, company API or client token; rolling out per company) without it is refused with 422 and meta.code early_order_confirmation_required; an admin's is not judged. For a subscription paused with no date, the comparison date is the last billed date plus one plan interval.
+                  description: The caller's acknowledgement that a date earlier than the scheduled one places and charges a new order. An earlier date from a machine credential (a droplet, partner, company API or client token; rolling out per company) without it is refused with 422 and meta.code early_order_confirmation_required, and so is an admin's where the admin rollout is on for the company; otherwise an admin's is not judged. For a subscription paused with no date, the comparison date is the last billed date plus one plan interval.
       responses:
         '200':
           description: The profile after the change.
@@ -58836,7 +58937,7 @@ paths:
           schema:
             type: boolean
           required: false
-          description: The caller's acknowledgement that a date earlier than the scheduled one places and charges a new order. A shopper's, or a machine credential (a droplet, partner, company API or client token; rolling out per company)'s, earlier date without it is refused with 422 and meta.code early_order_confirmation_required; a staff request is not judged. For a subscription paused with no date, the comparison date is the last billed date plus one plan interval.
+          description: The caller's acknowledgement that a date earlier than the scheduled one places and charges a new order. A shopper's, or a machine credential (a droplet, partner, company API or client token; rolling out per company)'s, earlier date without it is refused with 422 and meta.code early_order_confirmation_required; an admin's must confirm too where the admin rollout is on for the company, and any other staff request is not judged. For a subscription paused with no date, the comparison date is the last billed date plus one plan interval.
       responses:
         '200':
           description: Success
@@ -59132,7 +59233,7 @@ paths:
                   description: Saved customer address to use for the reactivated subscription.
                 confirm_early_order:
                   type: boolean
-                  description: The caller's acknowledgement that a date earlier than the scheduled one places and charges a new order. Required for a customer's, or a machine credential (a droplet, partner, company API or client token; rolling out per company)'s, next_bill_date or process_immediately earlier than the scheduled date; staff requests are not judged.
+                  description: The caller's acknowledgement that a date earlier than the scheduled one places and charges a new order. Required for a customer's, or a machine credential (a droplet, partner, company API or client token; rolling out per company)'s, next_bill_date or process_immediately earlier than the scheduled date, and for an admin's where the admin rollout is on for the company; other staff requests are not judged.
             example:
               next_bill_date: '2026-10-15'
               address_id: 73518
@@ -59438,7 +59539,7 @@ paths:
           schema:
             type: boolean
           required: false
-          description: The caller's acknowledgement that a date earlier than the scheduled one places and charges a new order. A shopper's, or a machine credential (a droplet, partner, company API or client token; rolling out per company)'s, earlier date without it is refused with 422 and meta.code early_order_confirmation_required; a staff request is not judged. For a subscription paused with no date, the comparison date is the last billed date plus one plan interval.
+          description: The caller's acknowledgement that a date earlier than the scheduled one places and charges a new order. A shopper's, or a machine credential (a droplet, partner, company API or client token; rolling out per company)'s, earlier date without it is refused with 422 and meta.code early_order_confirmation_required; an admin's must confirm too where the admin rollout is on for the company, and any other staff request is not judged. For a subscription paused with no date, the comparison date is the last billed date plus one plan interval.
       responses:
         '200':
           description: Subscription billing resumed
@@ -60986,7 +61087,7 @@ paths:
                       example: '06:00'
                     confirm_early_order:
                       type: boolean
-                      description: The caller's acknowledgement that a date earlier than the scheduled one places and charges a new order. Required when a machine credential (a droplet, partner, company API or client token; rolling out per company) moves the date earlier; without it the request is refused with 422 and `meta.code` `early_order_confirmation_required`. A staff request is not judged.
+                      description: The caller's acknowledgement that a date earlier than the scheduled one places and charges a new order. Required when a machine credential (a droplet, partner, company API or client token; rolling out per company) moves the date earlier; without it the request is refused with 422 and `meta.code` `early_order_confirmation_required`. An admin request must confirm too where the admin rollout is on for the company; any other staff request is not judged.
             example:
               schedule:
                 date: '2026-10-14'
@@ -61585,7 +61686,7 @@ paths:
                 created_at: '2026-09-18T14:05:22Z'
                 contact:
                   id: 48213
-                  token: pX7kQ2mR9vTzL4nB8cWfJ3hY
+                  token: null
                   first_name: Holly
                   last_name: Flax
                   avatar_url: null
@@ -61681,7 +61782,7 @@ paths:
                 created_at: '2026-09-18T14:05:22Z'
                 contact:
                   id: 48213
-                  token: pX7kQ2mR9vTzL4nB8cWfJ3hY
+                  token: null
                   first_name: Holly
                   last_name: Flax
                   avatar_url: null
@@ -61781,7 +61882,7 @@ paths:
                 created_at: '2026-09-18T14:05:22Z'
                 contact:
                   id: 48213
-                  token: pX7kQ2mR9vTzL4nB8cWfJ3hY
+                  token: null
                   first_name: Holly
                   last_name: Flax
                   avatar_url: null
@@ -62697,7 +62798,7 @@ paths:
     patch:
       operationId: commerce_v0_user_notification_prefs_patch
       summary: Update user notification prefs
-      description: Updates one notification setting's `email` and `push` flags. The setting must belong to an admin or member of the current company; otherwise the response is 404. Requires permission to update users. Returns the updated setting (as a single object) and the preset your settings now match.
+      description: Updates one notification setting's `email` and `push` flags. A caller with permission to update users may change the setting of any admin or member of the current company. A member who is not an admin may change only their own. A request for any other setting returns 404. Returns the updated setting (as a single object) and the preset its owner's settings now match.
       tags:
         - user-notification-prefs
       parameters:
@@ -62740,7 +62841,7 @@ paths:
                     properties:
                       preset:
                         type: string
-                        description: The preset your settings now match, or `custom`.
+                        description: The preset the owner's settings now match, or `custom`.
               example:
                 user_notification_prefs:
                   id: 551206
@@ -62756,6 +62857,14 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/UnauthorizedResponse'
+        '404':
+          description: The setting does not exist, or the caller may not change it.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StandardErrorResponse'
+              example:
+                error: UserNotificationPref not found
       security:
         - bearer_auth: []
   /api/users/create_and_invite:
