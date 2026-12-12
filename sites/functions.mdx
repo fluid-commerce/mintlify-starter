@@ -76,6 +76,8 @@ The publish bundles each function with its imports, npm packages included, into 
 
 `request` is a standard `Request` for the URL the caller used, with its method, query, headers and body. Fluid removes the caller's credentials before the function sees it: there is no `Authorization` or `Cookie` header, and no `X-Fluid-*` header except a Fluid webhook's `X-Fluid-Signature-V2` and `X-Fluid-Timestamp`. So a `public` function on a public Site can check that a call is Fluid's: keep the webhook's signing secret as a [secret](/sites/env-vars) and verify the signature as the [Webhooks guide](/api/guides/webhooks) describes. `X-Forwarded-For` is the caller's address.
 
+Fluid's firewall checks each call before your function runs. It refuses a query or body that holds a path such as `../`, even when it's encoded as `..%2F`, with `403` and an empty body. So a visitor who types `../` into your form gets that `403`, and your function never sees the call. On the page, treat a `403` with an empty body as a refused input, and ask the visitor to change the text.
+
 ### The context
 
 | Field | What it holds |
@@ -216,7 +218,7 @@ Fluid gives the label when the Site is first published, and it never changes. It
 
 ### Offer a function to agents
 
-A person's AI agent, such as Claude, can call a function through the [Fluid MCP server](/sites/deploy-from-claude#call-a-sites-functions-from-an-agent) when its entry has an `mcp` block and its `access` is `public` or `signed_in`. A `key` function is never offered.
+A person's AI agent, such as Claude, can call a function through the [Fluid MCP server](/sites/deploy-from-claude#call-a-sites-functions-from-an-agent) when its entry has an `mcp` block and its `access` is `public` or `signed_in`. A `key` function is never offered. The publish accepts an `mcp` block on a `key` function and ignores it, so check the function's `access` if an agent can't find it.
 
 ```json config/functions.json
 {
@@ -234,13 +236,15 @@ A person's AI agent, such as Claude, can call a function through the [Fluid MCP 
 }
 ```
 
+All three keys are required:
+
 | Key | What it holds |
 | --- | --- |
 | `description` | What the function does, for the agent. From 1 to 1,000 characters |
-| `input_schema` | The JSON Schema of the function's input: an object schema, at most 8,192 bytes as compact JSON. Every `$ref` must be local, starting with `#` |
+| `input_schema` | The JSON Schema of the function's input: an object schema, at most 8,192 bytes as compact JSON. Every `$ref` must be local, starting with `#`. For a function that takes no input, use `{ "type": "object" }` |
 | `effect` | `read`, or `write` when a call changes what the Site keeps |
 
-The publish refuses an `mcp` block that breaks these rules, or holds any other key.
+The publish refuses an `mcp` block that breaks these rules, leaves a key out, or holds any other key, such as `input` for `input_schema`.
 
 An agent's call reaches the function as `POST /api/<name>`, with the input as its JSON body, and `ctx.caller` is `{ kind: "agent", viewer, client }`. The agent calls as the signed-in person, so the Site must admit them as its pages would. `ctx.fluid.db` works as for any call. `ctx.fluid.api` answers `401` `fn_api_needs_viewer`, as for a schedule. The call counts toward the Site's 600 calls a minute, and the log names its caller `agent`.
 
@@ -270,6 +274,42 @@ Or use the API, as the Site's owner:
 - For a company Site, as a signed-in admin with permission to change themes: [list](/api-reference/member-site-api-keys/list-a-company-sites-api-keys), [add](/api-reference/member-site-api-keys/add-an-api-key-to-a-company-site) and [revoke](/api-reference/member-site-api-keys/revoke-a-company-sites-api-key) a company Site's API keys. A company API token can't add one.
 
 Keep a key on the server. Anything in the Site's build is public, so never put a key in the page.
+
+### With only a company API token
+
+An agent or CI job that has only a company API token can't add a Site API key, so it can publish a `key` function that nothing it holds can call. A schedule needs no key, so a scheduled `key` function still runs. For a server that calls the function, ask an admin to add a key, or, on a public Site, make the function `public` and check a shared secret yourself:
+
+```js functions/partner.js
+// The partner sends the shared secret in X-Partner-Key: Fluid removes Authorization before a function sees it.
+export default async function (request, ctx) {
+  const expected = ctx.secrets.PARTNER_SECRET;
+  const sent = request.headers.get("x-partner-key") ?? "";
+  const enc = new TextEncoder();
+  // Compare SHA-256 digests in full, so the time taken doesn't depend on how much matches.
+  const [a, b] = await Promise.all(
+    [sent, expected ?? ""].map(async (s) => new Uint8Array(await crypto.subtle.digest("SHA-256", enc.encode(s)))),
+  );
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a[i] ^ b[i];
+  if (!expected || diff !== 0) {
+    return Response.json({ error: "unauthorized" }, { status: 401 });
+  }
+  return Response.json({ ok: true });
+}
+```
+
+```bash
+(umask 077; openssl rand -hex 32 > "$HOME/partner-secret")    # outside the Site's folder, so a publish can't serve or commit it
+fluid sites env set PARTNER_SECRET --secret --stdin < "$HOME/partner-secret"
+(umask 077; printf 'X-Partner-Key: %s\n' "$(cat "$HOME/partner-secret")" > "$HOME/partner-header")
+curl https://<label>.sites.fluid.app/api/partner -H @"$HOME/partner-header"
+```
+
+- Send the secret in a header of your own, such as `X-Partner-Key`. Sent as `Authorization: Bearer`, it never reaches the function, so the call answers `401`.
+- Comparing the two SHA-256 digests in full takes the same time however much of the secret matches. The same code runs in `fluid sites dev`, with `PARTNER_SECRET=…` in `.fluid/secrets.env`.
+- `curl -H @"$HOME/partner-header"` reads the header from the file, so the secret isn't in the command line that other users of the machine can list.
+- A `public` function on a private Site answers only the people it's shared with, so this works only on a public Site. Every call runs the function, a refused one included, and counts toward the Site's 600 calls a minute.
+- A Fluid API token is no Site API key. Sent to a `key` function, it gets `401` `fn_key_required`, as if no key was sent.
 
 ## Run a function on a schedule
 
@@ -439,7 +479,7 @@ Fluid answers these itself, with a body of `{"error": "<code>"}`. Anything else 
 | Status and code | What it means | What to do |
 | --- | --- | --- |
 | `401` `sign_in_required` | A `signed_in` function was called with no signed-in visitor, or with a key, or the Site itself needs sign-in | Call it from the page with `fluid.fn` once the visitor signs in |
-| `401` `fn_key_required` | A `key` function was called with no Site API key | Send `Authorization: Bearer fsk_…` |
+| `401` `fn_key_required` | A `key` function was called with no Site API key. A Fluid API token or the page's sign-in counts as none | Send `Authorization: Bearer fsk_…`. See [API keys](#api-keys) |
 | `401` `fn_key_invalid` | The key is unknown, revoked, or for another Site | Check the key, or add a new one |
 | `403` `forbidden`, `404` `not_found` | The Site doesn't let this caller open it, such as a guest on a private Site | Share the Site, make it public, or use a key |
 | `404` `fn_not_found` | The Site's published version has no function of that name | Check `config/functions.json` and publish |
