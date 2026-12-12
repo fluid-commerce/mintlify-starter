@@ -3214,3 +3214,26 @@ come from the upstream `themes-v0` spec. fluid#34720 renames them to "sitemap ro
 which changes the generated URLs. This PR already points the links in
 `themes/custom-routes` and `themes/why-fluid-themes` at the new slugs and adds redirects
 from the old ones, so it merges after the API reference sync brings in that rename.
+
+## Release gates retired and cache skip reasons (2026-12-12)
+
+From the daily review of fluid PRs merged on 2026-12-11:
+
+- **Translatable metafields are on for every company.** fluid#41248 deleted the
+  `translatable-metafields` release gate; it had served on everywhere since mid-November.
+  The company metafield translation endpoints no longer answer `404` for a gate, and
+  `translatable` is never ignored on a definition write. Claims `sf-metafields-076` to `-082`
+  and `-159` were removed with their sentences, and the Help Center notes went with them.
+  The 2026-11-16 bullets above that describe the gate are superseded. Show and update keep
+  their `404` for another company's owner.
+- **Estonian, Latvian and Lithuanian are released to every company.** fluid#41251 retired
+  the `new-languages` gate. `en-GB`, `en-AU` and `es-419` still need
+  `country-language-versions` to be turned on.
+- **`X-CDN-Cache` names its skip reason.** Since fluid#41032 (deployed 2026-12-11) a bypass
+  answers `SKIP-` plus a reason (`SKIP-QUERY`, `SKIP-SIGNED-IN`, `SKIP-PREVIEW`,
+  `SKIP-THEME-HEADER`, `SKIP-PATH`, `SKIP-METHOD`, and language reasons). A bare `SKIP` is
+  only the fallback. Pages tell readers to match the `SKIP` prefix; `sf-regional-045` was
+  reworded to say so.
+- **`apply_to_volume` on `update_cart_discount` answers** (fluid#41152) is semantic
+  (`cart-events-060`, `-061`), checked against the callback definition YAML. No synced spec
+  models callback payloads.
