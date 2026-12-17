@@ -515,6 +515,166 @@ components:
             `shipping_method_unavailable`. Shipping and tax are re-quoted at
             the new method's price and the difference is settled on the
             original payment.
+    PaidOrderCancellationRequest:
+      type: object
+      description: Cancel a paid order and say what happens to its money.
+      required:
+      - restock_items
+      - expected_refundable_cents
+      - money
+      properties:
+        reason:
+          type:
+          - string
+          - 'null'
+          maxLength: 1000
+          description: Why the order was cancelled.
+          example: Customer changed their mind
+        restock_items:
+          type: boolean
+          description: Whether the units go back on sale. When false they are
+            written off.
+          example: true
+        expected_refundable_cents:
+          type: integer
+          minimum: 0
+          description: The refundable amount staff were shown, in the
+            currency's minor unit. If the order's refundable amount is now
+            different, the answer is 409 and nothing happens.
+          example: 11000
+        money:
+          type: object
+          required:
+          - action
+          properties:
+            action:
+              type: string
+              enum:
+              - keep
+              - refund
+              - record_refund
+              description: "`keep` keeps the money. `refund` returns it to the
+                original payment through the payment provider. `record_refund`
+                records a refund already paid outside Fluid and needs a
+                `reference`."
+              example: refund
+            amount_cents:
+              type: integer
+              description: Amount to refund, in the currency's minor unit.
+                Leave it out to refund everything refundable. It can be
+                lowered, never raised above the refundable amount. Not sent
+                with `keep`.
+              example: 6000
+            currency_code:
+              type: string
+              maxLength: 3
+              description: The order's currency, to confirm the amount's unit.
+              example: USD
+            reference:
+              type:
+              - string
+              - 'null'
+              maxLength: 255
+              description: Identifies the outside payment, such as a check
+                number. Required for `record_refund`.
+              example: CHECK-1042
+    PaidOrderCancellationResponse:
+      type: object
+      description: The order after the cancel, and the refund made first.
+      required:
+      - order
+      - refund
+      - cancelled
+      - cancel_error
+      - kept
+      - balance
+      - status
+      - meta
+      properties:
+        order:
+          description: The order after the cancel.
+          "$ref": "#/components/schemas/Order"
+        refund:
+          description: The refund made before the cancel, or null for `keep`.
+          oneOf:
+          - "$ref": "#/components/schemas/PaidOrderCancellationRefund"
+          - type: 'null'
+        cancelled:
+          type: boolean
+          description: Whether the order is cancelled. False only when the
+            refund went through but the cancel was refused; send the same
+            request with the same `Idempotency-Key` to finish the cancel. It
+            never refunds again.
+        cancel_error:
+          type:
+          - string
+          - 'null'
+          description: Why the cancel was refused after the refund, or null.
+        kept:
+          type: object
+          description: The money the order still holds after the cancel.
+          required:
+          - amount_cents
+          - currency_code
+          properties:
+            amount_cents:
+              type: integer
+              minimum: 0
+              description: Amount kept, in the currency's minor unit.
+            currency_code:
+              type: string
+              description: ISO 4217 code of the order's currency.
+        balance:
+          "$ref": "#/components/schemas/OrderBalance"
+        status:
+          type: integer
+          description: HTTP status code echoed in the body.
+          example: 201
+        meta:
+          "$ref": "#/components/schemas/Meta"
+    PaidOrderCancellationRefund:
+      type: object
+      description: The refund made before a paid order was cancelled. It
+        reverses no CV or QV.
+      required:
+      - id
+      - order_id
+      - amount
+      - refund_type
+      properties:
+        id:
+          type: integer
+          description: Refund id.
+        order_id:
+          type: integer
+          description: Id of the refunded order.
+        amount:
+          type: number
+          description: Amount refunded in the order's currency.
+        refund_type:
+          type: string
+          description: The refund's recorded type, such as `partial`.
+        reason:
+          type:
+          - string
+          - 'null'
+          description: Why the order was cancelled.
+        cv:
+          type:
+          - string
+          - 'null'
+          description: Commissionable volume reversed, always zero here.
+        qv:
+          type:
+          - string
+          - 'null'
+          description: Qualifying volume reversed, always zero here.
+        paid_outside_fluid:
+          type: boolean
+          description: Present and true for `record_refund`.
+        external_reference:
+          type: string
+          description: The reference given for `record_refund`.
     ManualRefundRequest:
       type: object
       description: A refund already paid to the customer outside Fluid.
@@ -2894,6 +3054,243 @@ paths:
         '503':
           description: Refunds are paused or temporarily unavailable. Nothing was
             recorded; send the same request again later.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+  "/api/v202604/orders/{order_id}/cancellations":
+    post:
+      operationId: commerce_v2026_04_create_order_cancellation
+      summary: Cancel a paid order
+      description: |
+        Cancels an unfulfilled order that holds money, with staff's choice of
+        what happens to the money: keep it, refund it to the original payment
+        through the payment provider, or record a refund already paid outside
+        Fluid. The refund runs first. The order is cancelled only if it
+        succeeded; a declined refund answers 422 and a refund still being
+        checked with the provider answers 409, and the order stays as it was.
+
+        The refund defaults to everything refundable and may be lowered, never
+        raised. Credit or points spent on the order are not part of it and are
+        not given back.
+
+        This cancel leaves the order's CV and QV unchanged, and its refund
+        reverses none. Every other cancel still sets them to zero.
+
+        If the refund went through but the cancel was refused, the answer is
+        200 with `cancelled: false` and `cancel_error`. Send the same request
+        with the same `Idempotency-Key`: it finishes the cancel and never
+        refunds again.
+
+        Admin credentials with `refunds.update`, `orders.delete` and
+        `orders.view` only, while `admin-order-editing` is on for the order's
+        company. A rep, an admin missing a permission, or a company token
+        whose API role lacks one answers 403. A company token whose API role
+        holds them answers 404, because the cancel needs a staff member, as
+        do a droplet token, another company's order, and a company without
+        the feature.
+      tags:
+      - orders
+      security:
+      - bearer_auth: []
+      x-fluid-audience: company
+      parameters:
+      - "$ref": "#/components/parameters/OrderId"
+      - name: Idempotency-Key
+        in: header
+        required: true
+        description: Identifies this cancel. Sending the same key and body
+          again answers with the first cancel and refunds nothing again.
+        schema:
+          type: string
+          minLength: 1
+          maxLength: 255
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              "$ref": "#/components/schemas/PaidOrderCancellationRequest"
+            examples:
+              refund_part:
+                summary: Refund part of the payment to the card, then cancel
+                value:
+                  reason: Customer changed their mind
+                  restock_items: true
+                  expected_refundable_cents: 11000
+                  money:
+                    action: refund
+                    amount_cents: 6000
+                    currency_code: USD
+              keep:
+                summary: Keep the payment and cancel
+                value:
+                  restock_items: false
+                  expected_refundable_cents: 11000
+                  money:
+                    action: keep
+              record_refund:
+                summary: Record a refund paid by check, then cancel
+                value:
+                  restock_items: true
+                  expected_refundable_cents: 11000
+                  money:
+                    action: record_refund
+                    reference: CHECK-1042
+      responses:
+        '200':
+          description: This key already cancelled the order, which is
+            returned; or the refund went through and the cancel was refused
+            (`cancelled` is false).
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/PaidOrderCancellationResponse"
+              examples:
+                replayed:
+                  summary: The same key sent again answers with the first cancel
+                  value:
+                    refund:
+                      id: 48214
+                      order_id: 90210
+                      amount: 60.0
+                      refund_type: partial
+                      reason: Customer changed their mind
+                      cv: '0.0'
+                      qv: '0.0'
+                    order:
+                      id: 90210
+                      order_number: '1001'
+                      status: cancelled
+                      currency_code: USD
+                      current_amount: '110.00'
+                    cancelled: true
+                    cancel_error: null
+                    kept:
+                      amount_cents: 5000
+                      currency_code: USD
+                    balance:
+                      amount_cents: 0
+                      currency_code: USD
+                      direction: none
+                    status: 200
+                    meta:
+                      request_id: 018f2c1a-8b3a-7e6d-9f10-2a3b4c5d6e7f
+                      timestamp: '2026-12-16T12:00:00Z'
+                refunded_not_cancelled:
+                  summary: Refunded, but the order is still open
+                  value:
+                    refund:
+                      id: 48214
+                      order_id: 90210
+                      amount: 60.0
+                      refund_type: partial
+                      reason: Customer changed their mind
+                      cv: '0.0'
+                      qv: '0.0'
+                    order:
+                      id: 90210
+                      order_number: '1001'
+                      status: complete
+                      currency_code: USD
+                      current_amount: '110.00'
+                    cancelled: false
+                    cancel_error: Order cannot be cancelled
+                    kept:
+                      amount_cents: 5000
+                      currency_code: USD
+                    balance:
+                      amount_cents: 0
+                      currency_code: USD
+                      direction: none
+                    status: 200
+                    meta:
+                      request_id: 018f2c1a-8b3a-7e6d-9f10-2a3b4c5d6e7f
+                      timestamp: '2026-12-16T12:00:00Z'
+        '201':
+          description: The money was handled and the order cancelled.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/PaidOrderCancellationResponse"
+              examples:
+                cancelled:
+                  summary: Refunded part to the card and cancelled
+                  value:
+                    refund:
+                      id: 48214
+                      order_id: 90210
+                      amount: 60.0
+                      refund_type: partial
+                      reason: Customer changed their mind
+                      cv: '0.0'
+                      qv: '0.0'
+                    order:
+                      id: 90210
+                      order_number: '1001'
+                      status: cancelled
+                      currency_code: USD
+                      current_amount: '110.00'
+                    cancelled: true
+                    cancel_error: null
+                    kept:
+                      amount_cents: 5000
+                      currency_code: USD
+                    balance:
+                      amount_cents: 0
+                      currency_code: USD
+                      direction: none
+                    status: 201
+                    meta:
+                      request_id: 018f2c1a-8b3a-7e6d-9f10-2a3b4c5d6e7f
+                      timestamp: '2026-12-16T12:00:00Z'
+        '400':
+          "$ref": "#/components/responses/BadRequest"
+        '401':
+          "$ref": "#/components/responses/Unauthorized"
+        '403':
+          "$ref": "#/components/responses/Forbidden"
+        '404':
+          "$ref": "#/components/responses/NotFound"
+        '409':
+          description: The refundable amount changed since staff saw it,
+            another refund is running or, for a `keep`, has not settled, the
+            refund is still being checked with
+            the payment provider, or the reference is already recorded on the
+            order. The order was not cancelled.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        '422':
+          description: The order cannot be cancelled (already cancelled,
+            fulfilled or held for review), a `keep` names an order that is not
+            paid, the amount exceeds the refundable
+            amount, a `record_refund` has no reference, the refund was
+            declined, the `Idempotency-Key` is missing, or the key was used
+            with a different request. Nothing was refunded or cancelled.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+              examples:
+                over_refundable:
+                  summary: The amount exceeds what the order can refund
+                  value:
+                    error:
+                      message: Refund exceeds what the order can still refund
+                      details:
+                        amount_cents:
+                        - exceeds refundable amount 11000
+                    status: 422
+                    meta:
+                      request_id: 018f2c1a-8b3a-7e6d-9f10-2a3b4c5d6e7f
+                      timestamp: '2026-12-16T12:00:00Z'
+        '503':
+          description: Refunds are paused or temporarily unavailable, or the
+            refund could not be confirmed. The order was not cancelled; send
+            the same request with the same `Idempotency-Key` again later, and
+            it never refunds twice.
           content:
             application/json:
               schema:
