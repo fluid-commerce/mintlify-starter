@@ -284,6 +284,51 @@ components:
             `details.code` `conflicting_pricing_markers` (after the 403
             `not_authorized` an `overridden` line gets without
             `orders.override`). Omit it to keep the previous behaviour.
+        bundled_items:
+          type: array
+          description: |
+            The slot picks for a bundle variant: one entry per chosen variant,
+            the same picks a cart line takes for the bundle. The server checks
+            them against the bundle's groups in the order's country and
+            records the bundle's contents on the line (`is_bundle` and
+            `bundled_items` in the line's metadata), the shape a checkout
+            line records, so fulfillment, tax and order exports read what
+            ships. The line's price still follows `price` and `overridden`.
+
+            For a variant that is not a bundle the request returns HTTP 422
+            with `details.code` `not_a_bundle`. Picks the bundle's groups do
+            not allow return HTTP 422 with `details.code`
+            `invalid_bundle_selection`, and so do picks for a bundle with
+            fixed contents (no groups; the line records its fixed contents)
+            and a pick without `product_bundle_group_id` whose variant more
+            than one group offers. A pick with no catalog price for the buyer
+            returns `catalog_price_missing`. An admin credential on
+            a company with admin order editing enabled that omits this field
+            for a bundle variant is checked as if it sent no picks: a bundle
+            whose groups need picks returns `invalid_bundle_selection`. Other
+            credentials that omit it get a line without bundle contents.
+          items:
+            "$ref": "#/components/schemas/InsertItemBundlePick"
+    InsertItemBundlePick:
+      type: object
+      additionalProperties: false
+      required:
+      - variant_id
+      - quantity
+      properties:
+        variant_id:
+          type: integer
+          description: Identifier of the picked variant. Must be an item of
+            one of the bundle's groups.
+        quantity:
+          type: integer
+          minimum: 1
+          description: Units of the picked variant in one bundle.
+        product_bundle_group_id:
+          type: integer
+          description: The bundle group the pick fills. Send it when the same
+            variant can fill more than one group, so each pick counts toward
+            its own group.
     RemoveItemOperation:
       type: object
       additionalProperties: false
@@ -460,9 +505,7 @@ components:
           - change_shipping_method
           description: Operation discriminator. Admin credential with
             `admin-order-editing` on only; any other caller gets the HTTP 400
-            an unknown operation type gets. With `order-edit-shipping-method`
-            off for the company it answers HTTP 422
-            `shipping_method_edit_disabled`. Must be the only operation in
+            an unknown operation type gets. Must be the only operation in
             the request (HTTP 400 otherwise).
         shipping_method_id:
           type: string
@@ -472,6 +515,159 @@ components:
             `shipping_method_unavailable`. Shipping and tax are re-quoted at
             the new method's price and the difference is settled on the
             original payment.
+    ManualRefundRequest:
+      type: object
+      description: A refund already paid to the customer outside Fluid.
+      required:
+      - amount
+      properties:
+        amount:
+          type: string
+          pattern: "^\\d{1,12}(\\.\\d{1,4})?$"
+          description: Amount paid back, as a decimal string in the order's
+            currency. Must be above zero, with no more decimals than the
+            currency has.
+          example: '30.00'
+        reference:
+          type:
+          - string
+          - 'null'
+          maxLength: 255
+          description: Identifies the outside payment, such as a check number.
+            Optional; a blank string counts as none. Each reference can be
+            recorded once per order. Without one, the back office return names
+            the refund as `refund:<id>`.
+          example: CHECK-1042
+        reason:
+          type:
+          - string
+          - 'null'
+          maxLength: 1000
+          description: Why the refund was given.
+          example: Paid by check
+        line_items:
+          type: array
+          description: Lines the refund covers. Only these units are refunded and
+            their CV and QV reversed, whatever the amount. Without lines no
+            volume is reversed, unless the refund covers everything left on the
+            order, with no redeemed points still to return. An amount above
+            what the named units, shipping and tax can be refunded for is
+            refused. Once all the cash is recorded as refunded, this endpoint
+            cannot reverse the remaining lines, so name every returned line
+            before that.
+          items:
+            type: object
+            required:
+            - item_id
+            - quantity
+            properties:
+              item_id:
+                type: integer
+                description: Id of the order item.
+                example: 90417
+              quantity:
+                type: integer
+                minimum: 1
+                description: Units refunded.
+                example: 1
+    ManualRefundResponse:
+      type: object
+      description: The recorded refund and the order after it.
+      required:
+      - refund
+      - order
+      - balance
+      - status
+      - meta
+      properties:
+        refund:
+          "$ref": "#/components/schemas/ManualRefund"
+        order:
+          description: The order after the refund.
+          "$ref": "#/components/schemas/Order"
+        balance:
+          "$ref": "#/components/schemas/OrderBalance"
+        status:
+          type: integer
+          description: HTTP status code echoed in the body.
+          example: 201
+        meta:
+          "$ref": "#/components/schemas/Meta"
+    ManualRefund:
+      type: object
+      description: A refund staff recorded as paid outside Fluid.
+      required:
+      - id
+      - order_id
+      - amount
+      - refund_type
+      - paid_outside_fluid
+      - external_reference
+      properties:
+        id:
+          type: integer
+          description: Refund id.
+        order_id:
+          type: integer
+          description: Id of the refunded order.
+        amount:
+          type: number
+          description: Amount refunded in the order's currency.
+        refund_type:
+          type: string
+          enum:
+          - partial
+          description: Always `partial`, even when the refund covered everything
+            left. The order's financial status says whether it is fully
+            refunded.
+        reason:
+          type:
+          - string
+          - 'null'
+          description: Why the refund was given.
+        cv:
+          type:
+          - string
+          - 'null'
+          description: Commissionable volume reversed, as a decimal string.
+        qv:
+          type:
+          - string
+          - 'null'
+          description: Qualifying volume reversed, as a decimal string.
+        paid_outside_fluid:
+          type: boolean
+          description: Always `true` for a recorded refund.
+        external_reference:
+          type: string
+          description: The reference staff gave for the outside payment, or an
+            empty string when they gave none.
+    OrderBalance:
+      type: object
+      description: What the order still owes, or is owed, for its current
+        total. Money returned for goods is not counted as owed.
+      required:
+      - amount_cents
+      - currency_code
+      - direction
+      properties:
+        amount_cents:
+          type: integer
+          minimum: 0
+          description: Open amount in the currency's minor unit.
+          example: 0
+        currency_code:
+          type: string
+          description: ISO 4217 code of the order's currency.
+          example: USD
+        direction:
+          type: string
+          enum:
+          - owed_by_customer
+          - owed_to_customer
+          - none
+          description: Who owes the open amount.
+          example: none
     OrderEditShippingMethodsResponse:
       type: object
       required:
@@ -1325,6 +1521,16 @@ components:
           type:
           - string
           - "null"
+        editor_name:
+          type:
+          - string
+          - "null"
+          description: The full name of the staff member who made an admin
+            edit, read from their membership in the order's company. Null for
+            droplet, system and operator edits, for an admin with no
+            membership in the company (a root admin), and when the caller
+            may not see that staff member (a member needs `members.view`,
+            a company admin `company_admins.view`).
         operations:
           type: array
           items:
@@ -1819,8 +2025,13 @@ components:
         whose provider refunds only in full below the amount that payment took), an
         admin edit of an order the company's order editing policy locks (message
         `order_not_editable:<reason>`, `details.reason` one of `imported_order`,
+        `order_cancelled` (a cancelled order takes only a contact-only edit),
         `order_status`, `fulfillment_status`, `time_limit`, `tax_provider_unsupported`,
-        `tax_committed`), an edit by any credential that policy does not govern
+        `tax_committed`, or `warehouse_submitted` (once the order has left the
+        `unfulfilled` fulfillment status the warehouse has it, so an
+        `insert_item`, `remove_item`, `modify_item_quantity`, `change_ship_to` or
+        `change_shipping_method` is refused while an `add_adjustment` and a
+        contact-only edit still run)), an edit by any credential that policy does not govern
         (a droplet or system credential, or an admin while the company's order
         editing flag is off) of a cancelled order (reason `order_status`), or one
         that removes or lowers a line of a `fulfilled` order (reason
@@ -1830,6 +2041,31 @@ components:
         application/json:
           schema:
             "$ref": "#/components/schemas/OrderEditUnprocessableError"
+          examples:
+            warehouse_submitted:
+              summary: An item edit of an order the warehouse already has
+              value:
+                error:
+                  message: order_not_editable:warehouse_submitted
+                  details:
+                    code: order_not_editable
+                    reason: warehouse_submitted
+                status: 422
+                meta:
+                  request_id: 5f0c2a8e-3b1d-4c6e-9a7f-2d8b1e4c6a90
+                  timestamp: '2026-12-16T18:00:00Z'
+            order_cancelled:
+              summary: An edit other than a contact-only edit of a cancelled order
+              value:
+                error:
+                  message: order_not_editable:order_cancelled
+                  details:
+                    code: order_not_editable
+                    reason: order_cancelled
+                status: 422
+                meta:
+                  request_id: 9a1d4e7b-2c3f-4b8a-8e6d-1f5c7a9b3d20
+                  timestamp: '2026-12-16T18:00:00Z'
     SearchUnavailable:
       description: |
         The search index could not answer the request. Returned by the
@@ -2168,7 +2404,8 @@ paths:
       summary: List an order's edits with their before and after snapshots
       description: |
         Returns the order's edit history, oldest first. Each edit carries
-        who made it (`editor_type`, `editor_id`), its `revision`, and the
+        who made it (`editor_type`, `editor_id`, and `editor_name` for staff
+        with a membership in the company), its `revision`, and the
         order's state before and after it (`before_snapshot`,
         `after_snapshot`) when the edit stored them. Available to admin
         credentials only, and only while admin order editing is on for the
@@ -2198,6 +2435,7 @@ paths:
                       revision: 1
                       editor_type: admin
                       editor_id: '3107'
+                      editor_name: Dana Reyes
                       operations:
                       - id: 4821
                         edit_type: item_modified
@@ -2476,6 +2714,190 @@ paths:
           "$ref": "#/components/responses/OrderEditUnprocessableEntity"
         '503':
           "$ref": "#/components/responses/ServiceUnavailable"
+  "/api/v202604/orders/{order_id}/manual-refunds":
+    post:
+      operationId: commerce_v2026_04_create_order_manual_refund
+      summary: Record a refund paid outside Fluid
+      description: |
+        Records money staff already returned to the customer outside Fluid,
+        such as cash or a check. No payment provider is called and no refund
+        receipt is emailed. The order's refunded total and financial status
+        change, earned points are taken back in proportion, and the
+        `order_refunded` and `order_updated` webhooks are sent. Stock is not
+        returned and the order is not cancelled.
+
+        The amount may not exceed what the order can still refund, counting
+        refunds already made and refunds still in progress.
+
+        When `line_items` names some of the units, the amount may not exceed
+        those units' value plus the shipping and tax that earlier refunds
+        cannot have returned. The 422 gives that limit. Record the rest as a
+        second refund without `line_items`, with its own `Idempotency-Key` and,
+        if you send one, its own `reference`.
+
+        A refund of all the money left takes every unit left, named or not.
+        It is refused when it is more than those units' value plus the
+        shipping and tax still left, which happens after units were refunded
+        for less than their value, or when the order's total includes another
+        charge. The 422 gives the two refunds to record instead, the one
+        without `line_items` first.
+
+        If the units left have no value and no shipping or tax is left, such
+        as when only a free gift remains, the last refund records the money
+        without them. Send it without `line_items`.
+
+        Once the order has a refund made through Fluid that names no items,
+        such as a card refund of an amount, a refund with `line_items` is
+        refused on `line_items`: the back office may already have those units
+        back. Refunds of only shipping, tax or volume, and refunds recorded
+        here, do not count. Send it without `line_items`. A refund of all the money left then
+        returns money only, with no units or volume.
+
+        In a currency with more than two decimals, such as KWD, a refund that
+        names only some units is refused on `line_items`. Send it without
+        `line_items`.
+
+        Admin credentials with `refunds.update` and `orders.view` only, while
+        `admin-order-editing` is on for the order's company. A rep, a company
+        token, or an admin missing either permission answers 403. A droplet
+        token, another company's order, or a company without the feature
+        answers 404.
+      tags:
+      - orders
+      security:
+      - bearer_auth: []
+      x-fluid-audience: company
+      parameters:
+      - "$ref": "#/components/parameters/OrderId"
+      - name: Idempotency-Key
+        in: header
+        required: true
+        description: Identifies this refund. Sending the same key and body
+          again returns the first refund and records nothing.
+        schema:
+          type: string
+          minLength: 1
+          maxLength: 255
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              "$ref": "#/components/schemas/ManualRefundRequest"
+            examples:
+              check_for_one_unit:
+                summary: A check for one returned unit
+                value:
+                  amount: '30.00'
+                  reference: CHECK-1042
+                  reason: Paid by check
+                  line_items:
+                  - item_id: 90417
+                    quantity: 1
+              cash_without_reference:
+                summary: Cash paid back, with no reference
+                value:
+                  amount: '12.50'
+                  reason: Cash at the counter
+      responses:
+        '200':
+          description: This key already recorded the refund, which is returned.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ManualRefundResponse"
+              examples:
+                replayed:
+                  summary: The same key sent again returns the first refund
+                  value:
+                    refund:
+                      id: 48213
+                      order_id: 90210
+                      amount: 30.0
+                      refund_type: partial
+                      reason: Paid by check
+                      cv: '12.50'
+                      qv: '12.50'
+                      paid_outside_fluid: true
+                      external_reference: CHECK-1042
+                    order:
+                      id: 90210
+                      order_number: '1001'
+                      status: complete
+                      currency_code: USD
+                      current_amount: '100.00'
+                    balance:
+                      amount_cents: 0
+                      currency_code: USD
+                      direction: none
+                    status: 200
+                    meta:
+                      request_id: 018f2c1a-8b3a-7e6d-9f10-2a3b4c5d6e7f
+                      timestamp: '2026-12-16T12:00:00Z'
+        '201':
+          description: The refund was recorded.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ManualRefundResponse"
+              examples:
+                recorded:
+                  summary: The refund was recorded
+                  value:
+                    refund:
+                      id: 48213
+                      order_id: 90210
+                      amount: 30.0
+                      refund_type: partial
+                      reason: Paid by check
+                      cv: '12.50'
+                      qv: '12.50'
+                      paid_outside_fluid: true
+                      external_reference: CHECK-1042
+                    order:
+                      id: 90210
+                      order_number: '1001'
+                      status: complete
+                      currency_code: USD
+                      current_amount: '100.00'
+                    balance:
+                      amount_cents: 0
+                      currency_code: USD
+                      direction: none
+                    status: 201
+                    meta:
+                      request_id: 018f2c1a-8b3a-7e6d-9f10-2a3b4c5d6e7f
+                      timestamp: '2026-12-16T12:00:00Z'
+        '400':
+          "$ref": "#/components/responses/BadRequest"
+        '401':
+          "$ref": "#/components/responses/Unauthorized"
+        '403':
+          "$ref": "#/components/responses/Forbidden"
+        '404':
+          "$ref": "#/components/responses/NotFound"
+        '409':
+          description: Another refund on the order is running, or the reference
+            is already recorded on it. Nothing was recorded.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        '422':
+          description: The amount exceeds what the order, or the units named,
+            can still be refunded for, the refund is invalid, the `Idempotency-Key` is missing, or the key was
+            used with a different request. Nothing was recorded.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        '503':
+          description: Refunds are paused or temporarily unavailable. Nothing was
+            recorded; send the same request again later.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
   "/api/v202604/orders/{order_id}/edits/shipping-methods":
     get:
       operationId: commerce_v2026_04_list_order_edit_shipping_methods
@@ -2483,9 +2905,8 @@ paths:
       description: |
         Returns the methods the order's current ship-to and items are offered,
         each with the price it would charge, and which one the order has now.
-        Admin credentials only, with `admin-order-editing` and
-        `order-edit-shipping-method` on for the order's company; anything
-        else, or another company's order, answers 404.
+        Admin credentials only, with `admin-order-editing` on for the order's
+        company; anything else, or another company's order, answers 404.
       tags:
       - order_edits
       security:

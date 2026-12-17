@@ -2219,7 +2219,7 @@ components:
           format: date-time
         code:
           type: string
-          description: Machine code for the refusal, for example `payment_unconfirmed`, `subscription_plan_inactive` (a subscribed line or requested plan is no longer active), `next_bill_date_blackout` when a merchant caller (an admin credential) picks a bill date on a blackout day, `early_order_confirmation_required` when a shopper's earlier date is not confirmed, or `late_order_confirmation_required` when an undone skip's billing time has passed and the request did not send `confirm_late_order` set to true. A shopper is never refused for a blackout day. Their date is saved on the next open day and the success response carries the saved date.
+          description: Machine code for the refusal, for example `payment_unconfirmed`, `subscription_plan_inactive` (a subscribed line or requested plan is no longer active), `next_bill_date_blackout` when a merchant caller (an admin credential) picks a bill date on a blackout day, `early_order_confirmation_required` when a shopper's earlier date is not confirmed, `late_order_confirmation_required` when an undone skip's billing time has passed and the request did not send `confirm_late_order` set to true, or `resume_date_changed` when a manage link's resume would bill on another day than `expected_next_bill_date`. A shopper is never refused for a blackout day. Their date is saved on the next open day and the success response carries the saved date.
         blocked_date:
           type: string
           format: date
@@ -2258,6 +2258,11 @@ components:
           format: date-time
           description: Present with `late_order_confirmation_required`. The skipped renewal's billing time the undo restores; confirmed, its order is placed at the next billing run.
           example: '2026-11-20T13:00:00Z'
+        resume_next_bill_date:
+          type: string
+          format: date-time
+          description: Present with `resume_date_changed`. The next bill time the resume would set now, the one to show before the shopper confirms again.
+          example: '2026-11-14T12:00:00-05:00'
         payment_uuid:
           type: string
           description: Present with `payment_unconfirmed`. The payment to look up before charging again.
@@ -4915,6 +4920,48 @@ components:
               type: [string, 'null']
             payment_account:
               type: [string, 'null']
+            discount_lines:
+              type: array
+              description: |
+                One line per discount code and external discount source, with what each
+                took off. The amounts add up to the discount total, and there are no lines
+                when that total is not positive. A free-shipping code
+                has no line here (its waiver is on the shipping line), and an amount no
+                code or source accounts for is one line of kind `unattributed`. An order
+                carries the breakdown stored at checkout, and none when it was placed
+                before the breakdown existed.
+              items:
+                type: object
+                additionalProperties: false
+                required: [code, description, kind, amount, amount_in_currency]
+                properties:
+                  code:
+                    type: [string, 'null']
+                    description: The discount code, or null for an external source or the unattributed remainder.
+                  description:
+                    type: [string, 'null']
+                    description: The external source's description, or null for a code.
+                  kind:
+                    type: string
+                    enum: [code, external, unattributed]
+                    description: Where the line's amount comes from.
+                  amount:
+                    type: number
+                    description: What the line takes off, a positive amount in the currency's minor-unit precision.
+                  amount_in_currency:
+                    type: string
+                    description: The amount formatted in the currency, e.g. "$28.00".
+              example:
+              - code: STARTER
+                description: null
+                kind: code
+                amount: 50.0
+                amount_in_currency: "$50.00"
+              - code: null
+                description: GIVE10 promo
+                kind: external
+                amount: 28.0
+                amount_in_currency: "$28.00"
             discount_codes:
               type: array
               description: Discount codes currently applied to the cart.
@@ -5720,6 +5767,7 @@ components:
       - subscription_token
       - status
       - next_bill_date
+      - resume_next_bill_date
       - timezone
       - quantity
       - price
@@ -5750,6 +5798,19 @@ components:
           - 'null'
           description: Next bill time; null while paused indefinitely.
           example: '2026-10-13T13:00:00Z'
+        resume_next_bill_date:
+          type:
+          - string
+          - 'null'
+          description: >-
+            The next bill time a resume with no date picked would set now: the
+            plan's next date from now, on the subscription's billing day. It
+            ignores the paused-until next_bill_date. Show it before the shopper
+            confirms Resume, and send it back as `expected_next_bill_date`: it
+            counts from now, so it can change before they confirm. Null when
+            Resume is refused: unless the subscription is paused, at the plan's
+            billing-cycle limit, and while the company processes no renewals.
+          example: '2026-11-13T17:00:00.000Z'
         timezone:
           type: string
           description: Timezone the bill date is local to.
@@ -8825,6 +8886,22 @@ components:
               anyOf:
               - "$ref": "#/components/schemas/OrderAutoshipProfileJoin"
               - type: 'null'
+            subscription:
+              description: The subscription the order renews, else the one it started, when the order owner holds it. Null when there is none, or when the viewer is not the order owner, including a checkout grace view.
+              oneOf:
+              - type: object
+                additionalProperties: false
+                required:
+                - subscription_token
+                - status
+                properties:
+                  subscription_token:
+                    type: string
+                    example: sb_7Qm2VxK9pRtL4wNc8HzJdF
+                  status:
+                    type: string
+                    example: active
+              - type: 'null'
             id:
               type: integer
               description: Numeric primary key of the order.
@@ -8904,6 +8981,48 @@ components:
             free_shipping:
               type: boolean
               description: '`true` when the order shipped free.'
+            discount_lines:
+              type: array
+              description: |
+                One line per discount code and external discount source, with what each
+                took off. The amounts add up to the discount total, and there are no lines
+                when that total is not positive. A free-shipping code
+                has no line here (its waiver is on the shipping line), and an amount no
+                code or source accounts for is one line of kind `unattributed`. An order
+                carries the breakdown stored at checkout, and none when it was placed
+                before the breakdown existed.
+              items:
+                type: object
+                additionalProperties: false
+                required: [code, description, kind, amount, amount_in_currency]
+                properties:
+                  code:
+                    type: [string, 'null']
+                    description: The discount code, or null for an external source or the unattributed remainder.
+                  description:
+                    type: [string, 'null']
+                    description: The external source's description, or null for a code.
+                  kind:
+                    type: string
+                    enum: [code, external, unattributed]
+                    description: Where the line's amount comes from.
+                  amount:
+                    type: number
+                    description: What the line takes off, a positive amount in the currency's minor-unit precision.
+                  amount_in_currency:
+                    type: string
+                    description: The amount formatted in the currency, e.g. "$28.00".
+              example:
+              - code: STARTER
+                description: null
+                kind: code
+                amount: 50.0
+                amount_in_currency: "$50.00"
+              - code: null
+                description: GIVE10 promo
+                kind: external
+                amount: 28.0
+                amount_in_currency: "$28.00"
             discount_codes:
               type: array
               description: Discount codes applied to the order.
@@ -11839,6 +11958,48 @@ components:
               - internal_discounts
               - total_discounts
               additionalProperties: false
+            discount_lines:
+              type: array
+              description: |
+                One line per discount code and external discount source, with what each
+                took off. The amounts add up to the discount total, and there are no lines
+                when that total is not positive. A free-shipping code
+                has no line here (its waiver is on the shipping line), and an amount no
+                code or source accounts for is one line of kind `unattributed`. An order
+                carries the breakdown stored at checkout, and none when it was placed
+                before the breakdown existed.
+              items:
+                type: object
+                additionalProperties: false
+                required: [code, description, kind, amount, amount_in_currency]
+                properties:
+                  code:
+                    type: [string, 'null']
+                    description: The discount code, or null for an external source or the unattributed remainder.
+                  description:
+                    type: [string, 'null']
+                    description: The external source's description, or null for a code.
+                  kind:
+                    type: string
+                    enum: [code, external, unattributed]
+                    description: Where the line's amount comes from.
+                  amount:
+                    type: number
+                    description: What the line takes off, a positive amount in the currency's minor-unit precision.
+                  amount_in_currency:
+                    type: string
+                    description: The amount formatted in the currency, e.g. "$28.00".
+              example:
+              - code: STARTER
+                description: null
+                kind: code
+                amount: 50.0
+                amount_in_currency: "$50.00"
+              - code: null
+                description: GIVE10 promo
+                kind: external
+                amount: 28.0
+                amount_in_currency: "$28.00"
             discount_codes:
               type: array
               items:
@@ -31456,13 +31617,20 @@ paths:
         the profile, not on every view; a quote is reused for a few minutes
         while the profile's items, address, shipping method and bill date are
         unchanged. `estimate` is `null` when none can be given (the company
-        renews on the legacy lane, or the quote cannot be built); the answer is
-        still `200`. The total is before any points the customer redeems, and
-        the renewal can charge a different amount if prices, tax or shipping
-        rates change first.
+        bills no subscriptions or renews on the legacy lane, or the quote
+        cannot be built); the answer is still `200`. The total is before any
+        points the customer redeems, and the renewal can charge a different
+        amount if prices, tax or shipping rates change first.
 
         Requires a customer bearer token. The profile is the one whose members
-        are exactly `subscription_tokens`. Returns `404` when a token is not the
+        are exactly `subscription_tokens`. One token names a subscription
+        outside any profile, which renews as its own order and is estimated
+        alone; `estimate` is `null` whenever none can be given (billing will
+        not renew it, for example because it is not active, has no next bill
+        date or is already billed for this cycle, or billing is paused; it
+        ships together with others; or the quote cannot be built). One token
+        for a subscription that a profile holds answers `409`
+        `profile_changed`. Returns `404` when a token is not the
         customer's or Subscription Pro does not offer autoship profiles to the
         company, `409` with `meta.code` `profile_changed` when the profile's
         members changed since the client read them, `422` for an invalid body,
@@ -31486,9 +31654,9 @@ paths:
               - subscription_tokens
               properties:
                 subscription_tokens:
-                  description: The member tokens of the profile, as the client last read them.
+                  description: The member tokens of the profile, or the one token of a subscription outside any profile, as the client last read them.
                   type: array
-                  minItems: 2
+                  minItems: 1
                   items:
                     type: string
       responses:
@@ -39310,6 +39478,7 @@ paths:
                   subscription_token: sb_7Qm2VxK9pRtL4wNc8HzJdF
                   status: active
                   next_bill_date: '2026-10-13T13:00:00Z'
+                  resume_next_bill_date: null
                   timezone: America/New_York
                   quantity: 1
                   price: 49.99
@@ -39471,6 +39640,7 @@ paths:
                   subscription_token: sb_7Qm2VxK9pRtL4wNc8HzJdF
                   status: active
                   next_bill_date: '2026-10-13T13:00:00Z'
+                  resume_next_bill_date: null
                   timezone: America/New_York
                   quantity: 1
                   price: 49.99
@@ -39557,6 +39727,7 @@ paths:
                   subscription_token: sb_7Qm2VxK9pRtL4wNc8HzJdF
                   status: active
                   next_bill_date: '2026-10-13T13:00:00Z'
+                  resume_next_bill_date: null
                   timezone: America/New_York
                   quantity: 1
                   price: 49.99
@@ -39645,6 +39816,7 @@ paths:
                   subscription_token: sb_7Qm2VxK9pRtL4wNc8HzJdF
                   status: paused
                   next_bill_date: '2026-10-13T13:00:00Z'
+                  resume_next_bill_date: '2026-11-13T17:00:00.000Z'
                   timezone: America/New_York
                   quantity: 1
                   price: 49.99
@@ -39714,6 +39886,19 @@ paths:
         schema:
           type: string
           format: date
+      - name: expected_next_bill_date
+        in: query
+        required: false
+        description: >-
+          The `resume_next_bill_date` the shopper was shown, sent back as it was
+          given, for a resume without `next_bill_date`. When the resume would
+          bill on another day in the subscription's timezone, nothing changes
+          and the answer is 422 with `meta.code` `resume_date_changed` and the
+          new `meta.resume_next_bill_date`. Not read when `next_bill_date` is
+          sent.
+        schema:
+          type: string
+          format: date-time
       responses:
         '200':
           description: The subscription after the action.
@@ -39727,6 +39912,7 @@ paths:
                   subscription_token: sb_7Qm2VxK9pRtL4wNc8HzJdF
                   status: active
                   next_bill_date: '2026-10-13T13:00:00Z'
+                  resume_next_bill_date: null
                   timezone: America/New_York
                   quantity: 1
                   price: 49.99
@@ -39802,6 +39988,7 @@ paths:
                   subscription_token: sb_7Qm2VxK9pRtL4wNc8HzJdF
                   status: cancelled
                   next_bill_date: '2026-10-13T13:00:00Z'
+                  resume_next_bill_date: null
                   timezone: America/New_York
                   quantity: 1
                   price: 49.99
