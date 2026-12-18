@@ -32445,10 +32445,11 @@ paths:
                     - other
       responses:
         '200':
-          description: The email changed (approval off), or already equalled the address after trimming and lowercasing; returns the member detail (admin view).
+          description: The email changed (approval off), already equalled the address after trimming and lowercasing, or (change_email_shared_login_alias on) the person's login is shared with another company, so the address was saved as this company's alias and the sign-in address is unchanged (email_scope company); returns the member detail (admin view).
           content:
             application/json:
               example:
+                email_scope: account
                 member:
                   id: 0192f7a3-5c1e-7d42-9b8a-3e6f1d2c4a57
                   email: dwight@schrutefarms.com
@@ -32476,6 +32477,12 @@ paths:
               schema:
                 type: object
                 properties:
+                  email_scope:
+                    type: string
+                    enum:
+                      - account
+                      - company
+                    description: account when the login changed (or already matched); company when only this company's alias was written because another company shares the login.
                   member:
                     type: object
                     description: The member detail (admin view) reflecting the updated email. Key identity fields are enumerated; the admin view also returns additional profile, address, and sponsor fields.
@@ -41184,6 +41191,7 @@ paths:
                       paid_amount: '117.40'
                       refundable_quantity: 2
                       returnable_quantity: 0
+                      refund_unit_price: '54.99'
                       cv_total: '100.0'
                       qv_total: '100.0'
                     - id: 1180443
@@ -41199,6 +41207,7 @@ paths:
                       paid_amount: '16.01'
                       refundable_quantity: 1
                       returnable_quantity: 0
+                      refund_unit_price: '14.99'
                       cv_total: '10.0'
                       qv_total: '10.0'
                   ship_to:
@@ -41390,6 +41399,55 @@ paths:
                       editable:
                         type: boolean
                         description: Whether the order can be edited now. Present only for company-admin callers on a company with order editing released.
+                      refundable_cents:
+                        type: integer
+                        minimum: 0
+                        description: What the order can still refund, in the currency's subunits (see currency_subunit_to_unit), the figure a refund's expected_refundable amount_cents is checked against. Present with `payments`.
+                      cancel_refundable_cents:
+                        type: integer
+                        minimum: 0
+                        description: What cancelling the order can refund now, in the currency's subunits, the figure a paid-order cancel's expected_refundable_cents is checked against. It can be less than refundable_cents on an order whose kept cash is lower. Present with `payments`.
+                      currency_subunit_to_unit:
+                        type: integer
+                        minimum: 1
+                        description: Subunits per unit of currency_code that every amount_cents in a refund or cancel request is read in (100 for USD, 1 for TWD, 5 for MRU). Present with `payments`.
+                      payments:
+                        type: array
+                        description: The order's payments, oldest first. Card charges only for now; `method` gains `cash`, `external` and `credit` rows without a shape change. Present for an admin user who holds `refunds.view` on a company with order editing released, whether or not the order is editable now; never for a Droplet. The refund `id`, `created_at`, `reason`, `paid_outside_fluid` and `external_reference` follow the same rule.
+                        items:
+                          type: object
+                          properties:
+                            id:
+                              type: integer
+                            method:
+                              type: string
+                              enum:
+                                - card
+                                - cash
+                                - external
+                                - credit
+                            amount_cents:
+                              type: integer
+                              description: What the payment took, in minor units.
+                            refundable_cents:
+                              type: integer
+                              minimum: 0
+                              description: What the payment can still return after its refunds and voids, in minor units. The order's refundable_amount still caps a refund across payments.
+                            currency_code:
+                              type: string
+                            created_at:
+                              type: string
+                              format: date-time
+                            last_four:
+                              type:
+                                - string
+                                - 'null'
+                              description: Last four digits of the card. Null for other methods or when unknown.
+                            reference:
+                              type:
+                                - string
+                                - 'null'
+                              description: Reference of a cash or external payment. Null for cards.
                       edit_locked_reason:
                         type:
                           - string
@@ -41902,6 +41960,24 @@ paths:
                           type: object
                           additionalProperties: true
                           properties:
+                            id:
+                              type: integer
+                              description: The refund's id. Present only with `payments`, so only for an admin user who holds `refunds.view` on a company with order editing released, never for a Droplet.
+                            created_at:
+                              type: string
+                              format: date-time
+                              description: When the refund was created. Present only with `id`.
+                            reason:
+                              type:
+                                - string
+                                - 'null'
+                              description: Reason staff gave for the refund. Present only with `id`.
+                            paid_outside_fluid:
+                              type: boolean
+                              description: True when staff recorded the refund as paid outside Fluid. Present only with `id`.
+                            external_reference:
+                              type: string
+                              description: Reference staff gave for an outside payment; empty when there is none or the refund was not paid outside Fluid. Present only with `id`.
                             points_reclaim_shortfall:
                               type: integer
                               minimum: 0
@@ -55302,7 +55378,7 @@ paths:
     delete:
       operationId: admin_v2025_06_member_types_destroy
       summary: Delete a member type, or archive it when it has data
-      description: Deletes the member type and its settings (availabilities, form audiences, displayables, site shares) when nothing else references it. When members, orders, processed carts, enrollment packs, discount rules or theme audiences do, archives it instead and keeps every row. Seeded system types (customer, preferred, rep) are always archived, never deleted; a type that is the only audience of a form, or shares a mobile page or navigation with other rules, is archived too; repeated requests preserve the first archival timestamp. The server decides under a lock, and the result field says which happened. Refused with 422 (error.details.type in_use, default_shopper_required or system_defined) for the default shopper type, the last active shopper type, open carts or kept enrollment packs that target it, and system types other than customer, preferred and rep. Requires admin tier followed by member_types.manage permission; root admins bypass the permission check.
+      description: 'Deletes the member type and its settings (availabilities, form audiences, displayables, site shares) when nothing else references it. When members, orders, processed carts, enrollment packs, discount rules or theme audiences do, archives it instead and keeps every row. Seeded system types (customer, preferred, rep) are always archived, never deleted; a type that is the only audience of a form, or shares a mobile page or navigation with other rules, is archived too; repeated requests preserve the first archival timestamp. The server decides under a lock, and the result field says which happened. Refused with 422 (error.details.type in_use, default_shopper_required or system_defined) for the default shopper type, the last active shopper type, open carts or kept enrollment packs that target it, and system types other than customer, preferred and rep. With replacement_slug or unassign=true, any type can be removed, system and default types included: the default shopper and default rep pointers move to the replacement, the type is archived, and its members move to the replacement in the background. Only open carts and kept enrollment packs still refuse it. Writes that later name the removed type land on the replacement. Requires admin tier followed by member_types.manage permission; root admins bypass the permission check.'
       tags:
         - members
       security:
@@ -55315,6 +55391,19 @@ paths:
           schema:
             type: string
           example: affiliate
+        - name: replacement_slug
+          in: query
+          required: false
+          description: Slug of the active member type that receives this type's members.
+          schema:
+            type: string
+          example: customer
+        - name: unassign
+          in: query
+          required: false
+          description: When true, and no replacement_slug is given, members move to the company's default shopper type.
+          schema:
+            type: boolean
       responses:
         '200':
           description: Member type deleted (the member_type is as it was before the delete), archived, or already archived with its original timestamp preserved.
