@@ -284,6 +284,51 @@ components:
             `details.code` `conflicting_pricing_markers` (after the 403
             `not_authorized` an `overridden` line gets without
             `orders.override`). Omit it to keep the previous behaviour.
+        bundled_items:
+          type: array
+          description: |
+            The slot picks for a bundle variant: one entry per chosen variant,
+            the same picks a cart line takes for the bundle. The server checks
+            them against the bundle's groups in the order's country and
+            records the bundle's contents on the line (`is_bundle` and
+            `bundled_items` in the line's metadata), the shape a checkout
+            line records, so fulfillment, tax and order exports read what
+            ships. The line's price still follows `price` and `overridden`.
+
+            For a variant that is not a bundle the request returns HTTP 422
+            with `details.code` `not_a_bundle`. Picks the bundle's groups do
+            not allow return HTTP 422 with `details.code`
+            `invalid_bundle_selection`, and so do picks for a bundle with
+            fixed contents (no groups; the line records its fixed contents)
+            and a pick without `product_bundle_group_id` whose variant more
+            than one group offers. A pick with no catalog price for the buyer
+            returns `catalog_price_missing`. An admin credential on
+            a company with admin order editing enabled that omits this field
+            for a bundle variant is checked as if it sent no picks: a bundle
+            whose groups need picks returns `invalid_bundle_selection`. Other
+            credentials that omit it get a line without bundle contents.
+          items:
+            "$ref": "#/components/schemas/InsertItemBundlePick"
+    InsertItemBundlePick:
+      type: object
+      additionalProperties: false
+      required:
+      - variant_id
+      - quantity
+      properties:
+        variant_id:
+          type: integer
+          description: Identifier of the picked variant. Must be an item of
+            one of the bundle's groups.
+        quantity:
+          type: integer
+          minimum: 1
+          description: Units of the picked variant in one bundle.
+        product_bundle_group_id:
+          type: integer
+          description: The bundle group the pick fills. Send it when the same
+            variant can fill more than one group, so each pick counts toward
+            its own group.
     RemoveItemOperation:
       type: object
       additionalProperties: false
@@ -412,8 +457,15 @@ components:
           description: Operation discriminator; must be `change_ship_to` for
             this operation. Admin credential with `admin-order-editing` on
             only; any other caller gets the HTTP 400 an unknown operation
-            type gets. Must be the only operation in the request (HTTP 400
-            otherwise).
+            type gets. May share a request with item, contact and shipping
+            method changes, at most once (HTTP 400 otherwise); the order
+            must then pass the stricter warehouse lock. A new country with
+            an `insert_item` in the same request answers HTTP 422
+            `insert_with_country_change`. The address the order already
+            ships to answers HTTP 422 `details.code` `no_change`; an
+            `address_id` that is not one of the customer's saved addresses
+            answers HTTP 422 `details.code` `address_not_found`, with the
+            reason in `details.address_id`.
         address_id:
           type: integer
           description: One of the order customer's saved addresses. Give
@@ -460,8 +512,8 @@ components:
           - change_shipping_method
           description: Operation discriminator. Admin credential with
             `admin-order-editing` on only; any other caller gets the HTTP 400
-            an unknown operation type gets. Must be the only operation in
-            the request (HTTP 400 otherwise).
+            an unknown operation type gets. May share a request with item,
+            contact and ship-to changes, at most once (HTTP 400 otherwise).
         shipping_method_id:
           type: string
           description: The `id` of a method listed by GET
@@ -470,6 +522,167 @@ components:
             `shipping_method_unavailable`. Shipping and tax are re-quoted at
             the new method's price and the difference is settled on the
             original payment.
+    PaidOrderCancellationRequest:
+      type: object
+      description: Cancel a paid order and say what happens to its money.
+      required:
+      - restock_items
+      - expected_refundable_cents
+      - money
+      properties:
+        reason:
+          type:
+          - string
+          - 'null'
+          maxLength: 1000
+          description: Why the order was cancelled.
+          example: Customer changed their mind
+        restock_items:
+          type: boolean
+          description: Whether the units go back on sale. When false they are
+            written off.
+          example: true
+        expected_refundable_cents:
+          type: integer
+          minimum: 0
+          description: The refundable amount staff were shown, in the
+            currency's minor unit. For a `record_refund` it includes payments
+            recorded outside Fluid. If the order's refundable amount is now
+            different, the answer is 409 and nothing happens.
+          example: 11000
+        money:
+          type: object
+          required:
+          - action
+          properties:
+            action:
+              type: string
+              enum:
+              - keep
+              - refund
+              - record_refund
+              description: "`keep` keeps the money. `refund` returns it to the
+                original payment through the payment provider. `record_refund`
+                records a refund already paid outside Fluid and needs a
+                `reference`."
+              example: refund
+            amount_cents:
+              type: integer
+              description: Amount to refund, in the currency's minor unit.
+                Leave it out to refund everything refundable. It can be
+                lowered, never raised above the refundable amount. Not sent
+                with `keep`.
+              example: 6000
+            currency_code:
+              type: string
+              maxLength: 3
+              description: The order's currency, to confirm the amount's unit.
+              example: USD
+            reference:
+              type:
+              - string
+              - 'null'
+              maxLength: 255
+              description: Identifies the outside payment, such as a check
+                number. Required for `record_refund`.
+              example: CHECK-1042
+    PaidOrderCancellationResponse:
+      type: object
+      description: The order after the cancel, and the refund made first.
+      required:
+      - order
+      - refund
+      - cancelled
+      - cancel_error
+      - kept
+      - balance
+      - status
+      - meta
+      properties:
+        order:
+          description: The order after the cancel.
+          "$ref": "#/components/schemas/Order"
+        refund:
+          description: The refund made before the cancel, or null for `keep`.
+          oneOf:
+          - "$ref": "#/components/schemas/PaidOrderCancellationRefund"
+          - type: 'null'
+        cancelled:
+          type: boolean
+          description: Whether the order is cancelled. False only when the
+            refund went through but the cancel was refused; send the same
+            request with the same `Idempotency-Key` to finish the cancel. It
+            never refunds again.
+        cancel_error:
+          type:
+          - string
+          - 'null'
+          description: Why the cancel was refused after the refund, or null.
+        kept:
+          type: object
+          description: The money the order still holds after the cancel.
+          required:
+          - amount_cents
+          - currency_code
+          properties:
+            amount_cents:
+              type: integer
+              minimum: 0
+              description: Amount kept, in the currency's minor unit.
+            currency_code:
+              type: string
+              description: ISO 4217 code of the order's currency.
+        balance:
+          "$ref": "#/components/schemas/OrderBalance"
+        status:
+          type: integer
+          description: HTTP status code echoed in the body.
+          example: 201
+        meta:
+          "$ref": "#/components/schemas/Meta"
+    PaidOrderCancellationRefund:
+      type: object
+      description: The refund made before a paid order was cancelled. It
+        reverses no CV or QV.
+      required:
+      - id
+      - order_id
+      - amount
+      - refund_type
+      properties:
+        id:
+          type: integer
+          description: Refund id.
+        order_id:
+          type: integer
+          description: Id of the refunded order.
+        amount:
+          type: number
+          description: Amount refunded in the order's currency.
+        refund_type:
+          type: string
+          description: The refund's recorded type, such as `partial`.
+        reason:
+          type:
+          - string
+          - 'null'
+          description: Why the order was cancelled.
+        cv:
+          type:
+          - string
+          - 'null'
+          description: Commissionable volume reversed, always zero here.
+        qv:
+          type:
+          - string
+          - 'null'
+          description: Qualifying volume reversed, always zero here.
+        paid_outside_fluid:
+          type: boolean
+          description: Present and true for `record_refund`.
+        external_reference:
+          type: string
+          description: The reference given for `record_refund`.
     ManualRefundRequest:
       type: object
       description: A refund already paid to the customer outside Fluid.
@@ -488,8 +701,10 @@ components:
           type: string
           minLength: 1
           maxLength: 255
+          pattern: "^[^\\u0000]*[^\\s\\u0000][^\\u0000]*$"
           description: Identifies the outside payment, such as a check number.
-            Each reference can be recorded once per order.
+            Each reference can be recorded once per order, ignoring case and
+            the spaces around it.
           example: CHECK-1042
         reason:
           type:
@@ -523,6 +738,27 @@ components:
                 minimum: 1
                 description: Units refunded.
                 example: 1
+        expected_refundable:
+          type: object
+          description: Optional. The order's `refundable_amount` as the staff
+            member last read it, in the currency's minor unit. When it is
+            sent, it is compared with what the order can refund now, while no
+            other refund of the order can run. Every refund that returns money,
+            recorded or still waiting on its provider, lowers that amount, so
+            a repeat from a page read before an earlier refund answers 409 with
+            `details.code` `refundable_changed` and the current value in
+            `details.refundable`, and nothing is recorded. Without it, the
+            refund is recorded as before.
+          additionalProperties: false
+          required:
+          - amount_cents
+          - currency_code
+          properties:
+            amount_cents:
+              type: integer
+              minimum: 0
+            currency_code:
+              type: string
     ManualRefundResponse:
       type: object
       description: The recorded refund and the order after it.
@@ -546,6 +782,108 @@ components:
           example: 201
         meta:
           "$ref": "#/components/schemas/Meta"
+    ManualPaymentRequest:
+      type: object
+      description: Money staff took outside Fluid against what the order owes.
+      required:
+      - amount_cents
+      - method
+      - reference
+      properties:
+        amount_cents:
+          type: integer
+          minimum: 1
+          description: Amount taken, in the order currency's minor units. It may
+            not exceed what the order owes.
+          example: 2500
+        method:
+          type: string
+          enum:
+          - cash
+          - external
+          description: "`cash`, or `external` for money taken another way
+            outside Fluid."
+          example: cash
+        reference:
+          type: string
+          minLength: 1
+          maxLength: 255
+          pattern: "^[^\\u0000]*[^\\s\\u0000][^\\u0000]*$"
+          description: Identifies the payment, such as a receipt or check
+            number. Each reference can be recorded once per order, ignoring
+            case and the spaces around it.
+          example: R-1042
+        note:
+          type:
+          - string
+          - 'null'
+          maxLength: 1000
+          description: Staff's note.
+          example: Paid at the event
+    ManualPaymentResponse:
+      type: object
+      description: The recorded payment and the order after it.
+      required:
+      - payment
+      - order
+      - balance
+      - status
+      - meta
+      properties:
+        payment:
+          "$ref": "#/components/schemas/ManualPayment"
+        order:
+          description: The order after the payment.
+          "$ref": "#/components/schemas/Order"
+        balance:
+          "$ref": "#/components/schemas/OrderBalance"
+        status:
+          type: integer
+          description: HTTP status code echoed in the body.
+          example: 201
+        meta:
+          "$ref": "#/components/schemas/Meta"
+    ManualPayment:
+      type: object
+      description: A payment staff recorded as taken outside Fluid.
+      required:
+      - id
+      - method
+      - amount_cents
+      - currency_code
+      - reference
+      - note
+      - recorded_at
+      properties:
+        id:
+          type: integer
+          example: 7310
+        method:
+          type: string
+          enum:
+          - cash
+          - external
+          example: cash
+        amount_cents:
+          type: integer
+          example: 2500
+        currency_code:
+          type: string
+          example: USD
+        reference:
+          type:
+          - string
+          - 'null'
+          example: R-1042
+        note:
+          type:
+          - string
+          - 'null'
+          example: Paid at the event
+        recorded_at:
+          type: string
+          format: date-time
+          example: '2026-12-17T12:00:00Z'
     ManualRefund:
       type: object
       description: A refund staff recorded as paid outside Fluid.
@@ -593,7 +931,8 @@ components:
           description: Always `true` for a recorded refund.
         external_reference:
           type: string
-          description: The reference staff gave for the outside payment.
+          description: The reference staff gave for the outside payment, or an
+            empty string when they gave none.
     OrderBalance:
       type: object
       description: What the order still owes, or is owed, for its current
@@ -620,6 +959,155 @@ components:
           - none
           description: Who owes the open amount.
           example: none
+    OpenOrderBalance:
+      description: What edits saved without settling left open, and the
+        settlement that would close it.
+      type: object
+      required:
+      - amount_cents
+      - currency_code
+      - direction
+      - settlement
+      properties:
+        amount_cents:
+          type: integer
+          minimum: 0
+          description: Open amount in the currency's minor unit.
+        currency_code:
+          type: string
+          description: ISO 4217 code of the order's currency.
+        direction:
+          type: string
+          enum: [owed_by_customer, owed_to_customer, none]
+          description: Who owes the open amount.
+        settlement:
+          description: The charge or refund of the whole balance, and whether
+            it can be made now. Null when no edit waits to be settled.
+          oneOf:
+          - "$ref": "#/components/schemas/PreviewSettlement"
+          - type: 'null'
+    BalanceSettlementRequest:
+      type: object
+      additionalProperties: false
+      required:
+      - expected_settlement
+      properties:
+        expected_settlement:
+          description: The whole open balance staff confirmed, as the order's
+            `balance.settlement` showed it. Any other value answers `409`
+            `settlement_changed`.
+          type: object
+          additionalProperties: false
+          required:
+          - kind
+          - amount_cents
+          - currency_code
+          properties:
+            kind:
+              type: string
+              enum: [charge, refund]
+            amount_cents:
+              type: integer
+              minimum: 1
+            currency_code:
+              type: string
+        reason:
+          description: Why staff refunded the balance, stored on the refund.
+            Only for a refund.
+          type:
+          - string
+          - 'null'
+          maxLength: 1000
+        parts:
+          description: How a charge is paid. Without it the whole balance is
+            charged to the card on file. The parts may add up to less than the
+            balance, and the rest stays open. At most one card part, which uses
+            the card on file. The card is held first and taken last; if the hold
+            is declined or any other part fails, nothing is recorded. Not
+            allowed for a refund.
+          type: array
+          minItems: 1
+          maxItems: 10
+          items:
+            type: object
+            additionalProperties: false
+            required:
+            - method
+            - amount_cents
+            properties:
+              method:
+                type: string
+                enum: [card, cash, external]
+                description: "`cash` and `external` record money taken outside
+                  Fluid and need a `reference`."
+              amount_cents:
+                type: integer
+                minimum: 1
+              reference:
+                type: string
+                maxLength: 255
+                description: Identifies a cash or external part, such as a
+                  receipt or check number. Each part needs its own, and each
+                  reference can be recorded once per order, ignoring case and
+                  the spaces around it.
+    BalanceSettlementResponse:
+      type: object
+      required:
+      - order
+      - balance
+      - settlement
+      - parts
+      - status
+      - meta
+      properties:
+        order:
+          description: The order after the settlement.
+          "$ref": "#/components/schemas/Order"
+        balance:
+          "$ref": "#/components/schemas/OpenOrderBalance"
+        settlement:
+          description: The charge or refund that was made.
+          allOf:
+          - "$ref": "#/components/schemas/PreviewSettlement"
+          - type: object
+            required:
+            - state
+            properties:
+              state:
+                type: string
+                description: "`captured` or `refunded` when done; `committed`
+                  or `requested` while a recovery job still has to finish it;
+                  `recorded` when only cash or external parts paid it. For a
+                  charge in parts, the amount is the sum of the parts."
+        parts:
+          description: How a charge was paid. Empty for a refund.
+          type: array
+          items:
+            type: object
+            required:
+            - method
+            - amount_cents
+            - status
+            properties:
+              method:
+                type: string
+                enum: [card, cash, external]
+              amount_cents:
+                type: integer
+              reference:
+                type: string
+                description: Present on cash and external parts.
+              status:
+                type: string
+                enum: [captured, pending, recorded]
+                description: "`pending` when the card is held but the money is
+                  not taken yet. Don't show it as paid. `recorded` for cash and
+                  external parts."
+        status:
+          type: integer
+          description: HTTP status code, repeated in the body.
+        meta:
+          "$ref": "#/components/schemas/Meta"
     OrderEditShippingMethodsResponse:
       type: object
       required:
@@ -701,6 +1189,22 @@ components:
             check.
         expected_settlement:
           "$ref": "#/components/schemas/ExpectedSettlement"
+        settlement_mode:
+          type: string
+          enum: [settle, defer]
+          default: settle
+          description: |
+            `settle` charges or refunds the difference with the edit. `defer`
+            saves the edit, moves no money and leaves the difference open on
+            the order; settle it later with
+            `POST /api/v202604/orders/{order_id}/balance-settlements`. `defer`
+            needs an `Idempotency-Key` and only changes admin edits with
+            `admin-order-editing` on. It applies to every edit with
+            `operations`, item changes included, and holds even when the order
+            has a saved card: nothing is charged to it until the balance is
+            settled. A contact-only edit moves no money and ignores it. An
+            order that already owes or is owed money no edit left open
+            answers `422` with `details.reason` `existing_balance`.
         operations:
           type: array
           minItems: 1
@@ -710,7 +1214,12 @@ components:
             applied or removed through an edit yet: a request with an
             `apply_discount` or `remove_discount` operation returns HTTP 422
             with `details.code` `unsupported_operation`, and none of its
-            operations run.
+            operations run. In an admin edit with `admin-order-editing` on,
+            an edit that leaves no line with a unit returns HTTP 422 with
+            `details.code` `no_items_left` and `details.next_step`
+            `cancel_order`: cancel the order instead. An address, shipping
+            method or contact change that changes nothing returns HTTP 422
+            with `details.code` `no_change`, and none of the operations run.
           items:
             oneOf:
             - "$ref": "#/components/schemas/InsertItemOperation"
@@ -1429,6 +1938,10 @@ components:
             and the difference was collected from or refunded to the order's
             stored card.
           "$ref": "#/components/schemas/OrderEditSettlement"
+        balance:
+          description: Present when the edit was saved with `settlement_mode`
+            `defer`.
+          "$ref": "#/components/schemas/OpenOrderBalance"
         status:
           type: integer
           description: HTTP status code, repeated in the body (`200` on
@@ -1473,6 +1986,16 @@ components:
           type:
           - string
           - "null"
+        editor_name:
+          type:
+          - string
+          - "null"
+          description: The full name of the staff member who made an admin
+            edit, read from their membership in the order's company. Null for
+            droplet, system and operator edits, for an admin with no
+            membership in the company (a root admin), and when the caller
+            may not see that staff member (a member needs `members.view`,
+            a company admin `company_admins.view`).
         operations:
           type: array
           items:
@@ -1590,8 +2113,9 @@ components:
         a value that differs from the settlement the save works out answers
         `409` with `details.code` `settlement_changed` and the fresh
         settlement in `details.settlement`, with nothing charged, refunded or
-        written. It is checked whenever it is sent, and required only with
-        `price_authority`.
+        written. It is checked whenever it is sent. It is also required when
+        an earlier edit left a balance open and this edit settles, because the
+        settlement then covers both.
       type: object
       additionalProperties: false
       required:
@@ -1663,13 +2187,40 @@ components:
             can be collected. Present on admin edits with admin order editing
             on.
           "$ref": "#/components/schemas/PreviewSettlement"
+        open_balance:
+          type: object
+          description: How `settlement` splits between what earlier edits left
+            open and this edit, in minor units. Positive when the customer owes
+            it. Present when an earlier edit waits to be settled, or with
+            `settlement_mode` `defer`.
+          required:
+          - carried_cents
+          - edit_cents
+          - total_cents
+          - currency_code
+          properties:
+            carried_cents:
+              type: integer
+            edit_cents:
+              type: integer
+            total_cents:
+              type: integer
+            currency_code:
+              type: string
         ship_to_delta:
           type: object
           description: What a `change_ship_to` operation would move, in
             minor units (after minus before). Present only when the edit
-            has a `change_ship_to` operation. The charge or refund is in
-            `settlement`. A ship-to change no shipping method serves
-            answers HTTP 422 `shipping_method_unavailable`.
+            has a `change_ship_to` operation. When the edit holds other
+            operations too, it is what the ship-to change moves after the
+            item changes and before a shipping-method change. A step that
+            cannot be previewed alone is reported in the next step's delta.
+            When the item changes cannot, this delta includes them; when the
+            ship-to change cannot, this delta equals `shipping_method_delta`.
+            Such a delta covers more than its own operation, so the deltas
+            must not be summed. The charge or refund is in `settlement`. A ship-to change
+            no shipping method serves answers HTTP 422
+            `shipping_method_unavailable`.
           required:
           - tax_cents
           - shipping_cents
@@ -1685,8 +2236,11 @@ components:
           type: object
           description: What a `change_shipping_method` operation would move,
             in minor units (after minus before). Present only when the edit
-            has a `change_shipping_method` operation. The charge or refund is
-            in `settlement`.
+            has a `change_shipping_method` operation. When the edit holds
+            other operations too, it is what the method change moves after
+            the item and ship-to changes; when the step before it cannot be
+            previewed alone, this delta includes that step's change too. The
+            charge or refund is in `settlement`.
           required:
           - tax_cents
           - shipping_cents
@@ -1967,8 +2521,13 @@ components:
         whose provider refunds only in full below the amount that payment took), an
         admin edit of an order the company's order editing policy locks (message
         `order_not_editable:<reason>`, `details.reason` one of `imported_order`,
+        `order_cancelled` (a cancelled order takes only a contact-only edit),
         `order_status`, `fulfillment_status`, `time_limit`, `tax_provider_unsupported`,
-        `tax_committed`), an edit by any credential that policy does not govern
+        `tax_committed`, or `warehouse_submitted` (once the order has left the
+        `unfulfilled` fulfillment status the warehouse has it, so an
+        `insert_item`, `remove_item`, `modify_item_quantity`, `change_ship_to` or
+        `change_shipping_method` is refused while an `add_adjustment` and a
+        contact-only edit still run)), an edit by any credential that policy does not govern
         (a droplet or system credential, or an admin while the company's order
         editing flag is off) of a cancelled order (reason `order_status`), or one
         that removes or lowers a line of a `fulfilled` order (reason
@@ -1978,6 +2537,31 @@ components:
         application/json:
           schema:
             "$ref": "#/components/schemas/OrderEditUnprocessableError"
+          examples:
+            warehouse_submitted:
+              summary: An item edit of an order the warehouse already has
+              value:
+                error:
+                  message: order_not_editable:warehouse_submitted
+                  details:
+                    code: order_not_editable
+                    reason: warehouse_submitted
+                status: 422
+                meta:
+                  request_id: 5f0c2a8e-3b1d-4c6e-9a7f-2d8b1e4c6a90
+                  timestamp: '2026-12-16T18:00:00Z'
+            order_cancelled:
+              summary: An edit other than a contact-only edit of a cancelled order
+              value:
+                error:
+                  message: order_not_editable:order_cancelled
+                  details:
+                    code: order_not_editable
+                    reason: order_cancelled
+                status: 422
+                meta:
+                  request_id: 9a1d4e7b-2c3f-4b8a-8e6d-1f5c7a9b3d20
+                  timestamp: '2026-12-16T18:00:00Z'
     SearchUnavailable:
       description: |
         The search index could not answer the request. Returned by the
@@ -2316,7 +2900,8 @@ paths:
       summary: List an order's edits with their before and after snapshots
       description: |
         Returns the order's edit history, oldest first. Each edit carries
-        who made it (`editor_type`, `editor_id`), its `revision`, and the
+        who made it (`editor_type`, `editor_id`, and `editor_name` for staff
+        with a membership in the company), its `revision`, and the
         order's state before and after it (`before_snapshot`,
         `after_snapshot`) when the edit stored them. Available to admin
         credentials only, and only while admin order editing is on for the
@@ -2346,6 +2931,7 @@ paths:
                       revision: 1
                       editor_type: admin
                       editor_id: '3107'
+                      editor_name: Dana Reyes
                       operations:
                       - id: 4821
                         edit_type: item_modified
@@ -2642,8 +3228,8 @@ paths:
         When `line_items` names some of the units, the amount may not exceed
         those units' value plus the shipping and tax that earlier refunds
         cannot have returned. The 422 gives that limit. Record the rest as a
-        second refund without `line_items`, with its own `reference` and its
-        own `Idempotency-Key`.
+        second refund without `line_items`, with its own `Idempotency-Key` and,
+        if you send one, its own `reference`.
 
         A refund of all the money left takes every unit left, named or not.
         It is refused when it is more than those units' value plus the
@@ -2655,6 +3241,13 @@ paths:
         If the units left have no value and no shipping or tax is left, such
         as when only a free gift remains, the last refund records the money
         without them. Send it without `line_items`.
+
+        Once the order has a refund made through Fluid that names no items,
+        such as a card refund of an amount, a refund with `line_items` is
+        refused on `line_items`: the back office may already have those units
+        back. Refunds of only shipping, tax or volume, and refunds recorded
+        here, do not count. Send it without `line_items`. A refund of all the money left then
+        returns money only, with no units or volume.
 
         In a currency with more than two decimals, such as KWD, a refund that
         names only some units is refused on `line_items`. Send it without
@@ -2697,6 +3290,12 @@ paths:
                   line_items:
                   - item_id: 90417
                     quantity: 1
+              cash_with_receipt:
+                summary: Cash paid back against a receipt
+                value:
+                  amount: '12.50'
+                  reference: R-2207
+                  reason: Cash at the counter
       responses:
         '200':
           description: This key already recorded the refund, which is returned.
@@ -2775,8 +3374,12 @@ paths:
         '404':
           "$ref": "#/components/responses/NotFound"
         '409':
-          description: Another refund on the order is running, or the reference
-            is already recorded on it. Nothing was recorded.
+          description: Another refund on the order is running, the reference
+            is already recorded on it (`details.code` `reference_taken`, with
+            the earlier refund's `amount_cents`, `currency_code`, `method` and
+            `recorded_at` in `details.earlier`), or the sent
+            `expected_refundable` no longer matches the order (`details.code`
+            `refundable_changed`). Nothing was recorded.
           content:
             application/json:
               schema:
@@ -2792,6 +3395,505 @@ paths:
         '503':
           description: Refunds are paused or temporarily unavailable. Nothing was
             recorded; send the same request again later.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+  "/api/v202604/orders/{order_id}/manual-payments":
+    post:
+      operationId: commerce_v2026_04_create_order_manual_payment
+      summary: Record a payment taken outside Fluid
+      description: |
+        Records money staff already took from the customer outside Fluid, in
+        cash or another way, against what the order owes. No payment provider
+        is called. Several payments may be recorded, also on an order paid by
+        card, and each lowers the order's `balance`. When they pay off a
+        balance that edits saved with `settlement_mode: "defer"` left open,
+        that balance closes and the order is announced as edited.
+
+        The amount may not exceed what the order owes (422 `over_balance`).
+        A recorded payment can be refunded with `manual-refunds`; a card
+        refund never reaches it. While a charge or refund of an earlier edit
+        is still running, the answer is 409 `settlement_pending`.
+
+        Admin credentials with `orders.update`, `orders.mark_paid` and
+        `orders.view` only, while `admin-order-editing` is on for the order's
+        company. A rep, a company token, or an admin missing any of them
+        answers 403. A droplet
+        token, another company's order, or a company without the feature
+        answers 404.
+      tags:
+      - orders
+      security:
+      - bearer_auth: []
+      x-fluid-audience: company
+      parameters:
+      - "$ref": "#/components/parameters/OrderId"
+      - name: Idempotency-Key
+        in: header
+        required: true
+        description: Identifies this payment. Sending the same key and body
+          again returns the first payment and records nothing.
+        schema:
+          type: string
+          minLength: 1
+          maxLength: 255
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              "$ref": "#/components/schemas/ManualPaymentRequest"
+            examples:
+              cash:
+                summary: Cash taken at the counter
+                value:
+                  amount_cents: 2500
+                  method: cash
+                  reference: R-1042
+                  note: Paid at the event
+      responses:
+        '200':
+          description: This key already recorded the payment, which is returned.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ManualPaymentResponse"
+              examples:
+                replayed:
+                  summary: The same key sent again returns the first payment
+                  value:
+                    payment:
+                      id: 7310
+                      method: cash
+                      amount_cents: 2500
+                      currency_code: USD
+                      reference: R-1042
+                      note: Paid at the event
+                      recorded_at: '2026-12-17T12:00:00Z'
+                    order:
+                      id: 90210
+                      order_number: '1001'
+                      status: complete
+                      currency_code: USD
+                      current_amount: '100.00'
+                    balance:
+                      amount_cents: 0
+                      currency_code: USD
+                      direction: none
+                    status: 200
+                    meta:
+                      request_id: 018f2c1a-8b3a-7e6d-9f10-2a3b4c5d6e7f
+                      timestamp: '2026-12-17T12:00:00Z'
+        '201':
+          description: The payment was recorded.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ManualPaymentResponse"
+              examples:
+                recorded:
+                  summary: The payment was recorded
+                  value:
+                    payment:
+                      id: 7310
+                      method: cash
+                      amount_cents: 2500
+                      currency_code: USD
+                      reference: R-1042
+                      note: Paid at the event
+                      recorded_at: '2026-12-17T12:00:00Z'
+                    order:
+                      id: 90210
+                      order_number: '1001'
+                      status: complete
+                      currency_code: USD
+                      current_amount: '100.00'
+                    balance:
+                      amount_cents: 0
+                      currency_code: USD
+                      direction: none
+                    status: 201
+                    meta:
+                      request_id: 018f2c1a-8b3a-7e6d-9f10-2a3b4c5d6e7f
+                      timestamp: '2026-12-17T12:00:00Z'
+        '400':
+          "$ref": "#/components/responses/BadRequest"
+        '401':
+          "$ref": "#/components/responses/Unauthorized"
+        '403':
+          "$ref": "#/components/responses/Forbidden"
+        '404':
+          "$ref": "#/components/responses/NotFound"
+        '409':
+          description: A charge or refund of an earlier edit is still running,
+            or the reference is already recorded on the order (`details.code`
+            `reference_taken`, with the earlier payment's `amount_cents`,
+            `currency_code`, `method` and `recorded_at` in `details.earlier`).
+            Nothing was recorded.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        '422':
+          description: The amount exceeds what the order owes, the order is
+            cancelled, the `Idempotency-Key` is missing, or the key was used
+            with a different request. Nothing was recorded.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+  "/api/v202604/orders/{order_id}/balance-settlements":
+    post:
+      operationId: commerce_v2026_04_create_order_balance_settlement
+      summary: Settle the balance order edits left open
+      description: |
+        Charges the card on file, or refunds the original card, for what edits
+        saved with `settlement_mode` `defer` left open.
+
+        A declined card changes nothing. When the card's answer is unknown the
+        request answers `409` `settlement_pending`; send the same request with
+        the same `Idempotency-Key` again, never a new key.
+
+        Admin credentials with `orders.update` and `orders.view` only,
+        `refunds.update` for a refund and `orders.mark_paid` for a cash or
+        external part, while `admin-order-editing` is on for the order's
+        company. Any other credential, or another company's order,
+        answers 404.
+      tags:
+      - orders
+      security:
+      - bearer_auth: []
+      x-fluid-audience: company
+      parameters:
+      - "$ref": "#/components/parameters/OrderId"
+      - name: Idempotency-Key
+        in: header
+        required: true
+        description: Identifies this settlement. Sending the same key and body
+          again returns the first one and moves no more money.
+        schema:
+          type: string
+          minLength: 1
+          maxLength: 255
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              "$ref": "#/components/schemas/BalanceSettlementRequest"
+            examples:
+              charge:
+                summary: Charge the open balance to the card on file
+                value:
+                  expected_settlement:
+                    kind: charge
+                    amount_cents: 500
+                    currency_code: USD
+      responses:
+        '200':
+          description: The balance, or the share in `parts`, was settled.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/BalanceSettlementResponse"
+              examples:
+                charged:
+                  summary: The open balance was charged to the card
+                  value:
+                    order:
+                      id: 90210
+                      order_number: '1001'
+                      status: complete
+                      currency_code: USD
+                      current_amount: '105.00'
+                    balance:
+                      amount_cents: 0
+                      currency_code: USD
+                      direction: none
+                      settlement:
+                    settlement:
+                      kind: charge
+                      amount: '5.00'
+                      amount_cents: 500
+                      currency_code: USD
+                      available: true
+                      unavailable_reason:
+                      state: captured
+                    parts:
+                    - method: card
+                      amount_cents: 500
+                      status: captured
+                    status: 200
+                    meta:
+                      request_id: 018f2c1a-8b3a-7e6d-9f10-2a3b4c5d6e7f
+                      timestamp: '2026-12-17T12:00:00Z'
+        '400':
+          "$ref": "#/components/responses/BadRequest"
+        '401':
+          "$ref": "#/components/responses/Unauthorized"
+        '403':
+          "$ref": "#/components/responses/Forbidden"
+        '404':
+          "$ref": "#/components/responses/NotFound"
+        '409':
+          description: "`settlement_changed`: the balance is not the one sent;
+            the current one is in `details.settlement`. `settlement_pending`:
+            another settlement is running, or the card's answer is unknown.
+            `settlement_voided`: this key's charge was released; use a new key.
+            `reference_taken`: a cash or external part's reference is already
+            recorded on the order, named in `details.earlier`; checked before
+            the card is touched."
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        '422':
+          description: "`payment_declined`, `nothing_to_settle`,
+            `parts_exceed_balance`, `settlement_unavailable` with the reason in
+            `details.reason`, or `request_mismatch` when the key was used with
+            a different request; or the `Idempotency-Key` is missing. No money
+            moved."
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        '503':
+          "$ref": "#/components/responses/ServiceUnavailable"
+  "/api/v202604/orders/{order_id}/cancellations":
+    post:
+      operationId: commerce_v2026_04_create_order_cancellation
+      summary: Cancel a paid order
+      description: |
+        Cancels an unfulfilled order that holds money, with staff's choice of
+        what happens to the money: keep it, refund it to the original payment
+        through the payment provider, or record a refund already paid outside
+        Fluid. The refund runs first. The order is cancelled only if it
+        succeeded; a declined refund answers 422 and a refund still being
+        checked with the provider answers 409, and the order stays as it was.
+
+        The refund defaults to everything refundable and may be lowered, never
+        raised. Credit or points spent on the order are not part of it and are
+        not given back.
+
+        This cancel leaves the order's CV and QV unchanged, and its refund
+        reverses none. Every other cancel still sets them to zero.
+
+        If the refund went through but the cancel was refused, the answer is
+        200 with `cancelled: false` and `cancel_error`. Send the same request
+        with the same `Idempotency-Key`: it finishes the cancel and never
+        refunds again.
+
+        Admin credentials with `refunds.update`, `orders.delete` and
+        `orders.view` only, while `admin-order-editing` is on for the order's
+        company. A rep, an admin missing a permission, or a company token
+        whose API role lacks one answers 403. A company token whose API role
+        holds them answers 404, because the cancel needs a staff member, as
+        do a droplet token, another company's order, and a company without
+        the feature.
+      tags:
+      - orders
+      security:
+      - bearer_auth: []
+      x-fluid-audience: company
+      parameters:
+      - "$ref": "#/components/parameters/OrderId"
+      - name: Idempotency-Key
+        in: header
+        required: true
+        description: Identifies this cancel. Sending the same key and body
+          again answers with the first cancel and refunds nothing again.
+        schema:
+          type: string
+          minLength: 1
+          maxLength: 255
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              "$ref": "#/components/schemas/PaidOrderCancellationRequest"
+            examples:
+              refund_part:
+                summary: Refund part of the payment to the card, then cancel
+                value:
+                  reason: Customer changed their mind
+                  restock_items: true
+                  expected_refundable_cents: 11000
+                  money:
+                    action: refund
+                    amount_cents: 6000
+                    currency_code: USD
+              keep:
+                summary: Keep the payment and cancel
+                value:
+                  restock_items: false
+                  expected_refundable_cents: 11000
+                  money:
+                    action: keep
+              record_refund:
+                summary: Record a refund paid by check, then cancel
+                value:
+                  restock_items: true
+                  expected_refundable_cents: 11000
+                  money:
+                    action: record_refund
+                    reference: CHECK-1042
+      responses:
+        '200':
+          description: This key already cancelled the order, which is
+            returned; or the refund went through and the cancel was refused
+            (`cancelled` is false).
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/PaidOrderCancellationResponse"
+              examples:
+                replayed:
+                  summary: The same key sent again answers with the first cancel
+                  value:
+                    refund:
+                      id: 48214
+                      order_id: 90210
+                      amount: 60.0
+                      refund_type: partial
+                      reason: Customer changed their mind
+                      cv: '0.0'
+                      qv: '0.0'
+                    order:
+                      id: 90210
+                      order_number: '1001'
+                      status: cancelled
+                      currency_code: USD
+                      current_amount: '110.00'
+                    cancelled: true
+                    cancel_error: null
+                    kept:
+                      amount_cents: 5000
+                      currency_code: USD
+                    balance:
+                      amount_cents: 0
+                      currency_code: USD
+                      direction: none
+                    status: 200
+                    meta:
+                      request_id: 018f2c1a-8b3a-7e6d-9f10-2a3b4c5d6e7f
+                      timestamp: '2026-12-16T12:00:00Z'
+                refunded_not_cancelled:
+                  summary: Refunded, but the order is still open
+                  value:
+                    refund:
+                      id: 48214
+                      order_id: 90210
+                      amount: 60.0
+                      refund_type: partial
+                      reason: Customer changed their mind
+                      cv: '0.0'
+                      qv: '0.0'
+                    order:
+                      id: 90210
+                      order_number: '1001'
+                      status: complete
+                      currency_code: USD
+                      current_amount: '110.00'
+                    cancelled: false
+                    cancel_error: Order cannot be cancelled
+                    kept:
+                      amount_cents: 5000
+                      currency_code: USD
+                    balance:
+                      amount_cents: 0
+                      currency_code: USD
+                      direction: none
+                    status: 200
+                    meta:
+                      request_id: 018f2c1a-8b3a-7e6d-9f10-2a3b4c5d6e7f
+                      timestamp: '2026-12-16T12:00:00Z'
+        '201':
+          description: The money was handled and the order cancelled.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/PaidOrderCancellationResponse"
+              examples:
+                cancelled:
+                  summary: Refunded part to the card and cancelled
+                  value:
+                    refund:
+                      id: 48214
+                      order_id: 90210
+                      amount: 60.0
+                      refund_type: partial
+                      reason: Customer changed their mind
+                      cv: '0.0'
+                      qv: '0.0'
+                    order:
+                      id: 90210
+                      order_number: '1001'
+                      status: cancelled
+                      currency_code: USD
+                      current_amount: '110.00'
+                    cancelled: true
+                    cancel_error: null
+                    kept:
+                      amount_cents: 5000
+                      currency_code: USD
+                    balance:
+                      amount_cents: 0
+                      currency_code: USD
+                      direction: none
+                    status: 201
+                    meta:
+                      request_id: 018f2c1a-8b3a-7e6d-9f10-2a3b4c5d6e7f
+                      timestamp: '2026-12-16T12:00:00Z'
+        '400':
+          "$ref": "#/components/responses/BadRequest"
+        '401':
+          "$ref": "#/components/responses/Unauthorized"
+        '403':
+          "$ref": "#/components/responses/Forbidden"
+        '404':
+          "$ref": "#/components/responses/NotFound"
+        '409':
+          description: The refundable amount changed since staff saw it,
+            another refund is running or, for a `keep`, has not settled, the
+            refund is still being checked with
+            the payment provider, the reference is already recorded on the
+            order, or a charge or refund of an earlier edit is still open. The
+            order was not cancelled.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        '422':
+          description: The order cannot be cancelled (already cancelled,
+            fulfilled or held for review), a `keep` names an order that is not
+            paid, the amount exceeds the refundable
+            amount, a `record_refund` has no reference, the refund was
+            declined, the `Idempotency-Key` is missing, or the key was used
+            with a different request. Nothing was refunded or cancelled.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+              examples:
+                over_refundable:
+                  summary: The amount exceeds what the order can refund
+                  value:
+                    error:
+                      message: Refund exceeds what the order can still refund
+                      details:
+                        amount_cents:
+                        - exceeds refundable amount 11000
+                    status: 422
+                    meta:
+                      request_id: 018f2c1a-8b3a-7e6d-9f10-2a3b4c5d6e7f
+                      timestamp: '2026-12-16T12:00:00Z'
+        '503':
+          description: Refunds are paused or temporarily unavailable, or the
+            refund could not be confirmed. The order was not cancelled; send
+            the same request with the same `Idempotency-Key` again later, and
+            it never refunds twice.
           content:
             application/json:
               schema:
