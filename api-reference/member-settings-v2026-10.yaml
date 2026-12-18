@@ -68,6 +68,27 @@ components:
       schema:
         type: string
         example: max-age=60, private
+  parameters:
+    NotificationKinds:
+      name: kinds[]
+      in: query
+      required: false
+      description: >-
+        The kinds of bell notification to read or mark. Repeat the parameter for each kind. Left out, a request is
+        for `site_update` alone, as it was before kinds existed. The total count covers every kind named; the
+        per-site counts (`by_site`) are always site updates. An unknown kind returns 422. `site_access_request` is a
+        request to see the member's own private site: its row is the site owner's, and opening a site never marks it read.
+        `site_shared` is a site shared with the member, a request of theirs that was approved, or an invitation to edit a
+        site: its row is the recipient's, and opening the site marks it read.
+      schema:
+        type: array
+        minItems: 1
+        items:
+          type: string
+          enum: [site_update, site_access_request, site_shared]
+      style: form
+      explode: true
+      example: [site_update, site_access_request, site_shared]
   schemas:
     ResponseMeta:
       type: object
@@ -505,6 +526,8 @@ components:
         - identity_session_reach
         - mist_sites_paged_list
         - mist_passport_notifications
+        - mist_site_apps
+        - mist_windows_site_apps
       properties:
         mist_reps:
           type: boolean
@@ -518,6 +541,12 @@ components:
         mist_passport_notifications:
           type: boolean
           description: Whether Mist lists notifications in the Passport rather than the title bar's bell (the LaunchDarkly flag `mist-passport-notifications`).
+        mist_site_apps:
+          type: boolean
+          description: Whether Mist lets anyone install a site as an app of its own (the LaunchDarkly flag `mist-site-apps`).
+        mist_windows_site_apps:
+          type: boolean
+          description: Whether Mist on Windows lets anyone install a site as an app of its own; on only together with `mist_site_apps` (the LaunchDarkly flag `mist-windows-site-apps`).
     FeaturesEnvelope:
       type: object
       description: The company's release flags for a rep's own clients.
@@ -674,7 +703,7 @@ components:
     SiteUpdateNotification:
       type: object
       description: >-
-        One row of the member's bell: a line posted on a member site. The text is stored with the
+        One row of the member's bell, of kind `site_update`: a line posted on a member site. The text is stored with the
         notification, so a row outlives the update it came from.
       additionalProperties: false
       required:
@@ -696,7 +725,7 @@ components:
           type: string
           enum:
             - site_update
-          description: What the row is. Only site updates are listed.
+          description: What the row is.
         text:
           type: string
           maxLength: 240
@@ -731,6 +760,190 @@ components:
           oneOf:
             - type: 'null'
             - "$ref": "#/components/schemas/SiteUpdateNotificationSite"
+    SiteAccessRequestNotificationRequester:
+      type: object
+      description: >-
+        The member who asked to see the site, as the owner is shown them: their name and avatar, and never their
+        email address.
+      additionalProperties: false
+      required:
+        - name
+        - avatar
+      properties:
+        name:
+          type: string
+          description: The requester's name, else their first and last name, else "Someone".
+        avatar:
+          type:
+            - string
+            - 'null'
+          description: The requester's avatar image. Null when they have none.
+    SiteAccessRequestNotificationRequest:
+      type: object
+      description: >-
+        The request, read when the bell is listed, so it shows where the request stands now. The requester's
+        message is never stored in the notification.
+      additionalProperties: false
+      required:
+        - id
+        - state
+        - message
+        - review_path
+        - requester
+      properties:
+        id:
+          type: string
+          format: uuid
+          description: Id of the request.
+        state:
+          type: string
+          enum:
+            - pending
+            - approved
+            - declined
+            - expired
+            - superseded
+          description: Where the request stands now. Only `pending` can still be decided.
+        message:
+          type:
+            - string
+            - 'null'
+          maxLength: 500
+          description: What the requester wrote, as it is now. Null when they wrote nothing.
+        review_path:
+          type: string
+          description: >-
+            The path of the owner's page for deciding the request, on the company's member host
+            (`/sites/_access-requests/{id}`).
+        requester:
+          description: Who asked. Null once they have left the company.
+          oneOf:
+            - type: 'null'
+            - "$ref": "#/components/schemas/SiteAccessRequestNotificationRequester"
+    SiteAccessRequestNotification:
+      type: object
+      description: >-
+        One row of the member's bell: someone asked to see a private site the member owns. Only the site's owner
+        has this row, and only for kinds that name `site_access_request`. Opening the site never marks it read;
+        approving or declining the request, or the request expiring, does.
+      additionalProperties: false
+      required:
+        - id
+        - kind
+        - text
+        - request
+        - created_at
+        - read_at
+        - site
+      properties:
+        id:
+          type: string
+          format: uuid
+          description: Public id of the notification. Send it to `POST /notifications/{id}/read`.
+        kind:
+          type: string
+          enum:
+            - site_access_request
+          description: What the row is.
+        text:
+          type: string
+          description: >-
+            The line the row shows, "{Requester} asked to see {Site}", built when the bell is listed. A member who
+            no longer owns the site gets "Someone asked to see one of your sites", which names nobody.
+        request:
+          description: The request. Null once it is deleted, or when the member no longer owns the site.
+          oneOf:
+            - type: 'null'
+            - "$ref": "#/components/schemas/SiteAccessRequestNotificationRequest"
+        created_at:
+          type: string
+          format: date-time
+          description: When the notification was created.
+        read_at:
+          type:
+            - string
+            - 'null'
+          format: date-time
+          description: When the member first read it. Null while unread; a second mark does not change it.
+        site:
+          description: >-
+            The site that was asked for. Null once the member can no longer open it; the row stays listed.
+          oneOf:
+            - type: 'null'
+            - "$ref": "#/components/schemas/SiteUpdateNotificationSite"
+    SiteSharedNotification:
+      type: object
+      description: >-
+        One row of the member's bell, of kind `site_shared`: a site was shared with the member (also through their
+        downline or a segment), the owner approved their request to see a site, or they were invited to edit a site.
+        Opening the site marks it read; the site's own unread count (`by_site`) does not include it.
+      additionalProperties: false
+      required:
+        - id
+        - kind
+        - reason
+        - text
+        - created_at
+        - read_at
+        - site
+      properties:
+        id:
+          type: string
+          format: uuid
+          description: Public id of the notification. Send it to `POST /notifications/{id}/read`.
+        kind:
+          type: string
+          enum:
+            - site_shared
+          description: What the row is.
+        reason:
+          type: string
+          enum:
+            - shared
+            - access_approved
+            - invited_to_edit
+          description: >-
+            Why the member has the row: the site was shared with them, their request to see it was approved, or they
+            were invited to edit it and accept from the email they were sent.
+        text:
+          type: string
+          description: >-
+            The line the row shows, built when the bell is listed: "{Sharer} shared {Site} with you", "{Owner}
+            approved your request to see {Site}" or "{Sharer} invited you to edit {Site}: check your email to accept".
+            A member who can no longer be told who shared the site, because they can no longer open it or the
+            invitation is no longer open, gets a line that names nobody and no site, such as "A site was shared with
+            you".
+        created_at:
+          type: string
+          format: date-time
+          description: When the notification was created.
+        read_at:
+          type:
+            - string
+            - 'null'
+          format: date-time
+          description: When the member first read it. Null while unread; a second mark does not change it.
+        site:
+          description: >-
+            The site, when the member can open it now. Null while they cannot, such as before they accept an
+            invitation to edit it; the row stays listed.
+          oneOf:
+            - type: 'null'
+            - "$ref": "#/components/schemas/SiteUpdateNotificationSite"
+    BellNotification:
+      description: >-
+        One row of the member's bell, of the kind its `kind` names. A request that names no kinds lists site
+        updates alone.
+      oneOf:
+        - "$ref": "#/components/schemas/SiteUpdateNotification"
+        - "$ref": "#/components/schemas/SiteAccessRequestNotification"
+        - "$ref": "#/components/schemas/SiteSharedNotification"
+      discriminator:
+        propertyName: kind
+        mapping:
+          site_update: "#/components/schemas/SiteUpdateNotification"
+          site_access_request: "#/components/schemas/SiteAccessRequestNotification"
+          site_shared: "#/components/schemas/SiteSharedNotification"
     SiteUpdateNotificationsEnvelope:
       type: object
       description: A page of the member's bell, newest first.
@@ -744,7 +957,7 @@ components:
         data:
           type: array
           items:
-            "$ref": "#/components/schemas/SiteUpdateNotification"
+            "$ref": "#/components/schemas/BellNotification"
         meta:
           allOf:
             - "$ref": "#/components/schemas/ResponseMeta"
@@ -806,7 +1019,7 @@ components:
           minimum: 0
           description: How many of the bell's rows are unread after the mark.
         notification:
-          "$ref": "#/components/schemas/SiteUpdateNotification"
+          "$ref": "#/components/schemas/BellNotification"
     SiteUpdateNotificationMarkedEnvelope:
       type: object
       description: The answer to marking one row read.
@@ -1211,6 +1424,8 @@ paths:
                   identity_session_reach: false
                   mist_sites_paged_list: true
                   mist_passport_notifications: false
+                  mist_site_apps: true
+                  mist_windows_site_apps: false
                 meta:
                   request_uuid: '0192f4c8-5b6c-7d74-a3e8-0f1a2b3c4d5f'
                   timestamp: '2026-11-10T15:08:21Z'
@@ -1243,9 +1458,10 @@ paths:
         - notifications
       summary: List the member's site updates
       description: >-
-        The member's bell: the site updates posted on sites in their company, newest first, keyset-paginated. A row
+        The member's bell: the site updates posted on sites in their company, newest first, keyset-paginated. Name
+        more kinds with `kinds[]` to list them too, such as the requests to see the member's own private sites. A row
         stays listed after the member loses access to its site; its `site` is then null. Listing marks nothing
-        read. `meta.unread_count` counts every unread row, not only this page. The ETag covers the page and the
+        read. `meta.unread_count` counts every unread row, not only this page. The ETag covers the page, the kinds and the
         unread count; the list is not cached (`max-age=0`). Answers 404 while member sites are not enabled for the
         company. Bearer only: a request on the cookie mount is refused with 403.
       x-fluid-audience: member
@@ -1271,6 +1487,7 @@ paths:
             minimum: 1
             maximum: 100
             default: 25
+        - "$ref": "#/components/parameters/NotificationKinds"
       responses:
         '200':
           description: One page of the bell.
@@ -1307,6 +1524,33 @@ paths:
                   created_at: '2026-11-09T18:00:00.000000Z'
                   read_at: '2026-11-09T19:30:00.000000Z'
                   site:
+                - id: '0192f6cf-4c3d-7e2f-9a1b-0c9d8e7f6a5b'
+                  kind: site_access_request
+                  text: Casey Rivera asked to see Riley's Shop
+                  request:
+                    id: '0192f6ce-7d6e-7f5a-8b4c-3d2e1f0a9b8c'
+                    state: pending
+                    message: May I see this?
+                    review_path: /sites/_access-requests/0192f6ce-7d6e-7f5a-8b4c-3d2e1f0a9b8c
+                    requester:
+                      name: Casey Rivera
+                      avatar: https://cdn.example.com/avatars/casey-rivera.png
+                  created_at: '2026-11-08T12:00:00.000000Z'
+                  read_at:
+                  site:
+                    id: '0192f6d1-1a2b-7c3d-8e4f-5a6b7c8d9e0f'
+                    handle: riley-shop
+                    name: Riley's Shop
+                - id: '0192f6cd-3b2c-7d1e-9f0a-9b8c7d6e5f4a'
+                  kind: site_shared
+                  reason: shared
+                  text: Riley Reed shared Riley's Shop with you
+                  created_at: '2026-11-07T12:00:00.000000Z'
+                  read_at:
+                  site:
+                    id: '0192f6d1-1a2b-7c3d-8e4f-5a6b7c8d9e0f'
+                    handle: riley-shop
+                    name: Riley's Shop
                 meta:
                   request_uuid: '0192f4c8-5b6c-7d74-a3e8-0f1a2b3c4d5e'
                   timestamp: '2026-11-10T15:10:00Z'
@@ -1348,7 +1592,7 @@ paths:
               schema:
                 "$ref": "#/components/schemas/ErrorEnvelope"
         '422':
-          description: A query parameter is invalid or unknown, such as a `page[limit]` outside 1 to 100.
+          description: A query parameter is invalid or unknown, such as a `page[limit]` outside 1 to 100 or an unknown `kinds[]`.
           content:
             application/json:
               schema:
@@ -1371,6 +1615,7 @@ paths:
           description: A previously returned ETag. Authentication runs before a 304 is considered.
           schema:
             type: string
+        - "$ref": "#/components/parameters/NotificationKinds"
       responses:
         '200':
           description: The unread count.
@@ -1420,6 +1665,12 @@ paths:
             application/json:
               schema:
                 "$ref": "#/components/schemas/ErrorEnvelope"
+        '422':
+          description: A `kinds[]` value is unknown.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorEnvelope"
   "/api/member/v2026-10/notifications/read-all":
     post:
       operationId: member_notifications_read_all
@@ -1427,11 +1678,14 @@ paths:
         - notifications
       summary: Mark every site update read
       description: >-
-        Marks every unread row of the bell read and answers the unread count. Rows already read keep their first
-        read time. The member's other notifications are not touched. Needs no body. Answers 404 while member sites
+        Marks every unread row of the bell read, of the kinds named (site updates when none is), and answers the unread
+        count. Rows already read keep their first read time. The member's other notifications, and bell kinds not named,
+        are not touched. Needs no body. Answers 404 while member sites
         are not enabled for the company. Bearer with write access only: a request on the cookie mount is refused
         with 403.
       x-fluid-audience: member
+      parameters:
+        - "$ref": "#/components/parameters/NotificationKinds"
       responses:
         '200':
           description: Every row is read.
@@ -1467,6 +1721,12 @@ paths:
             application/json:
               schema:
                 "$ref": "#/components/schemas/ErrorEnvelope"
+        '422':
+          description: A `kinds[]` value is unknown.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorEnvelope"
   "/api/member/v2026-10/notifications/sites/{site_id}/read":
     parameters:
       - name: site_id
@@ -1482,12 +1742,16 @@ paths:
         - notifications
       summary: Mark a site's updates read
       description: >-
-        Marks every unread row on one site read, as opening the site does, and answers the unread count. Rows
+        Marks every unread row on one site read, as opening the site does, and answers the unread count. Of the kinds
+        named (site updates when none is), it marks the rows of those kinds that belong to the site: site updates
+        posted on it, and the `site_shared` rows for the site. A `site_access_request` row is never marked this way, because the site's owner has to decide it. Rows
         already read keep their first read time. A site the member cannot open, a site that does not exist, a site of
         another company and an id that is not a site id are the same 404, so the request cannot be used to discover
         sites. Needs no body. Answers 404 while member sites are not enabled for the company. Bearer with write
         access only: a request on the cookie mount is refused with 403.
       x-fluid-audience: member
+      parameters:
+        - "$ref": "#/components/parameters/NotificationKinds"
       responses:
         '200':
           description: The site's rows are read.
@@ -1524,6 +1788,12 @@ paths:
             application/json:
               schema:
                 "$ref": "#/components/schemas/ErrorEnvelope"
+        '422':
+          description: A `kinds[]` value is unknown.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorEnvelope"
   "/api/member/v2026-10/notifications/{id}/read":
     parameters:
       - name: id
@@ -1541,10 +1811,14 @@ paths:
       description: >-
         Marks one row read, as View or Got it does, and answers the row and the unread count. A row already read
         keeps its first read time, so a repeat answers 200 with the same `read_at`. A row of another member, a
-        cleared row, a notification that is not a site update and an unknown id are the same 404. Needs no body.
+        cleared row, a notification that is not one of the bell's and an unknown id are the same 404. It marks a row of any
+        bell kind, whatever `kinds[]` a list used; the `unread_count` it answers counts the kinds named in `kinds[]`
+        (site updates when none is). Needs no body.
         Answers 404 while member sites are not enabled for the company. Bearer with write access only: a request on
         the cookie mount is refused with 403.
       x-fluid-audience: member
+      parameters:
+        - "$ref": "#/components/parameters/NotificationKinds"
       responses:
         '200':
           description: The row is read.
@@ -1552,26 +1826,76 @@ paths:
             application/json:
               schema:
                 "$ref": "#/components/schemas/SiteUpdateNotificationMarkedEnvelope"
-              example:
-                status: 200
-                data:
-                  unread_count: 2
-                  notification:
-                    id: '0192f6d1-2b3c-7d4e-8f50-6a7b8c9d0e1f'
-                    kind: site_update
-                    text: 'Spring collection is live: new bundles on the home page.'
-                    by: Pat Owner
-                    by_avatar_url: https://cdn.example.com/avatars/pat-owner.png
-                    push: true
-                    created_at: '2026-11-10T15:08:21.000000Z'
-                    read_at: '2026-11-10T15:09:02.000000Z'
-                    site:
-                      id: '0192f6d1-1a2b-7c3d-8e4f-5a6b7c8d9e0f'
-                      handle: primex-launch
-                      name: Primex Launch
-                meta:
-                  request_uuid: '0192f4c8-5b6c-7d74-a3e8-0f1a2b3c4d5e'
-                  timestamp: '2026-11-10T15:10:00Z'
+              examples:
+                site_update:
+                  summary: A site update
+                  value:
+                    status: 200
+                    data:
+                      unread_count: 2
+                      notification:
+                        id: '0192f6d1-2b3c-7d4e-8f50-6a7b8c9d0e1f'
+                        kind: site_update
+                        text: 'Spring collection is live: new bundles on the home page.'
+                        by: Pat Owner
+                        by_avatar_url: https://cdn.example.com/avatars/pat-owner.png
+                        push: true
+                        created_at: '2026-11-10T15:08:21.000000Z'
+                        read_at: '2026-11-10T15:09:02.000000Z'
+                        site:
+                          id: '0192f6d1-1a2b-7c3d-8e4f-5a6b7c8d9e0f'
+                          handle: primex-launch
+                          name: Primex Launch
+                    meta:
+                      request_uuid: '0192f4c8-5b6c-7d74-a3e8-0f1a2b3c4d5e'
+                      timestamp: '2026-11-10T15:10:00Z'
+                site_access_request:
+                  summary: A request to see the member's private site
+                  value:
+                    status: 200
+                    data:
+                      unread_count: 1
+                      notification:
+                        id: '0192f6cf-4c3d-7e2f-9a1b-0c9d8e7f6a5b'
+                        kind: site_access_request
+                        text: Casey Rivera asked to see Riley's Shop
+                        request:
+                          id: '0192f6ce-7d6e-7f5a-8b4c-3d2e1f0a9b8c'
+                          state: approved
+                          message: May I see this?
+                          review_path: /sites/_access-requests/0192f6ce-7d6e-7f5a-8b4c-3d2e1f0a9b8c
+                          requester:
+                            name: Casey Rivera
+                            avatar: https://cdn.example.com/avatars/casey-rivera.png
+                        created_at: '2026-11-08T12:00:00.000000Z'
+                        read_at: '2026-11-10T15:09:02.000000Z'
+                        site:
+                          id: '0192f6d1-1a2b-7c3d-8e4f-5a6b7c8d9e0f'
+                          handle: riley-shop
+                          name: Riley's Shop
+                    meta:
+                      request_uuid: '0192f4c8-5b6c-7d74-a3e8-0f1a2b3c4d5e'
+                      timestamp: '2026-11-10T15:10:00Z'
+                site_shared:
+                  summary: A site shared with the member
+                  value:
+                    status: 200
+                    data:
+                      unread_count: 1
+                      notification:
+                        id: '0192f6cd-3b2c-7d1e-9f0a-9b8c7d6e5f4a'
+                        kind: site_shared
+                        reason: access_approved
+                        text: Riley Reed approved your request to see Riley's Shop
+                        created_at: '2026-11-07T12:00:00.000000Z'
+                        read_at: '2026-11-10T15:09:02.000000Z'
+                        site:
+                          id: '0192f6d1-1a2b-7c3d-8e4f-5a6b7c8d9e0f'
+                          handle: riley-shop
+                          name: Riley's Shop
+                    meta:
+                      request_uuid: '0192f4c8-5b6c-7d74-a3e8-0f1a2b3c4d5e'
+                      timestamp: '2026-11-10T15:10:00Z'
         '401':
           description: Missing credential, or a credential that is not a usable member credential.
           content:
@@ -1589,6 +1913,12 @@ paths:
                 "$ref": "#/components/schemas/ErrorEnvelope"
         '404':
           description: The bell has no row with this id for the member, or member sites are not enabled for the member's company.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorEnvelope"
+        '422':
+          description: A `kinds[]` value is unknown.
           content:
             application/json:
               schema:
