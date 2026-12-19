@@ -17,6 +17,10 @@ records on the relevant Linear issue and record durable decisions in
 Before changing the spec sync configuration or investigating a sync failure,
 read `eval/guide-truth.md` → **CI wiring** and **Resolving a conflict**.
 
+## Pull requests
+
+Name the Linear ticket in every PR body, on its own line: `Part of ENG-___` by default, `Fixes ENG-___` only when merging the PR finishes the ticket. The prefix is the team's key (ENG, PO, CURRENT, …). Put it in the body, not a comment: Linear ignores magic words in comments. If you don't know the ticket, ask before you open the PR. Leave it out only for dependency bumps and release chores.
+
 ## About this project
 
 - This is a documentation site built on [Mintlify](https://mintlify.com)
