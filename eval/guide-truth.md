@@ -3237,3 +3237,23 @@ From the daily review of fluid PRs merged on 2026-12-11:
 - **`apply_to_volume` on `update_cart_discount` answers** (fluid#41152) is semantic
   (`cart-events-060`, `-061`), checked against the callback definition YAML. No synced spec
   models callback payloads.
+
+## Payment Routing retired, ticket people and channel readiness (2026-12-19)
+
+From the daily review of fluid PRs merged on 2026-12-18:
+
+- **Payment Routing is part of Payment Processing.** fluid#39927 redirects the admin's
+  `/settings/payment-routing` to `/settings/payment-processing` and drops Payment Routing
+  from the Settings sidebar. `/settings/gateways` also redirects there, except for a role
+  with Gateways access and no Fluid Orchestration access, which keeps the Payment Gateways
+  screen and its sidebar entry. `help/admin/settings/payment-routing.mdx` was folded into
+  `help/admin/settings/payment-processing.mdx`, which keeps the `#test-mode`, `#add-a-rule`
+  and `#conditions` anchors, and its URL redirects there (`permanent: false`). The pinned
+  Gateways page stays: Payment Processing's help link points at it.
+- **Ticket people** (`cowork-tasks-067` to `-070`): fluid#42868 adds the multiplayer
+  people routes. Silence on add and the creator/owner removal rule are semantic, from the
+  spec description and the PR.
+- **Channel readiness** (`messaging-107`, `-108`): fluid#42718 adds
+  `GET /api/company/v2026-10/messages/channels`. WhatsApp stays documented as refused.
+- **Registry hygiene.** The second `sf-sites-080` (the member-site indexing sentence) was a
+  duplicate id and is now `sf-sites-084`.
