@@ -280,6 +280,46 @@ components:
               enum:
               - ach_points
               - ach_unavailable
+    CollectorChangedResponse:
+      description: |
+        A new typed card was sent for a provider that no longer takes new cards
+        at checkout (`meta.code` = `collector_changed`): the vault mode changed
+        after the card form was offered. The card was not saved or sent to a vault.
+        Fetch the tokenize response again and ask the shopper to enter the card
+        again. The English `error_message` is for logs and for clients that do
+        not know the code.
+      type: object
+      additionalProperties: false
+      required:
+      - error_message
+      - errors
+      - meta
+      properties:
+        error_message:
+          type: string
+        errors:
+          type: array
+          items:
+            type: string
+        meta:
+          type: object
+          additionalProperties: false
+          required:
+          - request_id
+          - timestamp
+          - code
+          properties:
+            request_id:
+              type:
+              - string
+              - 'null'
+            timestamp:
+              type: string
+              format: date-time
+            code:
+              type: string
+              enum:
+              - collector_changed
     PayerDetailsSyncFailedResponse:
       description: |
         The payer details PayPal holds for the approved order could not be
@@ -822,24 +862,50 @@ components:
             the client must then run the `verify` step before the card can be
             authorized.'
         card_entry:
-          type: object
           description: |
-            Present only while the US card-entry fallback is on for the company
-            (an emergency path used when the vault above cannot take card entry).
-            Initialize VGS Collect with these values instead of the ones above, and
-            send `vault_id` back as `payment_method[vault_id]` when saving the card.
-          required:
-          - vault_id
-          - environment
-          - route_id
-          properties:
-            vault_id:
-              type: string
-            environment:
-              type: string
-            route_id:
-              type: string
-          additionalProperties: false
+            Present only when card entry is not the vault above: while the vault
+            mode sends new cards to Basis Theory, or while the US card-entry
+            fallback is on for the company (an emergency path used when the vault
+            above cannot take card entry). `provider` names who takes the card.
+            For `vgs`, initialize VGS Collect with these values instead of the ones
+            above, and send `vault_id` back as `payment_method[vault_id]` when saving
+            the card. For `basis_theory`, tokenize the card with the public key and
+            tenant id, and send `token_provider: basis_theory` when saving it. Both
+            values are public by design.
+          oneOf:
+          - type: object
+            required:
+            - provider
+            - vault_id
+            - environment
+            - route_id
+            properties:
+              provider:
+                type: string
+                enum:
+                - vgs
+              vault_id:
+                type: string
+              environment:
+                type: string
+              route_id:
+                type: string
+            additionalProperties: false
+          - type: object
+            required:
+            - provider
+            - public_key
+            - tenant_id
+            properties:
+              provider:
+                type: string
+                enum:
+                - basis_theory
+              public_key:
+                type: string
+              tenant_id:
+                type: string
+            additionalProperties: false
     TokenizeResponse:
       description: Success body for VGS vault provisioning.
       type: object
@@ -1201,11 +1267,20 @@ paths:
                     fields for credit_card; order_id/token for paypal;
                     authorization_token/session_id for klarna). For
                     credit_card, `token_provider` defaults to `vgs` and is
-                    matched case-insensitively; any other value is a 422.
+                    matched case-insensitively; a value that is neither `vgs` nor
+                    `basis_theory` is a 422 `Unsupported token_provider`.
                     A card entered through the tokenize response's `card_entry`
                     also sends `vault_id` (that vault's id); the server swaps its
                     aliases for ones in the main vault, and refuses the request
-                    with a 422 when the id is not the fallback vault's.
+                    with a 422 when the id is not the fallback vault's. A new card
+                    whose `token_provider` is `vgs` or `basis_theory` but is not the
+                    provider `card_entry` named (`vgs` when it names none) is refused
+                    with a 422 (`meta.code` = `collector_changed`) before the card is
+                    saved or sent to a vault. Fetch the tokenize response again,
+                    enter the card again, and do not resend the same request. A
+                    `basis_theory` card while `basis_theory` takes new cards is a
+                    422 `Unsupported token_provider`, because saving one is not
+                    built yet.
                 billing_address:
                   type: object
                   additionalProperties: false
@@ -1364,7 +1439,10 @@ paths:
             (`meta.code` = `strict_tier_line_refused`), or an enrollment cart whose line
             prices are stale (`meta.code` = `enrollment_pricing_stale`), or a destination country in none of the company's markets (`meta.code` = `destination_market_unavailable`); nothing was held. A bank account
             (`ach`) the cart cannot pay by is refused with
-            `meta.code` = `ach_points` or `ach_unavailable`.
+            `meta.code` = `ach_points` or `ach_unavailable`. A new typed card from
+            a provider that no longer takes cards is refused with
+            `meta.code` = `collector_changed`, before the card is written or sent
+            to a vault.
           content:
             application/json:
               schema:
@@ -1375,6 +1453,7 @@ paths:
                 - "$ref": "#/components/schemas/EnrollmentPricingStaleResponse"
                 - "$ref": "#/components/schemas/DestinationMarketUnavailableResponse"
                 - "$ref": "#/components/schemas/AchRefusedResponse"
+                - "$ref": "#/components/schemas/CollectorChangedResponse"
       security: []
   "/api/payments/v2026-04/carts/{cart_token}/tokenize":
     post:
