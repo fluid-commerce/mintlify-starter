@@ -3238,6 +3238,22 @@ From the daily review of fluid PRs merged on 2026-12-11:
   (`cart-events-060`, `-061`), checked against the callback definition YAML. No synced spec
   models callback payloads.
 
+## Company tokens publish company sites (2026-12-13)
+
+From the daily review of fluid PRs merged on 2026-12-12:
+
+- **A company credential may publish a company site.** fluid#40300 removed the refusal. A
+  company API, partner or droplet installation token whose role holds the permission can now
+  set `status: published` on `/api/v202604/company/sites` (create and update) and call the
+  v2026-10 company member-site publish. That publishes the site's templates and settings, as a
+  signed-in admin's change does. The served pages still come from the published bundle. A
+  member's site is still refused, and a taken-down site still can't be published. Claims
+  `sf-sites-082` and `-083` were reworded; the "Durable decisions" under **Company sites on the
+  storefront** above are unchanged. Take-down, lock, copy and restore stay a signed-in admin's.
+- **Duplicate claim id fixed.** Two claims carried `sf-sites-080`. The one on the indexing
+  sentence (`storefront/sites.mdx`, "A member's own site follows its owner's choice …") is now
+  `sf-sites-084`.
+
 ## Payment Routing retired, ticket people and channel readiness (2026-12-19)
 
 From the daily review of fluid PRs merged on 2026-12-18:
@@ -3255,5 +3271,3 @@ From the daily review of fluid PRs merged on 2026-12-18:
   spec description and the PR.
 - **Channel readiness** (`messaging-107`, `-108`): fluid#42718 adds
   `GET /api/company/v2026-10/messages/channels`. WhatsApp stays documented as refused.
-- **Registry hygiene.** The second `sf-sites-080` (the member-site indexing sentence) was a
-  duplicate id and is now `sf-sites-084`.
