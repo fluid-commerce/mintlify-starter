@@ -207,7 +207,9 @@ components:
         Success. A `bundle`-scoped `auto_apply_points` write also carries
         `resolved_subscription_tokens` and `changed_subscription_tokens`
         alongside the subscription: every token the write covered, and the
-        subset it actually changed.
+        subset it actually changed. Without the `bundle` scope, a new
+        `payment_method_id` on a past due subscription also moves the bundle
+        siblings that declined on the replaced card.
       content:
         application/json:
           schema:
@@ -2094,6 +2096,51 @@ components:
                 - string
                 - 'null'
               format: date-time
+            refunded_payment_id:
+              type: integer
+              description: ID of the order payment this refund was paid from. Present only when an admin edit charged the order again, so the order has more than one charge.
+            split:
+              type: object
+              description: Present only when this refund is one of several that paid one request, one per charge of an order an admin edit charged again. The last refund listed carries the request's items and volume.
+              required:
+                - id
+                - amount
+                - completed
+                - refunds
+              properties:
+                id:
+                  type: integer
+                  description: ID of the request's first refund. It names the request and does not change when the request is sent again.
+                amount:
+                  type: number
+                  description: The whole amount of the request.
+                completed:
+                  type: boolean
+                  description: Whether all of the amount is paid. False while a charge's refund was declined or has no answer yet.
+                refunds:
+                  type: array
+                  description: The request's refunds recorded so far, oldest first.
+                  items:
+                    type: object
+                    required:
+                      - id
+                      - amount
+                    properties:
+                      id:
+                        type: integer
+                      amount:
+                        type: number
+                      refunded_payment_id:
+                        type:
+                          - integer
+                          - 'null'
+                        description: ID of the charge this refund was paid from.
+            paid_outside_fluid:
+              type: boolean
+              description: True when staff recorded the refund as paid outside Fluid. Absent otherwise.
+            external_reference:
+              type: string
+              description: Reference staff gave for the outside payment. Present only with `paid_outside_fluid` and a reference.
             order_item_refunds:
               type: array
               description: How the refund is attributed to individual order items.
@@ -10487,14 +10534,40 @@ components:
             - number
             - 'null'
           description: Id of Resource to associate with the customer note.
+        attachment_ids:
+          type: array
+          maxItems: 20
+          uniqueItems: true
+          description: IDs of private files you uploaded with `POST /api/company/v2026-10/customer-note-attachments`, to put on the note. A note can hold 20 files. Sending this or `post_key` needs a staff member's own session.
+          items:
+            type: string
+            format: uuid
+        post_key:
+          type:
+            - string
+            - 'null'
+          format: uuid
+          description: A UUID you make for this post. Posting again with the same key returns the note the first post made, with a 200, instead of making another. Keys are kept per company and per staff member.
     UpdateCustomerNoteRequestBodyApplicationJsonSchema:
       type: object
-      required:
-        - note
+      description: The new text, files to add, or both.
+      anyOf:
+        - required:
+            - note
+        - required:
+            - attachment_ids
       properties:
         note:
           type: string
-          description: Replacement body for the customer note.
+          description: Replacement body for the customer note. A note needs text or at least one file.
+        attachment_ids:
+          type: array
+          maxItems: 20
+          uniqueItems: true
+          description: IDs of private files you uploaded with `POST /api/company/v2026-10/customer-note-attachments`, to put on the note. A note can hold 20 files. Sending this or `post_key` needs a staff member's own session.
+          items:
+            type: string
+            format: uuid
     DeleteCustomerNoteResponse200ApplicationJsonSchema:
       type:
         - object
@@ -12810,6 +12883,36 @@ components:
             - boolean
             - 'null'
           description: When true and the order was paid partly or fully in points, return redeemed points to the customer. For a company whose refunds return points in proportion to the money refunded, an item refund returns the refunded lines' share of the spend, counted with the earlier refunds that asked for points back; otherwise every redeemed point not yet returned comes back.
+        split:
+          type: array
+          description: Optional. How much to refund from each card charge, for an order an admin edit charged again. Each part names one of the order's card charges by its payment `id`, at most once, and is more than 0 and no more than what is left to refund on that charge; the parts add up to the refund's amount. Otherwise the request answers 422 and nothing is sent. Parts that return part of a charge are sent before those that return all of one. Without it, the newest charges are used first. More than one part needs an `Idempotency-Key`; send the same request again to finish a split that stopped part way.
+          items:
+            type: object
+            required:
+              - payment_id
+              - amount
+            properties:
+              payment_id:
+                type: integer
+                description: ID of the order's card charge to refund from.
+              amount:
+                type: number
+                format: float
+                exclusiveMinimum: 0
+                description: Amount to refund from that charge.
+        expected_refundable:
+          type: object
+          description: 'Optional. The order''s `refundable_amount` as the caller last read it, in the currency''s minor unit. When it is sent, it is compared with what the order can refund now, while no other refund of the order can run. Every refund that returns money, recorded or still waiting on its provider, lowers that amount, so a page that repeats such a refund after an earlier one landed is refused: the request answers 409 with `errors.code` `refundable_changed` and the current value in `errors.refundable`, and nothing is refunded. An order with a refund still waiting on its provider never matches. A refund of CV or QV only returns no money, so it does not change the value and its repeat is not caught. Without it, the refund runs as before.'
+          additionalProperties: false
+          required:
+            - amount_cents
+            - currency_code
+          properties:
+            amount_cents:
+              type: integer
+              minimum: 0
+            currency_code:
+              type: string
     GlobalSearchRequestBodyApplicationJsonSchema:
       type:
         - object
@@ -13435,6 +13538,7 @@ components:
             - billing_date_not_arrived
             - billing_cycle_limit
             - recurring_payment_stopped
+            - bundle_unresolved
         error:
           type: string
           description: The same reason, phrased for an operator to read.
@@ -17401,6 +17505,59 @@ components:
           description: Points credited from this order as a four-decimal string
         free_shipping:
           type: boolean
+        discount_lines:
+          type: array
+          description: |
+            One line per discount code and external discount source, with what each
+            took off. The amounts add up to the discount total. A free-shipping code
+            has no line here (its waiver is on the shipping line), and an amount no
+            code or source accounts for is one line of kind `unattributed`. An order
+            carries the breakdown stored at checkout, and none when it was placed
+            before the breakdown existed.
+          items:
+            type: object
+            additionalProperties: false
+            required:
+              - code
+              - description
+              - kind
+              - amount
+              - amount_in_currency
+            properties:
+              code:
+                type:
+                  - string
+                  - 'null'
+                description: The discount code, or null for an external source or the unattributed remainder.
+              description:
+                type:
+                  - string
+                  - 'null'
+                description: The external source's description, or null for a code.
+              kind:
+                type: string
+                enum:
+                  - code
+                  - external
+                  - unattributed
+                description: Where the line's amount comes from.
+              amount:
+                type: number
+                description: What the line takes off, a positive amount in the currency's minor-unit precision.
+              amount_in_currency:
+                type: string
+                description: The amount formatted in the currency, e.g. "$28.00".
+          example:
+            - code: STARTER
+              description: null
+              kind: code
+              amount: 50
+              amount_in_currency: $50.00
+            - code: null
+              description: GIVE10 promo
+              kind: external
+              amount: 28
+              amount_in_currency: $28.00
         discount_codes:
           type: array
           items:
@@ -22441,7 +22598,9 @@ components:
                   email_marketing:
                     type: boolean
                   external_id:
-                    type: 'null'
+                    type:
+                      - string
+                      - 'null'
                   first_name:
                     type: string
                   full_name:
@@ -23798,7 +23957,9 @@ components:
                 email_marketing:
                   type: boolean
                 external_id:
-                  type: 'null'
+                  type:
+                    - string
+                    - 'null'
                 first_name:
                   type: string
                 full_name:
@@ -24317,6 +24478,16 @@ components:
         next_bill_date:
           description: The date every member bills next, in the members' shared timezone.
           type: string
+          format: date
+        last_bill_date:
+          description: |
+            The day of the latest order any member placed, in that member's
+            timezone. `null` when no member has billed. A date change to a day
+            before `next_bill_date` places and charges another order, so a
+            client shows this day when it asks the shopper to confirm one.
+          type:
+            - string
+            - 'null'
           format: date
         billing_interval:
           description: The plan interval every member shares.
@@ -25504,6 +25675,86 @@ components:
         customer_id:
           type: integer
           description: The customer, on the customer-level route.
+    SubscriptionBundlePicksResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - bundle_picks
+        - meta
+      properties:
+        bundle_picks:
+          type: array
+          description: The subscription's picks in its customizable bundle groups, in stored order. Empty when the subscription is not an open bundle subscription.
+          items:
+            $ref: '#/components/schemas/SubscriptionBundlePick'
+        meta:
+          $ref: '#/components/schemas/Meta'
+    SubscriptionBundlePick:
+      type: object
+      additionalProperties: false
+      required:
+        - product_bundle_group_id
+        - group_title
+        - variant_id
+        - swappable_variants
+        - refusal
+      properties:
+        product_bundle_group_id:
+          type: integer
+        group_title:
+          type:
+            - string
+            - 'null'
+        variant_id:
+          type: integer
+          description: The variant picked now.
+        swappable_variants:
+          type: array
+          description: The other variants of the group that price the bundle the same for this subscription and match the pick in weight, tax category, taxable and physical/digital. The pick can swap only to one of these.
+          items:
+            type: object
+            additionalProperties: false
+            required:
+              - variant_id
+              - product_title
+              - variant_title
+            properties:
+              variant_id:
+                type: integer
+              product_title:
+                type:
+                  - string
+                  - 'null'
+              variant_title:
+                type:
+                  - string
+                  - 'null'
+        refusal:
+          type:
+            - string
+            - 'null'
+          enum:
+            - child_subscription
+            - invalid_pick
+            - null
+          description: Why the pick cannot swap at all, or null. child_subscription is a pick that renews as its own subscription.
+    SubscriptionBundlePickSwapRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - product_bundle_group_id
+        - from_variant_id
+        - to_variant_id
+      properties:
+        product_bundle_group_id:
+          type: integer
+          description: The bundle group of the pick.
+        from_variant_id:
+          type: integer
+          description: The variant the pick holds now, as the admin read it. A pick that changed since is refused (pick_changed).
+        to_variant_id:
+          type: integer
+          description: The variant to pick instead. It must be one of the pick's swappable_variants.
     SubscriptionMilestoneItemsResponse:
       type: object
       additionalProperties: false
@@ -26721,7 +26972,7 @@ components:
           type: boolean
         feature_flags:
           type: object
-          description: The company's feature flags, keyed by flag name. `COWORK` is `true` and listed when its LaunchDarkly flag is on for the company, even with no stored value.
+          description: The company's feature flags, keyed by flag name. `COWORK` is read from its LaunchDarkly flag alone. It is `true` when it is on, `false` when it is off and a value is stored, and left out when it is off and nothing is stored.
           additionalProperties: true
         fluid_commission:
           type: string
@@ -29403,6 +29654,44 @@ components:
             - string
             - number
           description: Id of Resource specified in the `resource_type` field
+        attachments:
+          type: array
+          description: The note's private files, oldest first, each with a link that works for ten minutes. Listed on the customer notes endpoints only; elsewhere this is absent. See `GET /api/company/v2026-10/customer-note-attachments/{id}/link` for a fresh link.
+          items:
+            type: object
+            required:
+              - id
+              - filename
+              - content_type
+              - byte_size
+              - image
+              - url
+              - expires_at
+              - created_at
+            properties:
+              id:
+                type: string
+                format: uuid
+              filename:
+                type: string
+              content_type:
+                type: string
+              byte_size:
+                type: integer
+              image:
+                type: boolean
+              url:
+                type:
+                  - string
+                  - 'null'
+              expires_at:
+                type:
+                  - string
+                  - 'null'
+                format: date-time
+              created_at:
+                type: string
+                format: date-time
         created_at:
           type:
             - string
@@ -42083,6 +42372,12 @@ paths:
         - bearer_auth: []
       operationId: commerce_v0_create_customer_note
       responses:
+        '200':
+          description: A repeat of an earlier post with the same `post_key`. The note the first post made is returned and nothing new is saved.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CreateCustomerNoteResponse201ApplicationJsonSchema'
         '201':
           description: Created
           content:
@@ -42107,6 +42402,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/StandardUnauthorizedResponse'
+        '422':
+          $ref: '#/components/responses/UpdateCustomerNoteUnprocessable'
       requestBody:
         content:
           application/json:
@@ -42115,7 +42412,7 @@ paths:
             example:
               customer_id: 88104
               note: Prefers delivery before 10am; call the front desk on arrival.
-      description: Adds a note to a customer, optionally attached to a resource such as an order. The note is credited to the authenticated member unless `user_company_id` names another member of the company. Returns 422 with field errors if validation fails. Requires a company admin token with the `members.manage` (or `customers.update`) permission.
+      description: Adds a note to a customer, optionally attached to a resource such as an order. The note is credited to the authenticated member unless `user_company_id` names another member of the company. A note needs text or at least one file in `attachment_ids`. Send a `post_key` to make posting safe to repeat. Returns 422 with field errors if validation fails. Requires a company admin token with the `members.manage` (or `customers.update`) permission.
   /api/customer_notes/{id}:
     parameters:
       - name: id
@@ -42714,6 +43011,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/StandardUnauthorizedResponse'
+        '422':
+          description: No customer is deleted and no subscription is canceled. Returned when customer_ids is empty, when an id does not belong to the company or is already deleted, or when a customer's member record conflicts with another member or customer.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StandardErrorResponse'
       requestBody:
         content:
           application/json:
@@ -43981,6 +44284,18 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/StandardUnauthorizedResponse'
+        '404':
+          description: The company has no customer with this id, the customer was deleted, or the customer has no active member record. Nothing is written.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StandardErrorResponse'
+        '409':
+          description: The customer or its member record was busy with another change, or changed twice while the request was being applied. Nothing is written, so send the same request again.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StandardErrorResponse'
       requestBody:
         content:
           application/json:
@@ -51693,7 +52008,7 @@ paths:
             type: string
       responses:
         '201':
-          description: Refund created. `order` is the refunded order.
+          description: Refund created. `order` is the refunded order. `refund.amount` is the whole amount paid for this request, also when it was paid from more than one of the order's charges.
           content:
             application/json:
               schema:
@@ -51759,6 +52074,13 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/StandardForbiddenResponse'
+        '409':
+          description: |
+            The `expected_refundable` sent no longer matches the order: another refund was recorded, or is still waiting on its provider, since the caller read it. Nothing was refunded or sent to a provider. `errors.code` is `refundable_changed` and `errors.refundable` holds the current `amount_cents` and `currency_code`; reload the order before refunding again.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StandardErrorResponse'
         '422':
           description: |
             The request was invalid, or the refund was refused or failed. An invalid field, such as a non-numeric `cv`, is reported under that field's key in `errors` (for example `errors.cv`) with `error_message` "Invalid parameters"; any other refusal without `errors.payment` uses the generic "There was an error in processing refund.". When the refund itself fails, `errors.payment` holds the reason to show the merchant: the gateway's decline, what the order is missing to be refunded (such as a payment with no capture), or, for an unexpected error, a generic reason that asks for the request ID in `meta.request_id`. In that case `error_message` repeats it after "Payment processing failed:". An `Idempotency-Key` that is blank, longer than 255 characters or already used with a different request is refused here too, with the reason under `errors.idempotency_key`.
@@ -51866,15 +52188,60 @@ paths:
                 cancel_order:
                   type: boolean
                   description: Whether this refund also ends the sale. When true and the refund leaves the order fully refunded and still unshipped, the order is cancelled. Omit the field to take the company default; send false to refund without cancelling, as for a goodwill refund on an order that should still ship. Sending true needs `orders.delete`. The cancel releases what the order's reserved lines still hold, back on sale when the refund restocks and written off when it does not.
-            example:
-              order_id: 48213
-              type: partial
-              amount: 10
-              reason: Two reams arrived water-damaged.
-              restock_items:
-                - item_id: 130577
-                  quantity: 1
-              cancel_order: false
+                split:
+                  type: array
+                  description: Optional. How much to refund from each card charge, for an order an admin edit charged again. Each part names one of the order's card charges by its payment `id`, at most once, and is more than 0 and no more than what is left to refund on that charge; the parts add up to the refund's amount. Otherwise the request answers 422 and nothing is sent. Parts that return part of a charge are sent before those that return all of one. Without it, the newest charges are used first. More than one part needs an `Idempotency-Key`; send the same request again to finish a split that stopped part way.
+                  items:
+                    type: object
+                    required:
+                      - payment_id
+                      - amount
+                    properties:
+                      payment_id:
+                        type: integer
+                        description: ID of the order's card charge to refund from.
+                      amount:
+                        type: number
+                        format: float
+                        exclusiveMinimum: 0
+                        description: Amount to refund from that charge.
+                expected_refundable:
+                  type: object
+                  description: 'Optional. The order''s `refundable_amount` as the caller last read it, in the currency''s minor unit. When it is sent, it is compared with what the order can refund now, while no other refund of the order can run. Every refund that returns money, recorded or still waiting on its provider, lowers that amount, so a page that repeats such a refund after an earlier one landed is refused: the request answers 409 with `errors.code` `refundable_changed` and the current value in `errors.refundable`, and nothing is refunded. An order with a refund still waiting on its provider never matches. A refund of CV or QV only returns no money, so it does not change the value and its repeat is not caught. Without it, the refund runs as before.'
+                  additionalProperties: false
+                  required:
+                    - amount_cents
+                    - currency_code
+                  properties:
+                    amount_cents:
+                      type: integer
+                      minimum: 0
+                    currency_code:
+                      type: string
+            examples:
+              partial:
+                summary: A partial refund that restocks one unit
+                value:
+                  order_id: 48213
+                  type: partial
+                  amount: 10
+                  reason: Two reams arrived water-damaged.
+                  restock_items:
+                    - item_id: 130577
+                      quantity: 1
+                  cancel_order: false
+              split_across_charges:
+                summary: 110 refunded as 95 from the checkout charge and 15 from the edit's charge
+                value:
+                  order_id: 48213
+                  type: partial
+                  amount: 110
+                  reason: Customer returned the order.
+                  split:
+                    - payment_id: 77120
+                      amount: 95
+                    - payment_id: 77188
+                      amount: 15
   /api/refunds/items:
     post:
       summary: Create refund for items
@@ -51901,7 +52268,7 @@ paths:
             type: string
       responses:
         '201':
-          description: Refund created
+          description: Refund created. `refund.amount` is the whole amount paid for this request, also when it was paid from more than one of the order's charges.
           content:
             application/json:
               schema:
@@ -51979,6 +52346,13 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/StandardForbiddenResponse'
+        '409':
+          description: |
+            The `expected_refundable` sent no longer matches the order: another refund was recorded, or is still waiting on its provider, since the caller read it. Nothing was refunded or sent to a provider. `errors.code` is `refundable_changed` and `errors.refundable` holds the current `amount_cents` and `currency_code`; reload the order before refunding again.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StandardErrorResponse'
         '422':
           description: |
             The request was invalid, or the refund was refused or failed. An invalid field is reported under that field's key in `errors` with `error_message` "Invalid parameters"; any other refusal without `errors.payment` uses the generic "There was an error in processing refund.". When the refund itself fails, `errors.payment` holds the reason to show the merchant: the gateway's decline, what the order is missing to be refunded (such as a payment with no capture), or, for an unexpected error, a generic reason that asks for the request ID in `meta.request_id`. In that case `error_message` repeats it after "Payment processing failed:". An `Idempotency-Key` that is blank, longer than 255 characters or already used with a different request is refused here too, with the reason under `errors.idempotency_key`.
@@ -58512,6 +58886,124 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/SubscriptionProfileErrorResponse'
+  /api/subscriptions/{token}/bundle_picks:
+    get:
+      x-fluid-audience: company
+      x-fluid-lint-exempt: Nested under the existing unversioned /api/subscriptions/{token} routes beside /discounts and /milestone_items, which the fluid-admin subscription detail page calls; a dated path would need a dated subscriptions controller, a separate change (doc/plans/subscription-pro.md, section 8.3).
+      summary: List a bundle subscription's picks and the swaps each allows
+      description: 'The subscription''s picks in its customizable bundle groups, and for each pick the other variants of its group it can swap to. A variant is offered only when the bundle''s pricing gives the same price and volume with it as with the stored pick, for the subscription''s buyer, market, currency and plan, such as another flavor at the same price. Requires the `subscriptions` view permission: a company admin who holds it, or a Droplet whose scopes reach it, as on the other subscription endpoints. Responses are not cached.'
+      tags:
+        - subscriptions
+      operationId: commerce_v0_list_subscription_bundle_picks
+      security:
+        - bearer_auth: []
+      parameters:
+        - name: token
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SubscriptionBundlePicksResponse'
+              example:
+                bundle_picks:
+                  - product_bundle_group_id: 2189
+                    group_title: Flavor 1
+                    variant_id: 285529
+                    swappable_variants:
+                      - variant_id: 285530
+                        product_title: ENERGIZED+ Peach
+                        variant_title: ENERGIZED+ Peach
+                    refusal: null
+                meta:
+                  request_id: 3e8b1f2a-6c4d-4a7e-9b10-2d5f8c3a1e67
+                  timestamp: '2026-12-16T19:13:02Z'
+        '401':
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StandardUnauthorizedResponse'
+        '403':
+          description: Not an admin, or missing the subscriptions view permission.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StandardErrorResponse'
+        '404':
+          description: Subscription not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StandardErrorResponse'
+    patch:
+      x-fluid-audience: company
+      x-fluid-lint-exempt: Nested under the existing unversioned /api/subscriptions/{token} routes beside /discounts and /milestone_items, which the fluid-admin subscription detail page calls; a dated path would need a dated subscriptions controller, a separate change (doc/plans/subscription-pro.md, section 8.3).
+      summary: Swap one pick of a bundle subscription
+      description: 'Swaps one pick of the subscription''s bundle for another variant of the same group, when the swap does not change what the subscription charges or credits (see the list). Only the pick''s variant fields change: the subscription''s price, original price, tax, CV/QV and each pick''s stamped price and credits stay as stored. The next renewal ships the new pick. The swap is recorded in the subscription''s notes and sends subscription_updated. A key the request does not declare is refused. Requires the `subscriptions` update permission: a company admin who holds it, or a Droplet whose scopes reach it, as on the other subscription write endpoints. Returns the picks after the swap.'
+      tags:
+        - subscriptions
+      operationId: commerce_v0_swap_subscription_bundle_pick
+      security:
+        - bearer_auth: []
+      parameters:
+        - name: token
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SubscriptionBundlePickSwapRequest'
+            example:
+              product_bundle_group_id: 2189
+              from_variant_id: 285529
+              to_variant_id: 285530
+      responses:
+        '200':
+          description: The picks after the swap
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SubscriptionBundlePicksResponse'
+        '401':
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StandardUnauthorizedResponse'
+        '403':
+          description: Not an admin, or missing the subscriptions update permission.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StandardErrorResponse'
+        '404':
+          description: Subscription not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StandardErrorResponse'
+        '409':
+          description: The subscription is billing now, or a renewal order is already built for its current cycle and has not completed (errors.error billing_in_progress). Nothing was written.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StandardErrorResponse'
+        '422':
+          description: 'Invalid parameters, or a refusal named in errors.error: not_a_bundle, subscription_not_open, pick_changed (the pick no longer holds from_variant_id), ambiguous_pick, not_swappable_group, child_subscription, invalid_pick, variant_not_in_group, same_variant, price_differs (the variant changes the price or volume) or variant_differs (the variant differs in weight, weight unit, tax category, tax exclusion, taxable or physical/digital, so the swap could change shipping or tax). Nothing was written.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StandardErrorResponse'
   /api/subscriptions/{token}/milestone_items:
     get:
       x-fluid-audience: company

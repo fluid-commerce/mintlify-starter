@@ -515,6 +515,18 @@ components:
         application/json:
           schema:
             "$ref": "#/components/schemas/ErrorResponse"
+    AddCartItemsConflict:
+      description: |
+        A redirect payment is open at the provider (`meta.code` =
+        `payment_in_progress`), or another request was still changing this
+        cart's items when the wait for it ran out (`meta.code` = `cart_busy`).
+        No items were changed. A `cart_busy` request can be sent again.
+      content:
+        application/json:
+          schema:
+            anyOf:
+            - "$ref": "#/components/schemas/PaymentInProgressErrorResponse"
+            - "$ref": "#/components/schemas/ErrorResponse"
     UpdateCartConflict:
       description: Checkout holds the cart lock, or an enrollment claim is in progress, or a redirect payment is open at the provider (`meta.code` = `payment_in_progress`)
       content:
@@ -2219,7 +2231,7 @@ components:
           format: date-time
         code:
           type: string
-          description: Machine code for the refusal, for example `payment_unconfirmed`, `subscription_plan_inactive` (a subscribed line or requested plan is no longer active), `next_bill_date_blackout` when a merchant caller (an admin credential) picks a bill date on a blackout day, `early_order_confirmation_required` when a shopper's earlier date is not confirmed, or `late_order_confirmation_required` when an undone skip's billing time has passed and the request did not send `confirm_late_order` set to true. A shopper is never refused for a blackout day. Their date is saved on the next open day and the success response carries the saved date.
+          description: Machine code for the refusal, for example `payment_unconfirmed`, `subscription_plan_inactive` (a subscribed line or requested plan is no longer active), `next_bill_date_blackout` when a merchant caller (an admin credential) picks a bill date on a blackout day, `early_order_confirmation_required` when a shopper's earlier date is not confirmed, `late_order_confirmation_required` when an undone skip's billing time has passed and the request did not send `confirm_late_order` set to true, or `resume_date_changed` when a manage link's resume would bill on another day than `expected_next_bill_date`. A shopper is never refused for a blackout day. Their date is saved on the next open day and the success response carries the saved date.
         blocked_date:
           type: string
           format: date
@@ -2258,6 +2270,11 @@ components:
           format: date-time
           description: Present with `late_order_confirmation_required`. The skipped renewal's billing time the undo restores; confirmed, its order is placed at the next billing run.
           example: '2026-11-20T13:00:00Z'
+        resume_next_bill_date:
+          type: string
+          format: date-time
+          description: Present with `resume_date_changed`. The next bill time the resume would set now, the one to show before the shopper confirms again.
+          example: '2026-11-14T12:00:00-05:00'
         payment_uuid:
           type: string
           description: Present with `payment_unconfirmed`. The payment to look up before charging again.
@@ -2524,6 +2541,16 @@ components:
           description: The date every member bills next, in the members'
             shared timezone.
           type: string
+          format: date
+        last_bill_date:
+          description: |
+            The day of the latest order any member placed, in that member's
+            timezone. `null` when no member has billed. A date change to a day
+            before `next_bill_date` places and charges another order, so a
+            client shows this day when it asks the shopper to confirm one.
+          type:
+          - string
+          - 'null'
           format: date
         billing_interval:
           description: The plan interval every member shares.
@@ -3939,7 +3966,9 @@ components:
         which it actually changed.
 
         Both arrays are always present, including on a single-subscription write,
-        which resolves and changes itself. A client forced to tell "the fan-out
+        which resolves and changes itself. A new `payment_method_id` on a past due
+        subscription also moves the bundle siblings that declined on the replaced
+        card, and both arrays then name them too. A client forced to tell "the fan-out
         reported nothing" apart from "this server predates the field" would have
         to guess, and guessing wrong means reporting a fan-out that never
         happened. A no-op write resolves its bundle and changes nothing, so
@@ -4915,6 +4944,48 @@ components:
               type: [string, 'null']
             payment_account:
               type: [string, 'null']
+            discount_lines:
+              type: array
+              description: |
+                One line per discount code and external discount source, with what each
+                took off. The amounts add up to the discount total, and there are no lines
+                when that total is not positive. A free-shipping code
+                has no line here (its waiver is on the shipping line), and an amount no
+                code or source accounts for is one line of kind `unattributed`. An order
+                carries the breakdown stored at checkout, and none when it was placed
+                before the breakdown existed.
+              items:
+                type: object
+                additionalProperties: false
+                required: [code, description, kind, amount, amount_in_currency]
+                properties:
+                  code:
+                    type: [string, 'null']
+                    description: The discount code, or null for an external source or the unattributed remainder.
+                  description:
+                    type: [string, 'null']
+                    description: The external source's description, or null for a code.
+                  kind:
+                    type: string
+                    enum: [code, external, unattributed]
+                    description: Where the line's amount comes from.
+                  amount:
+                    type: number
+                    description: What the line takes off, a positive amount in the currency's minor-unit precision.
+                  amount_in_currency:
+                    type: string
+                    description: The amount formatted in the currency, e.g. "$28.00".
+              example:
+              - code: STARTER
+                description: null
+                kind: code
+                amount: 50.0
+                amount_in_currency: "$50.00"
+              - code: null
+                description: GIVE10 promo
+                kind: external
+                amount: 28.0
+                amount_in_currency: "$28.00"
             discount_codes:
               type: array
               description: Discount codes currently applied to the cart.
@@ -5720,6 +5791,7 @@ components:
       - subscription_token
       - status
       - next_bill_date
+      - resume_next_bill_date
       - timezone
       - quantity
       - price
@@ -5750,6 +5822,19 @@ components:
           - 'null'
           description: Next bill time; null while paused indefinitely.
           example: '2026-10-13T13:00:00Z'
+        resume_next_bill_date:
+          type:
+          - string
+          - 'null'
+          description: >-
+            The next bill time a resume with no date picked would set now: the
+            plan's next date from now, on the subscription's billing day. It
+            ignores the paused-until next_bill_date. Show it before the shopper
+            confirms Resume, and send it back as `expected_next_bill_date`: it
+            counts from now, so it can change before they confirm. Null when
+            Resume is refused: unless the subscription is paused, at the plan's
+            billing-cycle limit, and while the company processes no renewals.
+          example: '2026-11-13T17:00:00.000Z'
         timezone:
           type: string
           description: Timezone the bill date is local to.
@@ -8825,6 +8910,22 @@ components:
               anyOf:
               - "$ref": "#/components/schemas/OrderAutoshipProfileJoin"
               - type: 'null'
+            subscription:
+              description: The subscription the order renews, else the one it started, when the order owner holds it. Null when there is none, or when the viewer is not the order owner, including a checkout grace view.
+              oneOf:
+              - type: object
+                additionalProperties: false
+                required:
+                - subscription_token
+                - status
+                properties:
+                  subscription_token:
+                    type: string
+                    example: sb_7Qm2VxK9pRtL4wNc8HzJdF
+                  status:
+                    type: string
+                    example: active
+              - type: 'null'
             id:
               type: integer
               description: Numeric primary key of the order.
@@ -8904,6 +9005,48 @@ components:
             free_shipping:
               type: boolean
               description: '`true` when the order shipped free.'
+            discount_lines:
+              type: array
+              description: |
+                One line per discount code and external discount source, with what each
+                took off. The amounts add up to the discount total, and there are no lines
+                when that total is not positive. A free-shipping code
+                has no line here (its waiver is on the shipping line), and an amount no
+                code or source accounts for is one line of kind `unattributed`. An order
+                carries the breakdown stored at checkout, and none when it was placed
+                before the breakdown existed.
+              items:
+                type: object
+                additionalProperties: false
+                required: [code, description, kind, amount, amount_in_currency]
+                properties:
+                  code:
+                    type: [string, 'null']
+                    description: The discount code, or null for an external source or the unattributed remainder.
+                  description:
+                    type: [string, 'null']
+                    description: The external source's description, or null for a code.
+                  kind:
+                    type: string
+                    enum: [code, external, unattributed]
+                    description: Where the line's amount comes from.
+                  amount:
+                    type: number
+                    description: What the line takes off, a positive amount in the currency's minor-unit precision.
+                  amount_in_currency:
+                    type: string
+                    description: The amount formatted in the currency, e.g. "$28.00".
+              example:
+              - code: STARTER
+                description: null
+                kind: code
+                amount: 50.0
+                amount_in_currency: "$50.00"
+              - code: null
+                description: GIVE10 promo
+                kind: external
+                amount: 28.0
+                amount_in_currency: "$28.00"
             discount_codes:
               type: array
               description: Discount codes applied to the order.
@@ -11257,6 +11400,49 @@ components:
       - payment_method
       - was_created
       additionalProperties: false
+    CheckoutCardAddStripeChallengeResponse:
+      description: |
+        Returned by the card add when the request sent `three_ds_redirect:
+        true` and the issuer requires a 3DS challenge on a Stripe account. No
+        payment method exists yet. Open `challenge_url` (Stripe's hosted
+        challenge page), then redeem `session_token` at
+        `POST /api/fluid_pay/create_payment_method/3ds_confirm`.
+      type: object
+      properties:
+        status:
+          type: string
+          enum:
+          - three_ds_challenge
+        three_ds_provider:
+          type: string
+          enum:
+          - stripe
+        session_token:
+          type: string
+        challenge_url:
+          type: string
+        challenge_form:
+          type: 'null'
+        customer:
+          type:
+          - object
+          - 'null'
+          additionalProperties: true
+        fluid_pay_account:
+          type:
+          - object
+          - 'null'
+          additionalProperties: true
+        meta:
+          "$ref": "#/components/schemas/Meta"
+      required:
+      - status
+      - three_ds_provider
+      - session_token
+      - challenge_url
+      - challenge_form
+      - meta
+      additionalProperties: false
     CheckoutSubscriptionBundleResponse:
       type: object
       properties:
@@ -11839,6 +12025,48 @@ components:
               - internal_discounts
               - total_discounts
               additionalProperties: false
+            discount_lines:
+              type: array
+              description: |
+                One line per discount code and external discount source, with what each
+                took off. The amounts add up to the discount total, and there are no lines
+                when that total is not positive. A free-shipping code
+                has no line here (its waiver is on the shipping line), and an amount no
+                code or source accounts for is one line of kind `unattributed`. An order
+                carries the breakdown stored at checkout, and none when it was placed
+                before the breakdown existed.
+              items:
+                type: object
+                additionalProperties: false
+                required: [code, description, kind, amount, amount_in_currency]
+                properties:
+                  code:
+                    type: [string, 'null']
+                    description: The discount code, or null for an external source or the unattributed remainder.
+                  description:
+                    type: [string, 'null']
+                    description: The external source's description, or null for a code.
+                  kind:
+                    type: string
+                    enum: [code, external, unattributed]
+                    description: Where the line's amount comes from.
+                  amount:
+                    type: number
+                    description: What the line takes off, a positive amount in the currency's minor-unit precision.
+                  amount_in_currency:
+                    type: string
+                    description: The amount formatted in the currency, e.g. "$28.00".
+              example:
+              - code: STARTER
+                description: null
+                kind: code
+                amount: 50.0
+                amount_in_currency: "$50.00"
+              - code: null
+                description: GIVE10 promo
+                kind: external
+                amount: 28.0
+                amount_in_currency: "$28.00"
             discount_codes:
               type: array
               items:
@@ -19527,7 +19755,7 @@ paths:
           type: string
       responses:
         '409':
-          "$ref": "#/components/responses/PaymentInProgressError"
+          "$ref": "#/components/responses/AddCartItemsConflict"
         '400':
           description: No cart items specified — `items` was present but empty.
           content:
@@ -26765,7 +26993,9 @@ paths:
           content:
             application/json:
               schema:
-                "$ref": "#/components/schemas/CheckoutCustomerPaymentMethodCreateResponse"
+                oneOf:
+                - "$ref": "#/components/schemas/CheckoutCustomerPaymentMethodCreateResponse"
+                - "$ref": "#/components/schemas/CheckoutCardAddStripeChallengeResponse"
               example:
                 was_created: true
                 card:
@@ -27001,6 +27231,27 @@ paths:
                 set_customer_payment_method:
                   type: boolean
                   description: When true, binds the payment method to the customer rather than the FluidPay account
+                three_ds_redirect:
+                  type: boolean
+                  description: |
+                    Send `true` when the client can show a Stripe 3DS challenge
+                    page and then call
+                    `POST /api/fluid_pay/create_payment_method/3ds_confirm`.
+                    Optional; omitted or
+                    `false` reads as `false`, and the request is exactly what
+                    it was before this field existed.
+
+                    With `true`, a card add on a Stripe account that the issuer
+                    challenges answers `200` with `status` =
+                    `three_ds_challenge`, `three_ds_provider` = `stripe`, a
+                    `session_token` and `challenge_url` (Stripe's hosted
+                    challenge page). No payment method exists yet. Open
+                    `challenge_url`, then redeem `session_token` at
+                    `POST /api/fluid_pay/create_payment_method/3ds_confirm`.
+                    `challenge_form` is `null`. With `true` and
+                    no challenge, the response is the normal one. Ignored for
+                    admin card adds and for accounts that do not take the
+                    challenge.
   "/api/checkout/v2026-04/members/me/payment_methods/customer_details":
     get:
       summary: Last used alternate payment details
@@ -28546,7 +28797,9 @@ paths:
           content:
             application/json:
               schema:
-                "$ref": "#/components/schemas/CheckoutCustomerPaymentMethodCreateResponse"
+                oneOf:
+                - "$ref": "#/components/schemas/CheckoutCustomerPaymentMethodCreateResponse"
+                - "$ref": "#/components/schemas/CheckoutCardAddStripeChallengeResponse"
               example:
                 was_created: true
                 card:
@@ -28623,7 +28876,9 @@ paths:
                   request_id: 9a4d2e71-6b3c-4f15-8e2a-7c5b1d0f9e36
                   timestamp: '2026-09-30T14:05:22Z'
         '422':
-          description: Unprocessable Entity
+          description: Unprocessable Entity. A card whose `token_provider` is `basis_theory` is refused
+            with `meta.code` = `collector_changed` when another provider takes new cards now, or with
+            `Unsupported token_provider` when Basis Theory takes them.
           content:
             application/json:
               schema:
@@ -28782,6 +29037,27 @@ paths:
                 set_customer_payment_method:
                   type: boolean
                   description: When true, binds the payment method to the customer rather than the FluidPay account
+                three_ds_redirect:
+                  type: boolean
+                  description: |
+                    Send `true` when the client can show a Stripe 3DS challenge
+                    page and then call
+                    `POST /api/fluid_pay/create_payment_method/3ds_confirm`.
+                    Optional; omitted or
+                    `false` reads as `false`, and the request is exactly what
+                    it was before this field existed.
+
+                    With `true`, a card add on a Stripe account that the issuer
+                    challenges answers `200` with `status` =
+                    `three_ds_challenge`, `three_ds_provider` = `stripe`, a
+                    `session_token` and `challenge_url` (Stripe's hosted
+                    challenge page). No payment method exists yet. Open
+                    `challenge_url`, then redeem `session_token` at
+                    `POST /api/fluid_pay/create_payment_method/3ds_confirm`.
+                    `challenge_form` is `null`. With `true` and
+                    no challenge, the response is the normal one. Ignored for
+                    admin card adds and for accounts that do not take the
+                    challenge.
   "/api/checkout/v2026-04/customers/me/payment_methods/customer_details":
     get:
       deprecated: true
@@ -31456,13 +31732,20 @@ paths:
         the profile, not on every view; a quote is reused for a few minutes
         while the profile's items, address, shipping method and bill date are
         unchanged. `estimate` is `null` when none can be given (the company
-        renews on the legacy lane, or the quote cannot be built); the answer is
-        still `200`. The total is before any points the customer redeems, and
-        the renewal can charge a different amount if prices, tax or shipping
-        rates change first.
+        bills no subscriptions or renews on the legacy lane, or the quote
+        cannot be built); the answer is still `200`. The total is before any
+        points the customer redeems, and the renewal can charge a different
+        amount if prices, tax or shipping rates change first.
 
         Requires a customer bearer token. The profile is the one whose members
-        are exactly `subscription_tokens`. Returns `404` when a token is not the
+        are exactly `subscription_tokens`. One token names a subscription
+        outside any profile, which renews as its own order and is estimated
+        alone; `estimate` is `null` whenever none can be given (billing will
+        not renew it, for example because it is not active, has no next bill
+        date or is already billed for this cycle, or billing is paused; it
+        ships together with others; or the quote cannot be built). One token
+        for a subscription that a profile holds answers `409`
+        `profile_changed`. Returns `404` when a token is not the
         customer's or Subscription Pro does not offer autoship profiles to the
         company, `409` with `meta.code` `profile_changed` when the profile's
         members changed since the client read them, `422` for an invalid body,
@@ -31486,9 +31769,9 @@ paths:
               - subscription_tokens
               properties:
                 subscription_tokens:
-                  description: The member tokens of the profile, as the client last read them.
+                  description: The member tokens of the profile, or the one token of a subscription outside any profile, as the client last read them.
                   type: array
-                  minItems: 2
+                  minItems: 1
                   items:
                     type: string
       responses:
@@ -39310,6 +39593,7 @@ paths:
                   subscription_token: sb_7Qm2VxK9pRtL4wNc8HzJdF
                   status: active
                   next_bill_date: '2026-10-13T13:00:00Z'
+                  resume_next_bill_date: null
                   timezone: America/New_York
                   quantity: 1
                   price: 49.99
@@ -39471,6 +39755,7 @@ paths:
                   subscription_token: sb_7Qm2VxK9pRtL4wNc8HzJdF
                   status: active
                   next_bill_date: '2026-10-13T13:00:00Z'
+                  resume_next_bill_date: null
                   timezone: America/New_York
                   quantity: 1
                   price: 49.99
@@ -39557,6 +39842,7 @@ paths:
                   subscription_token: sb_7Qm2VxK9pRtL4wNc8HzJdF
                   status: active
                   next_bill_date: '2026-10-13T13:00:00Z'
+                  resume_next_bill_date: null
                   timezone: America/New_York
                   quantity: 1
                   price: 49.99
@@ -39645,6 +39931,7 @@ paths:
                   subscription_token: sb_7Qm2VxK9pRtL4wNc8HzJdF
                   status: paused
                   next_bill_date: '2026-10-13T13:00:00Z'
+                  resume_next_bill_date: '2026-11-13T17:00:00.000Z'
                   timezone: America/New_York
                   quantity: 1
                   price: 49.99
@@ -39714,6 +40001,19 @@ paths:
         schema:
           type: string
           format: date
+      - name: expected_next_bill_date
+        in: query
+        required: false
+        description: >-
+          The `resume_next_bill_date` the shopper was shown, sent back as it was
+          given, for a resume without `next_bill_date`. When the resume would
+          bill on another day in the subscription's timezone, nothing changes
+          and the answer is 422 with `meta.code` `resume_date_changed` and the
+          new `meta.resume_next_bill_date`. Not read when `next_bill_date` is
+          sent.
+        schema:
+          type: string
+          format: date-time
       responses:
         '200':
           description: The subscription after the action.
@@ -39727,6 +40027,7 @@ paths:
                   subscription_token: sb_7Qm2VxK9pRtL4wNc8HzJdF
                   status: active
                   next_bill_date: '2026-10-13T13:00:00Z'
+                  resume_next_bill_date: null
                   timezone: America/New_York
                   quantity: 1
                   price: 49.99
@@ -39802,6 +40103,7 @@ paths:
                   subscription_token: sb_7Qm2VxK9pRtL4wNc8HzJdF
                   status: cancelled
                   next_bill_date: '2026-10-13T13:00:00Z'
+                  resume_next_bill_date: null
                   timezone: America/New_York
                   quantity: 1
                   price: 49.99

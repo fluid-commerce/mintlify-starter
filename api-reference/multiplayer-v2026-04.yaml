@@ -455,6 +455,13 @@ paths:
             type: string
             minLength: 1
             maxLength: 255
+        - name: filter[client_id]
+          in: query
+          description: Comma-separated client ids, at most 50, each matched exactly. Keeps the work made with one of them, for a client checking which of its submissions are already on the board. The filter narrows what the caller may already read and grants no access of its own.
+          schema:
+            type: string
+            maxLength: 12800
+            pattern: ^[A-Za-z0-9_-]{1,255}( *, *[A-Za-z0-9_-]{1,255}){0,49}$
         - name: filter[due_from]
           in: query
           description: Keep work due on or after this date, an inclusive calendar date the client computes in its own time zone. Work with no due date are not kept. May be combined with `filter[due_to]`; refused with `filter[due]`, and when it is after `filter[due_to]`.
@@ -1007,7 +1014,7 @@ paths:
                             $ref: '#/components/schemas/MistPageResult'
                   checkable:
                     type: boolean
-                    description: Whether the reader may ask Mist to check this work now. The task is in review with a result its worker stored, no check of it is running, Cowork and the cowork-check-work flag are on, and the reader holds the check endpoint's grants.
+                    description: Whether the reader may ask Mist to check this work now. The task is in review with a result its worker stored, no check of it is running, Cowork is on, and the reader holds the check endpoint's grants.
                   editable:
                     type: boolean
                     description: Whether the reader may rewrite this work's title and request through the content endpoint now. No run holds the work or left its result on it, and the reader holds multiplayer_tasks.update or application_themes.update.
@@ -1024,6 +1031,11 @@ paths:
                     description: The ticket's images and files, oldest first, each with a link that reads it for ten minutes.
                     items:
                       $ref: '#/components/schemas/TaskAttachment'
+                  people:
+                    type: array
+                    description: 'The people on the ticket: its comment channel''s active seats among the company''s eligible admins, ordered by name. Absent while the company does not have Cowork.'
+                    items:
+                      $ref: '#/components/schemas/TaskPerson'
                   status:
                     const: 200
                   meta:
@@ -1753,7 +1765,7 @@ paths:
         - Agency requests
       x-fluid-audience: company
       summary: Send the company's work to an agency
-      description: 'Requires a company-admin user session with multiplayer_tasks.execute (the permission that starts Mist work) and the company''s COWORK feature flag; a company without it answers 404. Planning permission alone is not enough, and neither is application_themes.update. The agency is named by its key. The send is one write: any request still open to another agency is withdrawn, the agency gets a `sent` request recording who sent it, and the task''s `agency` is set, so the version and history move once. The agency''s queue then shows the ticket and no other agency''s does. `client_id` is the identity the client allocates for this send. Repeating a send whose request is still open to that agency answers 200 with the ticket as it is, whatever version the client observed. A client id already used for a different agency, or for a send that no longer stands, is a 409. Work already sent to the agency also answers 200 and keeps its pick-up. Work that Mist holds (status `handed`) is refused with 422 until the run ends. An unknown or discarded agency key is 404. Work in another company, deleted work, and an unknown id answer the same not-found; work deleted after that read answers 410. A successful send announces a data-free invalidation on every theme this work''s linked discussions sit on. A send also cancels the ticket''s pending ask for an agency Fluid does not have yet (POST /tasks/{id}/agency-join-requests), in the same write, so a customer who sends to an agency that exists no longer waits for one that doesn''t. A company whose platform charges are paid from credits and whose spendable balance is spent is refused with 402 (`details.type` credits_exhausted) and nothing is written; a repeat of a send already made still answers 200. A company not on credits is never refused for its balance.'
+      description: 'Requires a company-admin user session with multiplayer_tasks.execute (the permission that starts Mist work) and the company''s COWORK feature flag; a company without it answers 404. Planning permission alone is not enough, and neither is application_themes.update. The agency is named by its key. The send is one write: any request still open to another agency is withdrawn, the agency gets a `sent` request recording who sent it, and the task''s `agency` is set, so the version and history move once. The agency''s queue then shows the ticket and no other agency''s does. `client_id` is the identity the client allocates for this send. Repeating a send whose request is still open to that agency answers 200 with the ticket as it is, whatever version the client observed. A client id already used for a different agency, or for a send that no longer stands, is a 409. Work already sent to the agency also answers 200 and keeps its pick-up. Work that Mist holds (status `handed`) is refused with 422 until the run ends. An unknown or discarded agency key is 404. Work in another company, deleted work, and an unknown id answer the same not-found; work deleted after that read answers 410. A successful send announces a data-free invalidation on every theme this work''s linked discussions sit on. A send also cancels the ticket''s pending ask for an agency Fluid does not have yet (POST /tasks/{id}/agency-join-requests), in the same write, so a customer who sends to an agency that exists no longer waits for one that doesn''t. A company whose platform charges are paid from credits and whose spendable balance is spent is refused with 402 (`details.type` credits_exhausted) and nothing is written; a repeat of a send already made still answers 200. A company not on credits is never refused for its balance. With `unassign: true` the same write also takes the task''s assignee (a person or Mist) off, and the caller also needs multiplayer_tasks.update; without it, 403. A refused send leaves the assignee on. A retry with a client id already spent answers as it did and changes no one. Work already at the agency, sent again with `unassign`, takes the assignee off against the version, unless Mist holds it (422).'
       security:
         - bearer_auth: []
       parameters:
@@ -1795,6 +1807,9 @@ paths:
                       type: integer
                       minimum: 0
                       description: The task version the client observed.
+                    unassign:
+                      type: boolean
+                      description: When true, the same write also clears the task's assignee (a person or Mist). Requires multiplayer_tasks.update in addition to multiplayer_tasks.execute.
             example:
               agency_request:
                 agency: example_agency
@@ -3856,7 +3871,7 @@ paths:
         - Cowork tasks
       x-fluid-audience: company
       summary: Say who owns the company's work
-      description: 'Requires a user session with multiplayer_tasks.update or the existing application_themes.update permission. Work is assigned to an active, unlocked admin of the owning company or to nobody; the authenticated person is recorded as the assigner and is cleared along with the assignment. Mist is never an owner: it runs work for the person it is assigned to. A person who is not an admin here, and an id that names nobody, are both refused as an invalid assignment rather than reported as a missing task. The observed version is compared as it is for priority, and work deleted after that read and before the assignment lands answers 410 the same way. A successful write announces the same data-free invalidation.'
+      description: 'Requires a user session with multiplayer_tasks.update or the existing application_themes.update permission. Work is assigned to an active, unlocked admin of the owning company or to nobody; the authenticated person is recorded as the assigner and is cleared along with the assignment. Mist is never an owner: it runs work for the person it is assigned to. A person who is not an admin here, and an id that names nobody, are both refused as an invalid assignment rather than reported as a missing task. The observed version is compared as it is for priority, and work deleted after that read and before the assignment lands answers 410 the same way. A successful write announces the same data-free invalidation. With `withdraw_agency: true` the same write also takes the task back from its agency (the open request is withdrawn), and the caller also needs multiplayer_tasks.execute and the company''s COWORK flag (403 / 404 otherwise).'
       security:
         - bearer_auth: []
       parameters:
@@ -3912,6 +3927,9 @@ paths:
                       type: integer
                       minimum: 0
                       description: The task version the client observed. A mismatch is a conflict.
+                    withdraw_agency:
+                      type: boolean
+                      description: When true, the same write also takes the task back from its agency, withdrawing the open request. Requires multiplayer_tasks.execute and the company's COWORK flag.
       responses:
         '200':
           description: The task and its new owner.
@@ -4195,7 +4213,48 @@ paths:
                   type: string
                   format: binary
                   description: The image or file to attach.
+                client_file_id:
+                  type: string
+                  minLength: 1
+                  maxLength: 255
+                  pattern: ^[A-Za-z0-9_-]+$
+                  description: 'Names this upload for retries: another upload of this ticket by the same person with the same client_file_id answers 200 with the attachment the first one added, and stores nothing. A retry after that attachment was removed answers 410 and adds nothing.'
       responses:
+        '200':
+          description: 'A retry with the same client_file_id: the attachment the first upload added.'
+          content:
+            application/json:
+              example:
+                attachment:
+                  id: 01a1d0e4-22df-7ea1-86c0-2fe24a6081d3
+                  byte_size: 1874
+                  content_type: image/png
+                  created_at: '2026-11-12T17:52:54Z'
+                  filename: logo.png
+                  kind: image
+                  source: board
+                  url: https://storage.googleapis.com/private-bucket/cowork/ticket_attachments/96778814/9271f7b9-237c-5dbe-ab78-f866652d747a/01a1d0e4-22df-7ea1-86c0-2fe24a6081d3?expires=600
+                  uploader:
+                    id: '433400890'
+                    name: Admin Acme
+                    kind: user
+                status: 200
+                meta:
+                  request_uuid: null
+                  timestamp: '2026-11-12T17:52:54Z'
+              schema:
+                type: object
+                required:
+                  - attachment
+                  - status
+                  - meta
+                properties:
+                  attachment:
+                    $ref: '#/components/schemas/TaskAttachment'
+                  status:
+                    const: 200
+                  meta:
+                    $ref: '#/components/schemas/Meta'
         '201':
           description: The attachment as the ticket now lists it.
           content:
@@ -4210,6 +4269,10 @@ paths:
                   kind: image
                   source: board
                   url: https://storage.googleapis.com/private-bucket/cowork/ticket_attachments/96778814/9271f7b9-237c-5dbe-ab78-f866652d747a/01a1d0e4-22df-7ea1-86c0-2fe24a6081d3?expires=600
+                  uploader:
+                    id: '433400890'
+                    name: Admin Acme
+                    kind: user
                 status: 201
                 meta:
                   request_uuid: null
@@ -4237,14 +4300,20 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '410':
+          description: 'A retry with a client_file_id whose attachment was removed from the ticket since: nothing is stored.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '422':
-          description: The file was missing, empty, over 25 MB, of a refused type, or the ticket already holds 20; or a run holds the work. details.type names the reason.
+          description: The file was missing, empty, over 25 MB, of a refused type, or the ticket already holds 20, or client_file_id was malformed; or a run holds the work. details.type names the reason.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
         '503':
-          description: The file could not be stored; nothing was attached. Try again.
+          description: 'The file could not be stored; nothing was attached. Try again. With a client_file_id the file may already be attached: retry with the same client_file_id.'
           content:
             application/json:
               schema:
@@ -4509,6 +4578,117 @@ paths:
                 $ref: '#/components/schemas/Error'
         '422':
           description: Ticket messaging is disabled (error.details.type is disabled), or the channel could not be created because no one at the ticket's company can host it or an open channel from the same host already has its name.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /api/v202604/multiplayer/tasks/{task_id}/people/{user_id}:
+    put:
+      operationId: addMultiplayerTaskPerson
+      tags:
+        - Task channels and attachments
+      x-fluid-audience: company
+      summary: Add a person to a ticket
+      description: 'Requires multiplayer_tasks.update or application_themes.update, and the company''s COWORK flag. The person must be one of the company''s active, unlocked admins who may be assigned work. They are seated in the ticket''s comment channel, which is created if the ticket has none, and the answer lists the ticket''s people. Adding is silent: to tell them, post a mention message in the channel through the messaging routes. People who cannot be added and unknown ids answer alike, so the response does not tell which users exist.'
+      security:
+        - bearer_auth: []
+      parameters:
+        - name: task_id
+          in: path
+          required: true
+          description: The task UUID returned at creation or in a task page.
+          schema:
+            type: string
+            format: uuid
+        - name: user_id
+          in: path
+          required: true
+          description: The id of the person to add, as in the task's assignees list.
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      responses:
+        '200':
+          description: The ticket's people after the addition.
+          content:
+            application/json:
+              example:
+                people:
+                  - id: 433400890
+                    name: Admin Acme
+                status: 200
+                meta:
+                  request_uuid: null
+                  timestamp: '2026-11-12T17:52:02Z'
+              schema:
+                $ref: '#/components/schemas/TaskPeopleResponse'
+        '401':
+          description: Authentication is required.
+        '403':
+          description: A user session, company admin status, and planning permission are required.
+        '404':
+          description: The task is unavailable in this company, or the company does not have Cowork.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          description: The person is not one of the company's eligible admins or cannot host a seat in the ticket's channel (error.details.type is unknown_person or invalid).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+    delete:
+      operationId: removeMultiplayerTaskPerson
+      tags:
+        - Task channels and attachments
+      x-fluid-audience: company
+      summary: Remove a person from a ticket
+      description: Requires the company's COWORK flag. Removing yourself takes multiplayer_tasks.view or application_themes.view; removing anyone else takes multiplayer_tasks.update or application_themes.update. The ticket's creator and its user assignee stay on the ticket (error.details.type is on_ticket_by_role). A removed person who opens or comments on the ticket again is seated again. Removing someone who has no seat succeeds. Unknown ids answer 422 unknown_person.
+      security:
+        - bearer_auth: []
+      parameters:
+        - name: task_id
+          in: path
+          required: true
+          description: The task UUID returned at creation or in a task page.
+          schema:
+            type: string
+            format: uuid
+        - name: user_id
+          in: path
+          required: true
+          description: The id of the person to remove.
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      responses:
+        '200':
+          description: The ticket's people after the removal.
+          content:
+            application/json:
+              example:
+                people: []
+                status: 200
+                meta:
+                  request_uuid: null
+                  timestamp: '2026-11-12T17:52:02Z'
+              schema:
+                $ref: '#/components/schemas/TaskPeopleResponse'
+        '401':
+          description: Authentication is required.
+        '403':
+          description: A user session, company admin status, and permission are required.
+        '404':
+          description: The task is unavailable in this company, or the company does not have Cowork.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          description: The person is the ticket's creator or owner (error.details.type is on_ticket_by_role), or the id names no one at the company (error.details.type is unknown_person).
           content:
             application/json:
               schema:
@@ -6274,7 +6454,7 @@ paths:
         - Task assessments
       x-fluid-audience: company
       summary: Ask Mist to check finished work
-      description: 'Asks Mist to check a task in review against the result its worker stored. The check is saved running and answered with 202; it then reads the task, the stored result and the storefront pages the result names, and settles once, succeeded with a score or failed with a reason. Read its outcome as the task''s latest_review. A check is paid work, so it requires multiplayer_tasks.update (or application_themes.update), as asking Mist to assess the task again does. A retry with the same client id returns the same check, in whatever state it is in; a client id names one task version''s check, so another task or version is a conflict. One check of a task runs at a time; one still running after an hour gives way to the next and fails, unless its call was sent and has no known outcome, which may have been billed: that one keeps running for 24 hours, then fails as outcome_unknown. Check work ships behind the cowork-check-work release flag: off for the company, this endpoint is not found, and a queued check whose call was not yet sent fails as provider without calling the model.'
+      description: 'Asks Mist to check a task in review against the result its worker stored. The check is saved running and answered with 202; it then reads the task, the stored result and the storefront pages the result names, and settles once, succeeded with a score or failed with a reason. Read its outcome as the task''s latest_review. A check is paid work, so it requires multiplayer_tasks.update (or application_themes.update), as asking Mist to assess the task again does. A retry with the same client id returns the same check, in whatever state it is in; a client id names one task version''s check, so another task or version is a conflict. One check of a task runs at a time; one still running after an hour gives way to the next and fails, unless its call was sent and has no known outcome, which may have been billed: that one keeps running for 24 hours, then fails as outcome_unknown.'
       security:
         - bearer_auth: []
       parameters:
@@ -6355,7 +6535,7 @@ paths:
         '403':
           description: A user session, company admin status, and the task update grant are required.
         '404':
-          description: The task is unavailable in this company, Cowork is not enabled, or the cowork-check-work flag is off.
+          description: The task is unavailable in this company, or Cowork is not enabled.
           content:
             application/json:
               schema:
@@ -12100,6 +12280,43 @@ components:
           description: What Mist needs to know from the task's creator, only when the read found something missing; empty for a read of 4 or 5. Answers go to answerMultiplayerTaskAssessment.
           items:
             $ref: '#/components/schemas/MistQuestion'
+        proposed_plan:
+          type:
+            - array
+            - 'null'
+          minItems: 2
+          maxItems: 8
+          description: 'The steps Mist proposes for the work, in order, or null when Mist proposed none: only when the task had no plan of its own when Mist read it and the work takes two or more steps. This is Mist''s proposal, and it is on the task''s own plan only once a person takes it. Present only on a current read made with plan proposals, and null when the task has a plan of its own.'
+          items:
+            type: object
+            additionalProperties: false
+            required:
+              - title
+              - outcome
+            properties:
+              title:
+                type: string
+                maxLength: 120
+              outcome:
+                type: string
+                maxLength: 300
+                description: What the step looks like done.
+        recommends:
+          type:
+            - string
+            - 'null'
+          enum:
+            - mist
+            - team
+            - studios
+            - null
+          description: 'Who Mist recommends does the work: mist, team or studios, or null when Mist did not say. Present only on a current read made with plan proposals.'
+        suggested_title:
+          type:
+            - string
+            - 'null'
+          maxLength: 80
+          description: Mist's suggested title for the ticket, or null when it suggested none; offered by a client where the ticket's title came from notes. It is never written onto the task. Present only on a current read made with plan proposals.
         duplicate_of:
           $ref: '#/components/schemas/MistDuplicate'
     MistDuplicate:
@@ -12277,6 +12494,37 @@ components:
         timestamp:
           type: string
           format: date-time
+    TaskPerson:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - name
+      properties:
+        id:
+          type: integer
+          format: int64
+          minimum: 1
+          description: User id of a person on the ticket.
+        name:
+          type: string
+          description: Full name, falling back to email when blank.
+    TaskPeopleResponse:
+      type: object
+      required:
+        - people
+        - status
+        - meta
+      properties:
+        people:
+          type: array
+          description: The people that are on the ticket after the call, ordered by name.
+          items:
+            $ref: '#/components/schemas/TaskPerson'
+        status:
+          const: 200
+        meta:
+          $ref: '#/components/schemas/Meta'
     TaskAttachment:
       type: object
       additionalProperties: false
@@ -12289,6 +12537,7 @@ components:
         - source
         - url
         - created_at
+        - uploader
       properties:
         id:
           type: string
@@ -12322,6 +12571,11 @@ components:
         created_at:
           type: string
           format: date-time
+        uploader:
+          description: Who added the file. For a file copied from Linear, the person whose Linear connection copied it. Null when that person was removed. An agency member reads names only, never email addresses.
+          oneOf:
+            - $ref: '#/components/schemas/Person'
+            - type: 'null'
     Error:
       type: object
       required:
