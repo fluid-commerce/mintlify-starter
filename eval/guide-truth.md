@@ -3253,3 +3253,21 @@ From the daily review of fluid PRs merged on 2026-12-12:
 - **Duplicate claim id fixed.** Two claims carried `sf-sites-080`. The one on the indexing
   sentence (`storefront/sites.mdx`, "A member's own site follows its owner's choice …") is now
   `sf-sites-084`.
+
+## Vault back in Settings; session and profile settings leave merchant screens (2026-12-21)
+
+From the daily review of fluid PRs merged on 2026-12-20:
+
+- **The vault is Settings → System → Vault again.** fluid#42976 reverted the move to
+  **Storefront → Site credentials** (`/sites/credentials`), removed that sidebar item, the Sites
+  list's **Credentials** button and the company Site page's link, and rebuilt the screen as a
+  searchable, sortable table with a row menu. The Help Center page moved from
+  `help/admin/sites/credentials` to `help/admin/settings/vault`, and the redirect now runs the
+  other way. The admin keeps no redirect from `/sites/credentials`.
+- **Admin session length and member profile options are Fluid-managed.** fluid#42981 moved the
+  **Admin sign-in session** card (from Roles) and the **Member profiles** section (from Member
+  Types: username and name editing, back-office sponsor sync, reserved usernames) to a Root Admin
+  page. Company admins can't see or change them, and saved values still apply. The APIs keep their
+  company permissions, but the docs don't present them as merchant settings. `agent-launch-085` was
+  reworded and `-086` removed. The `/help/admin/settings/session` redirect still points at Member
+  Types.
