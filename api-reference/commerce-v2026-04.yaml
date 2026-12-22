@@ -986,6 +986,25 @@ components:
           oneOf:
           - "$ref": "#/components/schemas/PreviewSettlement"
           - type: 'null'
+        credit_available:
+          description: The product credit (the customer's reward points) a
+            `credit` part may spend, floored to the currency's minor unit.
+            Null when the order has no customer, points are off, or the
+            market or the cross-border rule refuses them. Omitted unless the
+            caller may read the customer's points balance (points.view,
+            points.update or points.add).
+          oneOf:
+          - type: object
+            required:
+            - amount_cents
+            - currency_code
+            properties:
+              amount_cents:
+                type: integer
+                minimum: 0
+              currency_code:
+                type: string
+          - type: 'null'
     BalanceSettlementRequest:
       type: object
       additionalProperties: false
@@ -1022,9 +1041,11 @@ components:
           description: How a charge is paid. Without it the whole balance is
             charged to the card on file. The parts may add up to less than the
             balance, and the rest stays open. At most one card part, which uses
-            the card on file. The card is held first and taken last; if the hold
-            is declined or any other part fails, nothing is recorded. Not
-            allowed for a refund.
+            the card on file, and one credit part, which spends the customer's
+            product credit up to `balance.credit_available`. The card is held
+            first and taken last; if the hold is declined or any other part
+            fails, nothing is recorded and no credit is spent. Not allowed for
+            a refund.
           type: array
           minItems: 1
           maxItems: 10
@@ -1037,9 +1058,9 @@ components:
             properties:
               method:
                 type: string
-                enum: [card, cash, external]
+                enum: [card, credit, cash, external]
                 description: "`cash` and `external` record money taken outside
-                  Fluid and need a `reference`."
+                  Fluid and need a `reference`. `credit` takes none."
               amount_cents:
                 type: integer
                 minimum: 1
@@ -1077,7 +1098,7 @@ components:
                 type: string
                 description: "`captured` or `refunded` when done; `committed`
                   or `requested` while a recovery job still has to finish it;
-                  `recorded` when only cash or external parts paid it. For a
+                  `recorded` when no card part paid it. For a
                   charge in parts, the amount is the sum of the parts."
         parts:
           description: How a charge was paid. Empty for a refund.
@@ -1091,7 +1112,7 @@ components:
             properties:
               method:
                 type: string
-                enum: [card, cash, external]
+                enum: [card, credit, cash, external]
               amount_cents:
                 type: integer
               reference:
@@ -1099,10 +1120,10 @@ components:
                 description: Present on cash and external parts.
               status:
                 type: string
-                enum: [captured, pending, recorded]
+                enum: [captured, pending, recorded, applied]
                 description: "`pending` when the card is held but the money is
                   not taken yet. Don't show it as paid. `recorded` for cash and
-                  external parts."
+                  external parts. `applied` for a credit part."
         status:
           type: integer
           description: HTTP status code, repeated in the body.
@@ -3087,7 +3108,10 @@ paths:
         `payment_id` is the id of its capture in `order.payments`, and a
         refund's `refund_id` is the id of its row in `order.refunds`. Each is
         null for the other kind, and `payment_id` is also null when the capture
-        is not listed. A charge or refund that is still open or left for a
+        is not listed. Product credit an edit paid is a `charge` entry with
+        `method` `credit`, `id` `credit-<payment id>`, the Points payment's
+        `payment_id` and its `transaction_id`, read from the same row. A charge
+        or refund that is still open or left for a
         person is not listed. A receiver can record each entry by `id` from
         whichever delivery first lists it.
 
@@ -3383,9 +3407,10 @@ paths:
             is already recorded on it (`details.code` `reference_taken`, with
             the earlier refund's `amount_cents`, `currency_code`, `method` and
             `recorded_at` in `details.earlier` when the caller holds
-            `refunds.view`), or the sent
-            `expected_refundable` no longer matches the order (`details.code`
-            `refundable_changed`). Nothing was recorded.
+            `refunds.view`), the sent `expected_refundable` no longer matches
+            the order (`details.code` `refundable_changed`), or product credit
+            paid part of the order (`edit_credit_refund_unavailable`). Nothing
+            was recorded.
           content:
             application/json:
               schema:
@@ -3647,16 +3672,20 @@ paths:
             the current one is in `details.settlement`. `settlement_pending`:
             another settlement is running, or the card's answer is unknown.
             `settlement_voided`: this key's charge was released; use a new key.
-            `reference_taken`: a cash or external part's reference is already
-            recorded on the order, named in `details.earlier` when the caller
-            holds `refunds.view`; checked before the card is touched."
+            `edit_credit_refund_unavailable`: product credit paid part of the order,
+            so nothing is refunded yet. `reference_taken`: a cash or external
+            part's reference is already recorded on the order, named in
+            `details.earlier` when the caller holds `refunds.view`; checked
+            before the card is touched."
           content:
             application/json:
               schema:
                 "$ref": "#/components/schemas/ErrorResponse"
         '422':
           description: "`payment_declined`, `nothing_to_settle`,
-            `parts_exceed_balance`, `settlement_unavailable` with the reason in
+            `parts_exceed_balance`, `credit_unavailable` when the credit part
+            is more than the customer's product credit can pay,
+            `settlement_unavailable` with the reason in
             `details.reason`, or `request_mismatch` when the key was used with
             a different request; or the `Idempotency-Key` is missing. No money
             moved."
@@ -3865,7 +3894,8 @@ paths:
             another refund is running or, for a `keep`, has not settled, the
             refund is still being checked with
             the payment provider, the reference is already recorded on the
-            order, or a charge or refund of an earlier edit is still open. The
+            order, a charge or refund of an earlier edit is still open, or
+            product credit paid part of the order (`edit_credit_refund_unavailable`). The
             order was not cancelled.
           content:
             application/json:
