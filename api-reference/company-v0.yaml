@@ -5356,7 +5356,7 @@ components:
           format: date-time
         code:
           type: string
-          description: Machine code for the refusal, for example `payment_unconfirmed`, `next_bill_date_blackout` when a merchant caller picks a bill date on a blackout day, or `early_order_confirmation_required` when an earlier date from a shopper, or from a machine credential (a droplet, partner, company API or client token; rolling out per company), is not confirmed, or `late_order_confirmation_required` when an undone skip's billing time has passed and the request did not send `confirm_late_order` set to true. A customer JWT is never refused for a blackout day; its date is saved on the next open day.
+          description: Machine code for the refusal, for example `payment_unconfirmed`, `next_bill_date_blackout` when a merchant caller picks a bill date on a blackout day, or `early_order_confirmation_required` when an earlier date from a shopper, or from a machine credential (a droplet, partner, company API or client token; rolling out per company), is not confirmed, `late_order_confirmation_required` when an undone skip's billing time has passed and the request did not send `confirm_late_order` set to true, or `resume_date_changed` when a resume with no date picked would bill on another day than `expected_next_bill_date`. A customer JWT is never refused for a blackout day; its date is saved on the next open day.
         blocked_date:
           type: string
           format: date
@@ -5395,6 +5395,11 @@ components:
           format: date-time
           description: Present with `late_order_confirmation_required`. The skipped renewal's billing time the undo restores; confirmed, its order is placed at the next billing run.
           example: '2026-11-20T13:00:00Z'
+        resume_next_bill_date:
+          type: string
+          format: date-time
+          description: Present with `resume_date_changed`. The next bill time the resume would set now, the one to show before the caller confirms again.
+          example: '2026-11-14T09:27:31-05:00'
         payment_uuid:
           type: string
           description: Present with `payment_unconfirmed`. The payment to look up before charging again.
@@ -8455,7 +8460,7 @@ components:
           type:
             - array
             - 'null'
-          description: Only included if video_shopping_enabled is true and display_comments is true
+          description: Only included if video_shopping_enabled is true and display_comments is true. A comment's contact carries its contact details only for its owner (one who owns it through their member must still be an active rep of its company) or a caller signed in as an admin of the contact's company with the `contacts.view` permission there (an admin, a company or partner token whose role grants it, or a droplet whose scopes reach contacts), as the contacts endpoints require; any other caller gets only who the contact is.
           items:
             anyOf:
               - type: object
@@ -18377,6 +18382,10 @@ components:
                 - string
                 - number
                 - 'null'
+            cart_item_id:
+              type: integer
+              minimum: 1
+              description: The `id` of the line of the `cart_token` cart to create the subscription from. Optional. Every configuration of a bundle shares the bundle's `variant_id`, so a caller with several lines of one bundle in its cart and no `order_item_id` sends it to pick the line; it selects the source line and its `bundled_items`; the existing recurring pricing and tax rules still apply. Send that line's own `quantity`. A line that isn't on that cart is a `404`; a line of another variant, a free gift line, one other than the cart line `order_item_id` was built from, or any line when that order item records no cart line (orders from before the record), is a `422`. A number with a fraction is refused, not truncated.
             status:
               type:
                 - string
@@ -20647,6 +20656,10 @@ components:
                 Whether renewals redeem the customer's reward points before the
                 card charge. Only the two real booleans are accepted; truthy
                 shapes like `1` or `"true"` are rejected rather than coerced.
+
+                One opt-in covers the whole renewal order: points also pay
+                toward the subscriptions that renew on the same order with this
+                set to `false`.
               type:
                 - boolean
                 - 'null'
@@ -21762,7 +21775,10 @@ components:
             email:
               type: 'null'
             first_six_digits:
-              type: 'null'
+              description: Null for a VGS card. The leading digits of a card saved from Basis Theory.
+              type:
+                - string
+                - 'null'
             fluid:
               type: boolean
             fluid_pay_account_id:
@@ -21788,9 +21804,13 @@ components:
             test:
               type: boolean
             token:
-              type: string
+              description: The vault token of a VGS card. Null for a card saved from Basis Theory, whose vault token is never returned.
+              type:
+                - string
+                - 'null'
             token_provider:
               type: string
+              description: The vault that holds the card, `vgs` or `basis_theory`.
             updated_at:
               type: string
               format: date-time
@@ -23669,7 +23689,7 @@ components:
           type:
             - object
             - 'null'
-          description: The authoring contact's profile fields, not the full record, or null. Its token, a credential, is always null.
+          description: The authoring contact, or null. Its token, a credential, is always null. Its contact details (email, phone, address, IP and the other profile fields) go only to its owner (one who owns it through their member must still be an active rep of its company) or a caller signed in as an admin of the contact's company with the `contacts.view` permission there (an admin, a company or partner token whose role grants it, or a droplet whose scopes reach contacts), as the contacts endpoints require; any other caller gets only `id`, `token`, `first_name`, `last_name`, `full_name`, `avatar_url`, `status` and `discarded_at`.
     CompanyV0MediaReaction:
       type: object
       description: A reaction on a media item.
@@ -24764,6 +24784,182 @@ components:
         confirmation:
           description: A signed token that binds every term above. It is valid for one hour, and only the add for the same customer accepts it.
           type: string
+    SubscriptionShippingMethodsResponse:
+      description: The shipping methods a subscription can change to, for every subscription on its renewal order.
+      type: object
+      additionalProperties: false
+      required:
+        - subscription_tokens
+        - shipping_methods
+        - current_shipping_method_id
+        - currency_code
+        - price_basis
+        - free_shipping
+        - status
+        - meta
+      properties:
+        subscription_tokens:
+          description: Every subscription billing puts on the next renewal order with this one, this one included. A change covers all of them, and on the sealed renewal lane also any skipped or paused subscription that bills with them again later.
+          type: array
+          items:
+            type: string
+        shipping_methods:
+          description: The methods the order can change to, each priced for the whole order now.
+          type: array
+          items:
+            $ref: '#/components/schemas/SubscriptionProfileShippingMethod'
+        current_shipping_method_id:
+          description: The id of the method the order renews with now, or `null` when no listed method is the current one.
+          anyOf:
+            - type: string
+            - type: 'null'
+        currency_code:
+          description: The currency of every price.
+          type: string
+        price_basis:
+          description: |
+            `estimated` when the renewal quotes shipping again, so the price can
+            move by the renewal date. `charged` when the renewal charges the
+            price shown.
+          type: string
+          enum:
+            - estimated
+            - charged
+        free_shipping:
+          description: True when a free-shipping discount makes the renewal charge no shipping.
+          type: boolean
+        status:
+          description: The HTTP status code echoed in the response envelope.
+          type: integer
+          example: 200
+        meta:
+          $ref: '#/components/schemas/ApiResponseMeta'
+    SubscriptionShippingMethodChangePreviewResponse:
+      description: What a subscription's next renewal order would charge with another shipping method, and the confirmation the change takes back.
+      type: object
+      additionalProperties: false
+      required:
+        - subscription_tokens
+        - preview
+        - status
+        - meta
+      properties:
+        subscription_tokens:
+          description: Every subscription on the next renewal order, which the change would cover. On the sealed renewal lane the change also covers any skipped or paused subscription that bills with them again later; it is not listed.
+          type: array
+          items:
+            type: string
+        preview:
+          type: object
+          additionalProperties: false
+          required:
+            - shipping_method
+            - estimate
+            - confirmation
+          properties:
+            shipping_method:
+              description: The method the renewal would ship with, as `shipping-methods` lists it.
+              type: object
+              additionalProperties: false
+              required:
+                - id
+                - title
+                - price
+                - delivery_time_estimate
+              properties:
+                id:
+                  type: string
+                title:
+                  type: string
+                price:
+                  description: The price quoted now for the whole order, as a number.
+                  type: number
+                delivery_time_estimate:
+                  anyOf:
+                    - type: string
+                    - type: 'null'
+            estimate:
+              description: The next renewal's total with the new method. The amounts are decimal strings in `currency_code`; shipping and tax can move before the renewal, so show it as an estimate.
+              type: object
+              additionalProperties: false
+              required:
+                - subtotal
+                - discount_total
+                - shipping_amount
+                - tax_total
+                - tax_inclusive
+                - total
+                - currency_code
+                - calculated_at
+              properties:
+                subtotal:
+                  description: The items and paid milestone items before discounts.
+                  type: string
+                discount_total:
+                  description: The renewal discounts.
+                  type: string
+                shipping_amount:
+                  description: The shipping the order charges, zero when it is waived.
+                  type: string
+                tax_total:
+                  description: The tax on the order.
+                  type: string
+                tax_inclusive:
+                  description: True when the prices already carry `tax_total`, so `total` does not add it again.
+                  type: boolean
+                total:
+                  description: What the renewal charges, with tax and shipping, before any points the customer redeems.
+                  type: string
+                currency_code:
+                  description: The currency of every amount.
+                  type: string
+                calculated_at:
+                  description: When the quote was calculated.
+                  type: string
+                  format: date-time
+            confirmation:
+              description: Send it to `change-shipping-method` as `confirmation`. It binds the method and every term the quote read, so the change answers `409` when any of them changed in between. It expires after an hour.
+              type: string
+        status:
+          description: The HTTP status code echoed in the response envelope.
+          type: integer
+          example: 200
+        meta:
+          $ref: '#/components/schemas/ApiResponseMeta'
+    SubscriptionShippingMethodChangeResponse:
+      description: The shipping method every subscription on the renewal order now renews with.
+      type: object
+      additionalProperties: false
+      required:
+        - subscription_tokens
+        - shipping_method
+        - status
+        - meta
+      properties:
+        subscription_tokens:
+          description: Every subscription on the next renewal order, which now renews with the method. A skipped or paused subscription that the change also moved on the sealed renewal lane is not listed.
+          type: array
+          items:
+            type: string
+        shipping_method:
+          type: object
+          additionalProperties: false
+          required:
+            - id
+            - title
+          properties:
+            id:
+              type: string
+              example: '51834'
+            title:
+              type: string
+              example: Express Shipping
+        status:
+          description: The HTTP status code echoed in the response envelope.
+          type: integer
+          example: 200
+        meta:
+          $ref: '#/components/schemas/ApiResponseMeta'
     SubscriptionProfileShippingMethodChangePreviewResponse:
       description: |
         What an autoship profile's next renewal would charge with another
@@ -43819,6 +44015,32 @@ paths:
                           - boolean
                           - 'null'
                         description: Whether 3-D Secure is required. Always false for admin-created payment methods.
+                      card_entry:
+                        type: object
+                        description: |
+                          Present only while the vault mode sends new cards to Basis Theory
+                          for this company, and never for a company of isolated payment
+                          tokens, whose card add refuses a Basis Theory card. Tokenize the
+                          card with the public key and tenant id, and send
+                          `token_provider: basis_theory` with the `token` and `cvv_token` it
+                          gives when creating the payment method. Both values are public by
+                          design. Same shape as `card_entry` on `GET /api/fluid_pay/vault`.
+                          A client that does not know the key keeps the VGS form, and the
+                          card it saves is a VGS card.
+                        required:
+                          - provider
+                          - public_key
+                          - tenant_id
+                        properties:
+                          provider:
+                            type: string
+                            enum:
+                              - basis_theory
+                          public_key:
+                            type: string
+                          tenant_id:
+                            type: string
+                        additionalProperties: false
               example:
                 status: ok
                 vault:
@@ -55264,6 +55486,20 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/StandardUnauthorizedResponse'
+        '404':
+          description: A record the request names is not found, such as the `cart_token` cart, or a `cart_item_id` that is not a line of that cart. The error names what was not found. No subscription is created.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StandardErrorResponse'
+              example:
+                error_message: not found
+                errors:
+                  cart_item_id:
+                    - not found
+                meta:
+                  request_id: 5eb6aa44-3e09-464a-a44b-dfab869c611c
+                  timestamp: '2026-12-18T12:00:00Z'
         '409':
           description: Every line of the `subscription_terms_acceptance_id` with the subscription's plan, variant and quantity already backs a subscription. `meta.subscription_id` names the subscription that holds the line. No subscription is created.
           content:
@@ -57495,6 +57731,298 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/SubscriptionProfileErrorResponse'
+  /api/subscriptions/{token}/shipping-methods:
+    post:
+      x-fluid-audience: company
+      x-fluid-lint-exempt: Nested under the existing unversioned /api/subscriptions/{token} routes beside /profile and /discounts, which the fluid-admin subscription detail page calls; a dated path would need a dated subscriptions controller, a separate change (doc/plans/subscription-pro.md, section 4.8).
+      summary: List a subscription's shipping methods
+      tags:
+        - subscriptions
+      operationId: commerce_v0_list_subscription_shipping_methods
+      description: |
+        Lists the shipping methods the subscription can change to, each priced
+        now for its whole renewal order, to its address and in its currency.
+        Nothing is written. A change covers every subscription billing puts on
+        the same renewal order, listed in `subscription_tokens`, so a bundle is
+        never split into two orders with two shipping charges. It does not
+        need the company to offer Subscription Pro autoship profiles.
+
+        `price_basis` says whether the renewal charges the price shown or
+        quotes it again. It is a POST because the quote builds a working cart.
+        Requires an admin or a client credential with the subscription scopes: the
+        `subscriptions` view permission to list, update to preview or change.
+        The lifecycle notes credit the admin. Returns `404` when the subscription
+        is not the company's, and `401` when unauthenticated.
+      security:
+        - bearer_auth: []
+      parameters:
+        - name: token
+          in: path
+          required: true
+          description: A subscription of the company.
+          schema:
+            type: string
+      responses:
+        '200':
+          description: The methods the subscription's renewal order can change to.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SubscriptionShippingMethodsResponse'
+              example:
+                subscription_tokens:
+                  - sb_7Qm2VxK9pRtL4wNc8HzJdF
+                  - sb_4Mw9Tc2Kd7Rx5Hb8Lq3Pn
+                shipping_methods:
+                  - id: '51833'
+                    title: Standard Shipping
+                    price: '7.95'
+                    delivery_time_estimate: 3-5 business days
+                  - id: '51834'
+                    title: Express Shipping
+                    price: '14.95'
+                    delivery_time_estimate: 1-2 business days
+                current_shipping_method_id: '51833'
+                currency_code: USD
+                price_basis: estimated
+                free_shipping: false
+                status: 200
+                meta:
+                  request_uuid: 4e8b2c61-9d7a-4f30-b5e1-3a6c8d2f7b19
+                  timestamp: '2026-12-18T14:05:22Z'
+        '401':
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StandardUnauthorizedResponse'
+        '403':
+          description: Not an admin or a client credential with the subscription scopes, or missing the subscriptions permission (view to list, update to preview or change).
+          content:
+            application/json:
+              schema:
+                anyOf:
+                  - $ref: '#/components/schemas/ApiErrorResponse'
+                  - $ref: '#/components/schemas/StandardErrorResponse'
+        '404':
+          description: The subscription is not one this caller may change.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiErrorResponse'
+        '422':
+          description: Invalid parameters, or the request was refused. Nothing was written; the reason is in `error.message` and `error.details`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiErrorResponse'
+  /api/subscriptions/{token}/change-shipping-method/preview:
+    post:
+      x-fluid-audience: company
+      x-fluid-lint-exempt: Nested under the existing unversioned /api/subscriptions/{token} routes beside /profile and /discounts, which the fluid-admin subscription detail page calls; a dated path would need a dated subscriptions controller, a separate change (doc/plans/subscription-pro.md, section 4.8).
+      summary: Preview a subscription's shipping method change
+      tags:
+        - subscriptions
+      operationId: commerce_v0_preview_subscription_shipping_method_change
+      description: |
+        Prices the subscription's next renewal order with another listed
+        shipping method, with tax and shipping, and signs what it showed.
+        Nothing is written. Only a subscription that renews on the sealed
+        renewal lane previews a change; on the legacy lane the change applies
+        without one, and this answers `422`. If an input of the price changes
+        while it is priced, such as the discounts, the shipping methods and
+        their rates, or the country or currency settings, this answers `409`;
+        preview again. The change reads the subscriptions again and compares
+        them with what the preview signed. Send
+        `preview.confirmation` to `change-shipping-method`.
+        Requires an admin or a client credential with the subscription scopes: the
+        `subscriptions` view permission to list, update to preview or change.
+        The lifecycle notes credit the admin. Returns `404` when the subscription
+        is not the company's, and `401` when unauthenticated.
+      security:
+        - bearer_auth: []
+      parameters:
+        - name: token
+          in: path
+          required: true
+          description: A subscription of the company.
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            example:
+              shipping_method_id: '51834'
+            schema:
+              type: object
+              required:
+                - shipping_method_id
+              properties:
+                shipping_method_id:
+                  description: The id of a method `shipping-methods` lists.
+                  type: string
+                  maxLength: 255
+                  pattern: '[^\u0009-\u000D\u0020\u0085\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000]'
+      responses:
+        '200':
+          description: The next renewal's total with the method, and the confirmation.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SubscriptionShippingMethodChangePreviewResponse'
+              example:
+                subscription_tokens:
+                  - sb_7Qm2VxK9pRtL4wNc8HzJdF
+                preview:
+                  shipping_method:
+                    id: '51834'
+                    title: Express Shipping
+                    price: 14.95
+                    delivery_time_estimate: 1-2 business days
+                  estimate:
+                    subtotal: '54.99'
+                    discount_total: '0.0'
+                    shipping_amount: '14.95'
+                    tax_total: '3.3'
+                    tax_inclusive: false
+                    total: '73.24'
+                    currency_code: USD
+                    calculated_at: '2026-12-18T14:05:21Z'
+                  confirmation: eyJfcmFpbHMiOnsiZGF0YSI6eyJzaGlwcGluZ19tZXRob2RfaWQiOiI1MTgzNCJ9fX0=--3c1f
+                status: 200
+                meta:
+                  request_uuid: 4e8b2c61-9d7a-4f30-b5e1-3a6c8d2f7b19
+                  timestamp: '2026-12-18T14:05:22Z'
+        '401':
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StandardUnauthorizedResponse'
+        '403':
+          description: Not an admin or a client credential with the subscription scopes, or missing the subscriptions permission (view to list, update to preview or change).
+          content:
+            application/json:
+              schema:
+                anyOf:
+                  - $ref: '#/components/schemas/ApiErrorResponse'
+                  - $ref: '#/components/schemas/StandardErrorResponse'
+        '404':
+          description: The subscription is not one this caller may change.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiErrorResponse'
+        '409':
+          description: An input of the price changed while the total was priced, such as the discounts, the shipping methods and their rates, or the country or currency settings. Nothing was written; preview again. The change reads the subscriptions again and compares them with what the preview signed, so a change to them after the preview is refused there.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiErrorResponse'
+        '422':
+          description: Invalid parameters, or the request was refused. Nothing was written; the reason is in `error.message` and `error.details`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiErrorResponse'
+  /api/subscriptions/{token}/change-shipping-method:
+    post:
+      x-fluid-audience: company
+      x-fluid-lint-exempt: Nested under the existing unversioned /api/subscriptions/{token} routes beside /profile and /discounts, which the fluid-admin subscription detail page calls; a dated path would need a dated subscriptions controller, a separate change (doc/plans/subscription-pro.md, section 4.8).
+      summary: Change a subscription's shipping method
+      tags:
+        - subscriptions
+      operationId: commerce_v0_change_subscription_shipping_method
+      description: |
+        Ships every subscription on the subscription's renewal order with a
+        listed method from the next renewal. On the legacy renewal lane the
+        stored shipping snapshot changes at once. On the sealed lane the
+        request needs the `confirmation` a preview returned; a missing one is
+        `422`, and one the rows no longer match is `409`.
+        Requires an admin or a client credential with the subscription scopes: the
+        `subscriptions` view permission to list, update to preview or change.
+        The lifecycle notes credit the admin. Returns `404` when the subscription
+        is not the company's, and `401` when unauthenticated.
+      security:
+        - bearer_auth: []
+      parameters:
+        - name: token
+          in: path
+          required: true
+          description: A subscription of the company.
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            example:
+              shipping_method_id: '51834'
+              confirmation: eyJfcmFpbHMiOnsiZGF0YSI6eyJzaGlwcGluZ19tZXRob2RfaWQiOiI1MTgzNCJ9fX0=--3c1f
+            schema:
+              type: object
+              required:
+                - shipping_method_id
+              properties:
+                shipping_method_id:
+                  description: The id of a method `shipping-methods` lists.
+                  type: string
+                  maxLength: 255
+                  pattern: '[^\u0009-\u000D\u0020\u0085\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000]'
+                confirmation:
+                  description: The `preview.confirmation` a preview returned. Required on the sealed renewal lane.
+                  type: string
+      responses:
+        '200':
+          description: The method every subscription on the renewal order now renews with.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SubscriptionShippingMethodChangeResponse'
+              example:
+                subscription_tokens:
+                  - sb_7Qm2VxK9pRtL4wNc8HzJdF
+                  - sb_4Mw9Tc2Kd7Rx5Hb8Lq3Pn
+                shipping_method:
+                  id: '51834'
+                  title: Express Shipping
+                status: 200
+                meta:
+                  request_uuid: 4e8b2c61-9d7a-4f30-b5e1-3a6c8d2f7b19
+                  timestamp: '2026-12-18T14:05:22Z'
+        '401':
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StandardUnauthorizedResponse'
+        '403':
+          description: Not an admin or a client credential with the subscription scopes, or missing the subscriptions permission (view to list, update to preview or change).
+          content:
+            application/json:
+              schema:
+                anyOf:
+                  - $ref: '#/components/schemas/ApiErrorResponse'
+                  - $ref: '#/components/schemas/StandardErrorResponse'
+        '404':
+          description: The subscription is not one this caller may change.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiErrorResponse'
+        '409':
+          description: The preview no longer holds, or the confirmation is not valid for this method. Nothing was written; preview again.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiErrorResponse'
+        '422':
+          description: Invalid parameters, or the request was refused. Nothing was written; the reason is in `error.message` and `error.details`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiErrorResponse'
   /api/subscriptions/{token}/profile/shipping-methods:
     post:
       x-fluid-audience: company
@@ -60078,6 +60606,13 @@ paths:
             type: string
             format: date
           required: false
+        - name: expected_next_bill_date
+          in: query
+          required: false
+          description: 'The `resume_next_bill_date` the caller was shown, sent back as it was given, for a resume without `next_bill_date`. When the resume would bill on another day in the subscription''s timezone, nothing changes and the answer is 422 with `meta.code` `resume_date_changed` and the new `meta.resume_next_bill_date`. Read only when a paused subscription resumes: not read when `next_bill_date` is sent, or when a past-due subscription whose payment retries ran out is resumed.'
+          schema:
+            type: string
+            format: date-time
         - name: confirm_early_order
           in: query
           schema:
