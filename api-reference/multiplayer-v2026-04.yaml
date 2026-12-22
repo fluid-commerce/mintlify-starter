@@ -624,7 +624,7 @@ paths:
         - Cowork tasks
       x-fluid-audience: company
       summary: Submit standalone company work
-      description: Requires an authenticated person who is a company admin with multiplayer_tasks.create or the existing application_themes.update permission. Company and creator come from the authenticated session. No theme, template, or pin is required. An identical client_id submission returns the stored task; a conflicting submission returns 409, and a deleted identity returns 410.
+      description: Requires an authenticated person who is a company admin with multiplayer_tasks.create or the existing application_themes.update permission. Company and creator come from the authenticated session. No theme, template, or pin is required. An identical client_id submission returns the stored task; a conflicting submission returns 409, and a deleted identity returns 410. An optional plan is written as the ticket's first plan revision.
       security:
         - bearer_auth: []
       requestBody:
@@ -669,6 +669,25 @@ paths:
                       format: date
                       pattern: ^\d{4}-\d{2}-\d{2}$
                       description: 'The calendar day the work is due, as YYYY-MM-DD, or null for no due date. A day and not an instant, so it carries no time zone. Anything that is not a real calendar day, such as 2026-02-30 or a word like friday, is refused with 422. It is written with the work only: an identical client_id submission returns the stored task with whatever due date it has since been given.'
+                    plan:
+                      type: array
+                      minItems: 2
+                      maxItems: 8
+                      description: The ticket's plan, two to eight steps in order. It becomes the plan's first revision, with the person as its author. Surrounding whitespace is dropped from each step's text. Only a company with Cowork may send one. A retry with the same client_id is the same submission only when its plan equals the one the ticket was created with; a retry that sends no plan is matched as before.
+                      items:
+                        type: object
+                        required:
+                          - title
+                          - outcome
+                        properties:
+                          title:
+                            type: string
+                            maxLength: 120
+                            description: What the step is. Surrounding whitespace is dropped and must leave text.
+                          outcome:
+                            type: string
+                            maxLength: 300
+                            description: What the step looks like done. Surrounding whitespace is dropped and must leave text.
       responses:
         '201':
           description: The newly created or identically retried task.
@@ -728,8 +747,14 @@ paths:
           description: Authentication is required.
         '403':
           description: A user session, company admin status, and task-creation permission are required.
+        '404':
+          description: The submission carries a plan and the company does not have Cowork, the same answer the plan routes give. Nothing is written.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '409':
-          description: The client identity belongs to a different submission. The current task is included only for its original submitter.
+          description: The client identity belongs to a different submission, including a retry whose plan differs from the plan the ticket was created with. The current task is included only for its original submitter.
           content:
             application/json:
               schema:
@@ -1036,6 +1061,20 @@ paths:
                     description: 'The people on the ticket: its comment channel''s active seats among the company''s eligible admins, ordered by name. Absent while the company does not have Cowork.'
                     items:
                       $ref: '#/components/schemas/TaskPerson'
+                  plan_revision:
+                    type: integer
+                    minimum: 0
+                    description: The ticket's plan revision, 0 before any revision is recorded. Present only for a company with Cowork on.
+                  plan_approval:
+                    description: The approved plan revision, who approved it and when, or null while no revision is approved. Present only for a company with Cowork on.
+                    oneOf:
+                      - $ref: '#/components/schemas/TaskPlanApproval'
+                      - type: 'null'
+                  step_checks:
+                    type: array
+                    description: The ticket's plan steps checked off, oldest first. Present only for a company with Cowork on.
+                    items:
+                      $ref: '#/components/schemas/TaskStepCheck'
                   status:
                     const: 200
                   meta:
@@ -1756,6 +1795,133 @@ paths:
           description: The tag is not a supported key (none is), or the observed version is invalid.
           content:
             application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /api/v202604/multiplayer/tasks/{id}/step-checks:
+    put:
+      operationId: modifyMultiplayerTaskStepCheck
+      tags:
+        - Cowork tasks
+      x-fluid-audience: company
+      summary: Check a step of the work's plan off or back on
+      description: 'Requires a user session with both multiplayer_tasks.update (or the existing application_themes.update permission) and multiplayer_tasks.view (or the existing application_themes.view permission), and the company''s COWORK feature flag. Names a step of the ticket''s plan by its words and which occurrence of those words it is (nth, from 0), and checks it off with done: true or back on with done: false. Putting the same check twice is one check and keeps the first checker and time; unchecking a step that is not checked changes nothing. A ticket without a plan matches the words in its description. It takes no task version: a tick does not change the task and must not conflict with an edit someone has open. It may carry the plan revision it was made against: a plan that has changed since is a conflict, answered with the current task. Work in another company, deleted work, and an unknown id all answer the same not-found; work deleted after that read answers 410.'
+      security:
+        - bearer_auth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: The task UUID returned at creation or in a task page.
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            example:
+              step_check:
+                step: Set the price
+                nth: 0
+                done: true
+            schema:
+              type: object
+              required:
+                - step_check
+              properties:
+                step_check:
+                  type: object
+                  required:
+                    - step
+                    - done
+                  properties:
+                    step:
+                      type: string
+                      minLength: 1
+                      maxLength: 500
+                      description: The step's words, as its plan title or the words in the description. Surrounding whitespace is stripped and must leave text.
+                    nth:
+                      type: integer
+                      minimum: 0
+                      description: Which occurrence of those words is the step, from 0. Defaults to 0, the first.
+                    plan_revision:
+                      type: integer
+                      minimum: 0
+                      description: The ticket's plan_revision the client read. When sent and the plan has changed since, the check is refused with a conflict and the current task. Leave it out to check regardless of plan edits.
+                    done:
+                      type: boolean
+                      description: true to check the step off, false to uncheck it.
+      responses:
+        '200':
+          description: The ticket's checked plan steps, oldest first. The task did not change, so no task card is drawn.
+          content:
+            application/json:
+              example:
+                step_checks:
+                  - id: 01a1d0e4-22df-7ea1-86c0-2fe24a6081d3
+                    step: Set the price
+                    nth: 0
+                    by_mist: false
+                    checked_at: '2026-11-12T17:52:54Z'
+                    checked_by:
+                      id: '433400890'
+                      name: User Acme
+                      kind: user
+                status: 200
+                meta:
+                  request_uuid: null
+                  timestamp: '2026-11-12T17:52:54Z'
+              schema:
+                type: object
+                required:
+                  - step_checks
+                  - status
+                  - meta
+                properties:
+                  step_checks:
+                    type: array
+                    description: The ticket's checked plan steps, oldest first.
+                    items:
+                      $ref: '#/components/schemas/TaskStepCheck'
+                  status:
+                    const: 200
+                  meta:
+                    $ref: '#/components/schemas/Meta'
+        '401':
+          description: Authentication is required.
+        '403':
+          description: A user session, company admin status, and both planning (multiplayer_tasks.update) and read (multiplayer_tasks.view) permissions are required.
+        '404':
+          description: The task is unavailable in this company, or the signed-in company does not have Cowork.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: The plan changed since the plan_revision the request named. `error.details` carries the current task and its plan_revision, so the client can refresh and retry.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StepCheckPlanConflictError'
+        '410':
+          description: The task was deleted after it was read and before the check landed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          description: The step is not on the ticket (`details.type` is `unknown_step`), or the request body is invalid.
+          content:
+            application/json:
+              example:
+                error:
+                  message: That step is not on this ticket
+                  details:
+                    type: unknown_step
+                status: 422
+                meta:
+                  request_uuid: null
+                  timestamp: '2026-11-12T17:52:54Z'
               schema:
                 $ref: '#/components/schemas/Error'
   /api/v202604/multiplayer/tasks/{id}/agency-requests:
@@ -4505,6 +4671,399 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+  /api/v202604/multiplayer/tasks/{id}/plan:
+    put:
+      operationId: modifyMultiplayerTaskPlan
+      tags:
+        - Cowork tasks
+      x-fluid-audience: company
+      summary: Rewrite the plan of the company's work
+      description: 'Requires a user session with multiplayer_tasks.update or the existing application_themes.update permission, and the company''s COWORK feature flag. Replaces the ticket''s plan with two to eight steps, each with a title and an outcome; surrounding whitespace is dropped from each step''s text. Every version is kept as a plan revision, with the person as its author, and the edit clears any approval: an approved plan that changed is no longer approved. Work a run holds keeps the plan it was given, and work still carrying a finished run''s result is refused until a status decision lets go of that run. The plan is part of the content Mist assesses, so an edit is read again. The version the client observed is compared with the stored one, so an edit made against a stale view is refused and answered with the current task instead of merged. Work in another company, deleted work, and an unknown id all answer the same not-found.'
+      security:
+        - bearer_auth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: The task UUID returned at creation or in a task page.
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            example:
+              plan:
+                steps:
+                  - title: Set the price
+                    outcome: The serum costs $52
+                  - title: Schedule the launch
+                    outcome: It goes live on Oct 14
+                expected_version: 0
+            schema:
+              type: object
+              required:
+                - plan
+              properties:
+                plan:
+                  type: object
+                  required:
+                    - steps
+                    - expected_version
+                  properties:
+                    steps:
+                      type: array
+                      minItems: 2
+                      maxItems: 8
+                      description: The plan's steps, in order.
+                      items:
+                        type: object
+                        required:
+                          - title
+                          - outcome
+                        properties:
+                          title:
+                            type: string
+                            maxLength: 120
+                            description: What the step is. Surrounding whitespace is dropped and must leave text.
+                          outcome:
+                            type: string
+                            maxLength: 300
+                            description: What the step looks like done. Surrounding whitespace is dropped and must leave text.
+                    expected_version:
+                      type: integer
+                      minimum: 0
+                      description: The task version the client observed. A mismatch is a conflict.
+      responses:
+        '200':
+          description: The task with its new plan revision and no approval.
+          content:
+            application/json:
+              example:
+                task:
+                  id: 9271f7b9-237c-5dbe-ab78-f866652d747a
+                  agency: null
+                  agency_join_request: null
+                  agency_request: null
+                  assignee: null
+                  assigner: null
+                  board_position: null
+                  board_position_at_ms: null
+                  category: null
+                  client_id: acme-videos
+                  company_id: 96778814
+                  conversation_id: null
+                  created_at: '2026-11-12T17:50:31Z'
+                  creator_id: 433400890
+                  description: All of it
+                  due_on: null
+                  kind: null
+                  lock_version: 2
+                  merged_from: []
+                  merged_into: null
+                  mist_confidence:
+                    state: out_of_date
+                    assessment_id: 01a1d0e3-c397-77e9-b344-2f41c8a60e29
+                    score: 5
+                    band: green
+                    summary: Why it scored so.
+                    concerns: []
+                    raise_by: []
+                    assessed_at: '2026-11-12T17:52:30.102Z'
+                  plan:
+                    - title: Set the price
+                      outcome: The serum costs $52
+                    - title: Schedule the launch
+                      outcome: It goes live on Oct 14
+                  priority: null
+                  run_id: null
+                  run_thread_id: null
+                  source_threads: []
+                  status: open
+                  status_editable: true
+                  tags: []
+                  title: Rebuild checkout
+                  updated_at: '2026-11-12T17:52:30Z'
+                plan_revision: 2
+                plan_approval: null
+                status: 200
+                meta:
+                  request_uuid: null
+                  timestamp: '2026-11-12T17:52:30Z'
+              schema:
+                type: object
+                required:
+                  - task
+                  - plan_revision
+                  - plan_approval
+                  - status
+                  - meta
+                properties:
+                  task:
+                    $ref: '#/components/schemas/Task'
+                  plan_revision:
+                    type: integer
+                    minimum: 0
+                    description: The ticket's plan revision after the edit.
+                  plan_approval:
+                    description: The approved plan revision, or null after an edit cleared the approval.
+                    oneOf:
+                      - $ref: '#/components/schemas/TaskPlanApproval'
+                      - type: 'null'
+                  status:
+                    const: 200
+                  meta:
+                    $ref: '#/components/schemas/Meta'
+        '401':
+          description: Authentication is required.
+        '403':
+          description: A user session, company admin status, and planning permission are required. A token Mist or a cloud run holds for the person is refused, because a plan revision names a person as its author and an approval is a person's sign-off.
+        '404':
+          description: The task is unavailable in this company, or the signed-in company does not have Cowork.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: The task changed since the client read it. The current task is included.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ConflictError'
+        '422':
+          description: The steps are not a plan of two to eight steps with a title and an outcome of non-blank, storable text, the observed version is invalid, Mist is running the work, or a finished run's result is still on it.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /api/v202604/multiplayer/tasks/{id}/plan/approval:
+    put:
+      operationId: approveMultiplayerTaskPlan
+      tags:
+        - Cowork tasks
+      x-fluid-audience: company
+      summary: Approve a revision of the work's plan
+      description: Requires a user session with multiplayer_tasks.update or the existing application_themes.update permission, and the company's COWORK feature flag. Approves one revision of the ticket's plan, recording who approved it and when. Approving a revision other than the plan's current revision is a conflict, so an approval never silently approves a plan the person did not read; approving the current revision again changes nothing and does not bump the task's version. A ticket with no plan, or a plan from before revisions were kept, has no revision to approve. The approval does not change the content Mist assesses. The version the client observed is compared with the stored one, so an approval made against a stale view is refused and answered with the current task instead of merged. Work in another company, deleted work, and an unknown id all answer the same not-found.
+      security:
+        - bearer_auth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: The task UUID returned at creation or in a task page.
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            example:
+              approval:
+                plan_revision: 1
+                expected_version: 1
+            schema:
+              type: object
+              required:
+                - approval
+              properties:
+                approval:
+                  type: object
+                  required:
+                    - plan_revision
+                    - expected_version
+                  properties:
+                    plan_revision:
+                      type: integer
+                      minimum: 1
+                      description: The plan revision to approve. It must be the plan's current revision.
+                    expected_version:
+                      type: integer
+                      minimum: 0
+                      description: The task version the client observed. A mismatch is a conflict.
+      responses:
+        '200':
+          description: The task with its plan approval.
+          content:
+            application/json:
+              example:
+                task:
+                  id: 9271f7b9-237c-5dbe-ab78-f866652d747a
+                  agency: null
+                  agency_join_request: null
+                  agency_request: null
+                  assignee: null
+                  assigner: null
+                  board_position: null
+                  board_position_at_ms: null
+                  category: null
+                  client_id: acme-videos
+                  company_id: 96778814
+                  conversation_id: null
+                  created_at: '2026-11-12T17:50:31Z'
+                  creator_id: 433400890
+                  description: All of it
+                  due_on: null
+                  kind: null
+                  lock_version: 2
+                  merged_from: []
+                  merged_into: null
+                  mist_confidence:
+                    state: out_of_date
+                    assessment_id: 01a1d0e3-c397-77e9-b344-2f41c8a60e29
+                    score: 5
+                    band: green
+                    summary: Why it scored so.
+                    concerns: []
+                    raise_by: []
+                    assessed_at: '2026-11-12T17:52:30.102Z'
+                  plan:
+                    - title: Set the price
+                      outcome: The serum costs $52
+                    - title: Schedule the launch
+                      outcome: It goes live on Oct 14
+                  priority: null
+                  run_id: null
+                  run_thread_id: null
+                  source_threads: []
+                  status: open
+                  status_editable: true
+                  tags: []
+                  title: Rebuild checkout
+                  updated_at: '2026-11-12T17:52:30Z'
+                plan_revision: 1
+                plan_approval:
+                  revision: 1
+                  approved_by:
+                    id: '433400890'
+                    name: User Acme
+                    kind: user
+                  approved_at: '2026-11-12T17:52:54Z'
+                status: 200
+                meta:
+                  request_uuid: null
+                  timestamp: '2026-11-12T17:52:54Z'
+              schema:
+                type: object
+                required:
+                  - task
+                  - plan_revision
+                  - plan_approval
+                  - status
+                  - meta
+                properties:
+                  task:
+                    $ref: '#/components/schemas/Task'
+                  plan_revision:
+                    type: integer
+                    minimum: 0
+                    description: The ticket's plan revision.
+                  plan_approval:
+                    description: The approved plan revision, or null while none is approved.
+                    oneOf:
+                      - $ref: '#/components/schemas/TaskPlanApproval'
+                      - type: 'null'
+                  status:
+                    const: 200
+                  meta:
+                    $ref: '#/components/schemas/Meta'
+        '401':
+          description: Authentication is required.
+        '403':
+          description: A user session, company admin status, and planning permission are required. A token Mist or a cloud run holds for the person is refused, because a plan revision names a person as its author and an approval is a person's sign-off.
+        '404':
+          description: The task is unavailable in this company, or the signed-in company does not have Cowork.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: The task changed since the client read it, or the revision named is not the plan's current revision. The current task is included.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ConflictError'
+        '422':
+          description: The ticket's plan has no revision to approve, or the request body is invalid.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /api/v202604/multiplayer/tasks/{id}/plan/revisions:
+    get:
+      operationId: listMultiplayerTaskPlanRevisions
+      tags:
+        - Cowork tasks
+      x-fluid-audience: company
+      summary: List the plan revisions of the company's work
+      description: Requires a user session with multiplayer_tasks.view or the existing application_themes.view permission, and the company's COWORK feature flag. Returns the ticket's plan revisions newest first, at most 50, with no paging. Work in another company, deleted work, and an unknown id all answer the same not-found.
+      security:
+        - bearer_auth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: The task UUID returned at creation or in a task page.
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: The ticket's plan revisions, newest first.
+          content:
+            application/json:
+              example:
+                plan_revisions:
+                  - revision: 1
+                    steps:
+                      - title: Set the price
+                        outcome: The serum costs $52
+                      - title: Schedule the launch
+                        outcome: It goes live on Oct 14
+                    source: person
+                    author:
+                      id: '433400890'
+                      name: User Acme
+                      kind: user
+                    approved_by:
+                      id: '433400890'
+                      name: User Acme
+                      kind: user
+                    approved_at: '2026-11-12T17:53:10Z'
+                    feedback: null
+                    created_at: '2026-11-12T17:52:54Z'
+                status: 200
+                meta:
+                  request_uuid: null
+                  timestamp: '2026-11-12T17:52:54Z'
+              schema:
+                type: object
+                required:
+                  - plan_revisions
+                  - status
+                  - meta
+                properties:
+                  plan_revisions:
+                    type: array
+                    maxItems: 50
+                    description: The ticket's plan revisions, newest first.
+                    items:
+                      $ref: '#/components/schemas/TaskPlanRevision'
+                  status:
+                    const: 200
+                  meta:
+                    $ref: '#/components/schemas/Meta'
+        '401':
+          description: Authentication is required.
+        '403':
+          description: A user session, company admin status, and read permission are required.
+        '404':
+          description: The task is unavailable in this company, or the signed-in company does not have Cowork.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
   /api/v202604/multiplayer/tasks/{id}/channel:
     post:
       operationId: openMultiplayerTaskChannel
@@ -4617,6 +5176,7 @@ paths:
                 people:
                   - id: 433400890
                     name: Admin Acme
+                    recipient_id: 510000123
                 status: 200
                 meta:
                   request_uuid: null
@@ -6511,6 +7071,7 @@ paths:
                   unchecked: []
                   evidence: []
                   cap_reasons: []
+                  step_verdicts: []
                   reopenable: false
                   created_at: '2026-12-08T21:10:00Z'
                 status: 202
@@ -6554,6 +7115,136 @@ paths:
                 $ref: '#/components/schemas/Error'
         '503':
           description: The check could not be saved or queued now; nothing is running. Retry with a new client id.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /api/v202604/multiplayer/tasks/{task_id}/results:
+    post:
+      operationId: createMultiplayerTaskResult
+      tags:
+        - Mist runs
+      x-fluid-audience: company
+      summary: Store the outcome record of a build in a chat
+      description: 'Requires a user session with multiplayer_tasks.update or the existing application_themes.update permission, mist.view, and Cowork enabled for the company. Stores the outcome record of a build Mist did in the caller''s chat for the ticket, so Check the work can read it. A result is accepted only when all of these hold: the chat is the caller''s own, the chat''s ticket (its own context, or else the newest send that named it) is this ticket, the caller has multiplayer_tasks.update, and the message is on the chat''s current path. Ordinary chats are never tied to tickets: a chat is linked only when it explicitly names the ticket in its own context or a send in it, and only an outcome record is stored: what each write did (tool, outcome and its one-line line) and up to 3 page URLs, never the chat''s messages, text, prompts or tool inputs beyond a page URL. Nothing on the task or the chat names the chat; deleting the chat unlinks the result by setting its mist_chat_id to null and keeps it. A repeat with the same task, chat and message recomputes the record from the chat''s current path and answers it with 200; if the message left the path, the chat''s ticket is no longer this one, the request was edited since, or there are no outcomes now, the stored row is answered unchanged with 200. A deleted chat or task still refuses. A new chat or message with no write outcomes after it is refused as no_outcomes.'
+      security:
+        - bearer_auth: []
+      parameters:
+        - name: task_id
+          in: path
+          required: true
+          description: The task UUID.
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            example:
+              result:
+                mist_chat_id: 01a1d0e4-13ce-7f3d-b6ee-d542ee438766
+                from_message_id: 01a1d0e4-13ce-7f3d-b6ee-d542ee438767
+            schema:
+              type: object
+              required:
+                - result
+              properties:
+                result:
+                  type: object
+                  required:
+                    - mist_chat_id
+                    - from_message_id
+                  properties:
+                    mist_chat_id:
+                      type: string
+                      format: uuid
+                      description: The UUID of the caller's chat the build ran in.
+                    from_message_id:
+                      type: string
+                      format: uuid
+                      description: The UUID of the caller's message in that chat the build started from.
+      responses:
+        '200':
+          description: The stored result, refreshed from the chat's current path by a repeated request with the same identity.
+          content:
+            application/json:
+              example:
+                result:
+                  id: 01a1d0e4-13ce-7f3d-b6ee-d542ee438768
+                  created_by: 433400890
+                  outcomes:
+                    - tool: set_product_price
+                      outcome: done
+                      line: Price set to $25
+                  pages:
+                    - /shop
+                  created_at: '2026-12-18T21:10:00Z'
+                status: 200
+                meta:
+                  request_uuid: null
+                  timestamp: '2026-12-18T21:10:00Z'
+              schema:
+                type: object
+                required:
+                  - result
+                  - status
+                  - meta
+                properties:
+                  result:
+                    $ref: '#/components/schemas/ChatResult'
+                  status:
+                    const: 200
+                  meta:
+                    $ref: '#/components/schemas/Meta'
+        '201':
+          description: The stored result.
+          content:
+            application/json:
+              example:
+                result:
+                  id: 01a1d0e4-13ce-7f3d-b6ee-d542ee438768
+                  created_by: 433400890
+                  outcomes:
+                    - tool: set_product_price
+                      outcome: done
+                      line: Price set to $25
+                  pages:
+                    - /shop
+                  created_at: '2026-12-18T21:10:00Z'
+                status: 201
+                meta:
+                  request_uuid: null
+                  timestamp: '2026-12-18T21:10:00Z'
+              schema:
+                type: object
+                required:
+                  - result
+                  - status
+                  - meta
+                properties:
+                  result:
+                    $ref: '#/components/schemas/ChatResult'
+                  status:
+                    const: 201
+                  meta:
+                    $ref: '#/components/schemas/Meta'
+        '403':
+          description: A user session, company admin status, the task update grant, and mist.view are required.
+        '404':
+          description: The task is unavailable in this company, or Cowork is not enabled.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '410':
+          description: The task was deleted while the result was being stored.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          description: Invalid parameters, an unknown, deleted or another person's chat or message, a chat whose ticket is not this one (not_this_tickets_chat), a message not on the chat's current path (not_on_the_path), a chat with no write outcomes after the message (no_outcomes), or an outcome record that cannot be saved. details.type names the reason.
           content:
             application/json:
               schema:
@@ -10258,6 +10949,61 @@ components:
         type: string
         format: uuid
   schemas:
+    ChatResult:
+      type: object
+      additionalProperties: false
+      description: 'The outcome record of a build Mist did in a chat for a ticket: what each write did and up to three page URLs, never the chat''s messages, text, prompts or tool inputs beyond a page URL.'
+      required:
+        - id
+        - created_by
+        - outcomes
+        - pages
+        - created_at
+      properties:
+        id:
+          type: string
+          format: uuid
+        created_by:
+          type:
+            - integer
+            - 'null'
+          description: The id of the person who posted the result, or null once that person is erased.
+        outcomes:
+          type: array
+          maxItems: 50
+          description: The writes the build made, oldest first.
+          items:
+            type: object
+            additionalProperties: false
+            required:
+              - tool
+              - outcome
+              - line
+            properties:
+              tool:
+                type: string
+                minLength: 1
+              outcome:
+                type: string
+                enum:
+                  - done
+                  - failed
+                  - unknown
+              line:
+                type:
+                  - string
+                  - 'null'
+                description: The one-line outcome Mist recorded for the write, or null.
+        pages:
+          type: array
+          maxItems: 3
+          description: Page URLs the done writes named, unique, at most three, stored without query or fragment.
+          items:
+            type: string
+            minLength: 1
+        created_at:
+          type: string
+          format: date-time
     TaskCheck:
       type: object
       additionalProperties: false
@@ -10274,6 +11020,7 @@ components:
         - unchecked
         - evidence
         - cap_reasons
+        - step_verdicts
         - reopenable
         - created_at
       properties:
@@ -10382,6 +11129,36 @@ components:
             enum:
               - theme_work
               - no_record_read
+        step_verdicts:
+          type: array
+          maxItems: 8
+          description: 'Mist''s verdict on each step of the task''s plan, judged against the step''s outcome. A step is named as step_checks name it: the step''s title as the plan writes it, and which occurrence of that title it is (nth, from 0). A verdict is not a step check: a met step is not ticked. Empty for a task with no plan, a check saved before verdicts, one that has not succeeded, and a caller without mist.view.'
+          items:
+            type: object
+            additionalProperties: false
+            required:
+              - step
+              - nth
+              - verdict
+              - why
+            properties:
+              step:
+                type: string
+                minLength: 1
+                maxLength: 120
+              nth:
+                type: integer
+                minimum: 0
+              verdict:
+                type: string
+                enum:
+                  - met
+                  - not_met
+                  - unclear
+              why:
+                type: string
+                minLength: 1
+                maxLength: 200
         reopenable:
           type: boolean
           description: 'Whether the reader may reopen the task from this check now, through the task status endpoint at the checked version: once it succeeded, while the task waits in review at that version, to a reader with the task update grant and Cowork on. Whether the work may be checked again is the task read''s checkable.'
@@ -10421,7 +11198,7 @@ components:
           or null for a task.: null
         changes:
           type: object
-          description: 'Each changed field mapped to its value before and after the write. Fields are title, kind, status, assignee_kind, assignee_id, priority, due_on, tags, agency_id, discarded_at and description, plus resolution on a preview thread (how a Done comment was decided); a preview thread has no title, kind, due_on, tags or description. A description change is recorded as [null, null]: the work holds its current text, so history says only that the request was rewritten. A task''s activity that is no field of it is recorded the same way, with ids and kinds only: agency_step is [null, kind], an agency request step such as quoted, quote_accepted, declined, work_accepted, reopened or a reminder (a send and a withdrawal are agency_id changes); agency_owner is who at the agency held the ticket before and after, as user ids or null; agency_access is [null, user_ids] for store access given and [user_ids, null] for access taken away; mist_start is [null, requested | publish_requested | cancelled]; mist_assessment is [null, assessed]; and mist_review is [null, reviewed]. An agency''s own staff read history without any of this activity.'
+          description: 'Each changed field mapped to its value before and after the write. Fields are title, kind, status, assignee_kind, assignee_id, priority, due_on, tags, agency_id, discarded_at and description, plus resolution on a preview thread (how a Done comment was decided); a preview thread has no title, kind, due_on, tags or description. A description change is recorded as [null, null]: the work holds its current text, so history says only that the request was rewritten. A task''s activity that is no field of it is recorded the same way, with ids and kinds only: agency_step is [null, kind], an agency request step such as quoted, quote_accepted, declined, work_accepted, reopened or a reminder (a send and a withdrawal are agency_id changes); agency_owner is who at the agency held the ticket before and after, as user ids or null; agency_access is [null, user_ids] for store access given and [user_ids, null] for access taken away; mist_start is [null, requested | publish_requested | cancelled]; mist_assessment is [null, assessed]; mist_review is [null, reviewed]; and step_check is [null, checked | unchecked]. An agency''s own staff read history without any of this activity.'
           minProperties: 1
           additionalProperties:
             type: array
@@ -12500,6 +13277,7 @@ components:
       required:
         - id
         - name
+        - recipient_id
       properties:
         id:
           type: integer
@@ -12509,6 +13287,11 @@ components:
         name:
           type: string
           description: Full name, falling back to email when blank.
+        recipient_id:
+          type: integer
+          format: int64
+          minimum: 1
+          description: The Recipient id of the person's seat in the ticket's comment channel, as a mention writes it (@[recipient=ID]). Anyone who can read the ticket's people reads it.
     TaskPeopleResponse:
       type: object
       required:
@@ -12525,6 +13308,129 @@ components:
           const: 200
         meta:
           $ref: '#/components/schemas/Meta'
+    TaskPlanApproval:
+      type: object
+      additionalProperties: false
+      required:
+        - revision
+        - approved_by
+        - approved_at
+      properties:
+        revision:
+          type: integer
+          minimum: 1
+          description: The plan revision that was approved.
+        approved_by:
+          description: Who approved it, as a person, or null when none was recorded or they have since been erased.
+          oneOf:
+            - $ref: '#/components/schemas/Person'
+            - type: 'null'
+        approved_at:
+          type: string
+          format: date-time
+          description: When it was approved.
+    TaskPlanRevision:
+      type: object
+      additionalProperties: false
+      required:
+        - revision
+        - steps
+        - source
+        - author
+        - approved_by
+        - approved_at
+        - feedback
+        - created_at
+      properties:
+        revision:
+          type: integer
+          minimum: 1
+          description: The revision number, counting up from 1.
+        steps:
+          type: array
+          minItems: 2
+          maxItems: 8
+          description: The plan's steps, in order.
+          items:
+            type: object
+            additionalProperties: false
+            required:
+              - title
+              - outcome
+            properties:
+              title:
+                type: string
+                maxLength: 120
+              outcome:
+                type: string
+                maxLength: 300
+                description: What the step looks like done.
+        source:
+          type: string
+          enum:
+            - person
+            - mist_proposal
+          description: Where the revision came from, a person's edit or a plan Mist proposed that a person accepted.
+        author:
+          description: Who wrote the revision, as a person, or null when none was recorded or they have since been erased.
+          oneOf:
+            - $ref: '#/components/schemas/Person'
+            - type: 'null'
+        approved_by:
+          description: Who approved the revision, as a person, or null until it is approved or when they have since been erased.
+          oneOf:
+            - $ref: '#/components/schemas/Person'
+            - type: 'null'
+        approved_at:
+          type:
+            - string
+            - 'null'
+          format: date-time
+          description: When the revision was approved, or null until it is approved.
+        feedback:
+          type:
+            - string
+            - 'null'
+          description: Feedback on the revision, or null. Nothing writes it yet.
+        created_at:
+          type: string
+          format: date-time
+          description: When the revision was written.
+    TaskStepCheck:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - step
+        - nth
+        - by_mist
+        - checked_at
+        - checked_by
+      properties:
+        id:
+          type: string
+          format: uuid
+        step:
+          type: string
+          minLength: 1
+          maxLength: 500
+          description: The step's words.
+        nth:
+          type: integer
+          minimum: 0
+          description: Which occurrence of those words is the step, from 0.
+        by_mist:
+          type: boolean
+          description: Whether Mist checked it on the person's behalf.
+        checked_at:
+          type: string
+          format: date-time
+          description: When it was checked.
+        checked_by:
+          description: Who checked it, as a person, or null when none was recorded.
+          oneOf:
+            - $ref: '#/components/schemas/Person'
+            - type: 'null'
     TaskAttachment:
       type: object
       additionalProperties: false
@@ -12669,6 +13575,39 @@ components:
                           type: string
                     task:
                       $ref: '#/components/schemas/Task'
+                    plan_revision:
+                      type: integer
+                      minimum: 0
+                      description: The ticket's current plan revision, on a step check refused because the plan changed since the revision it named. Send it on the retry.
+    StepCheckPlanConflictError:
+      description: A step check refused because the ticket's plan changed since the plan_revision it named. Nothing was written; the details carry what the client needs to retry.
+      allOf:
+        - $ref: '#/components/schemas/ConflictError'
+        - type: object
+          required:
+            - error
+          properties:
+            error:
+              type: object
+              required:
+                - details
+              properties:
+                details:
+                  type: object
+                  required:
+                    - type
+                    - task
+                    - plan_revision
+                  properties:
+                    type:
+                      type: string
+                      enum:
+                        - conflict
+                    task:
+                      $ref: '#/components/schemas/Task'
+                    plan_revision:
+                      type: integer
+                      minimum: 0
     StatusNotYoursError:
       description: A status write by someone who does not work the ticket (Cowork Phase 025). The ticket is as the viewer reads it.
       allOf:
