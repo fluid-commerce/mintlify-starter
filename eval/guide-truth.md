@@ -3253,3 +3253,17 @@ From the daily review of fluid PRs merged on 2026-12-12:
 - **Duplicate claim id fixed.** Two claims carried `sf-sites-080`. The one on the indexing
   sentence (`storefront/sites.mdx`, "A member's own site follows its owner's choice …") is now
   `sf-sites-084`.
+
+## Subscription shipping method and strict-pricing Wholesale (2026-12-22)
+
+From the daily review of fluid PRs merged on 2026-12-21:
+
+- **A shopper can change one subscription's shipping method on the Checkout API** (fluid#42759,
+  #42752, #43024). Three `POST` operations list, preview and change it. A change covers every
+  subscription on the same renewal order (`subscription_tokens`) and doesn't need Subscription Pro.
+  On some renewal lanes a change needs the preview's `confirmation`; the guide says so and leaves
+  when to the generated reference. Claims `headless-167` to `-173`.
+- **Strict pricing starts a blank Wholesale price at Retail** (fluid#43142). Only the part that
+  applies to companies already moved to strict pricing is documented
+  (`member-pricing-guide-124`). New companies starting on member pricing are behind a release
+  flag and aren't documented.

@@ -479,6 +479,7 @@ const ADMIN_V2025_06_PAGES = new Map([
   ["payment/settle-authorized-payment-transaction", "POST /api/v202506/payments/settle"],
   ["payment/tokenize-credit-card", "POST /api/v202506/payments/tokenize_card"],
   ["payments-reports/list-the-approval-rate-of-each-payment-account", "GET /api/v202506/company/payments/payment-account-approval-rates"],
+  ["payments-reports/list-the-payment-methods-the-company-has-used", "GET /api/v202506/company/payments/used-payment-methods"],
   ["payments/approval-rate-approval-rate", "GET /api/v202506/payments/company_reports/approval_rate"],
   ["payments/available-providers-available-providers", "GET /api/v202506/payments/company_reports/available_providers"],
   ["payments/average-latency-average-latency", "GET /api/v202506/payments/company_reports/average_latency"],
