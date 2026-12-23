@@ -3949,6 +3949,12 @@ components:
             - integer
             - 'null'
           description: ID of the membership that owns the favorite.
+        member_id:
+          type:
+            - string
+            - 'null'
+          format: uuid
+          description: UUID of the member who owns the favorite, or null when an admin owns it.
         order:
           type:
             - integer
@@ -12642,6 +12648,9 @@ components:
       type:
         - object
         - 'null'
+      required:
+        - customer_id
+        - reason
       properties:
         customer_id:
           type:
@@ -12650,6 +12659,11 @@ components:
             - number
             - 'null'
           description: ID of the customer to transfer the order to
+        reason:
+          type: string
+          minLength: 1
+          maxLength: 500
+          description: Why the order is moving. Kept on the order's timeline.
     UpdateOrderWarehouseRequestBodyApplicationJsonSchema:
       type:
         - object
@@ -15398,6 +15412,52 @@ components:
                 - registration_submission_in_progress
         meta:
           $ref: '#/components/schemas/Meta'
+    TransferOrderErrorResponse:
+      type: object
+      required:
+        - errors
+        - meta
+      properties:
+        error_message:
+          type: string
+          description: A general message for the status.
+        errors:
+          type: object
+          description: Messages by the field they are about.
+          additionalProperties:
+            type: array
+            items:
+              type: string
+        meta:
+          type: object
+          properties:
+            request_id:
+              type:
+                - string
+                - 'null'
+            timestamp:
+              type: string
+              format: date-time
+            code:
+              type: string
+              description: Why the order did not move.
+              enum:
+                - existing_customer_not_found
+                - target_customer_not_found
+                - same_customer
+                - reason_invalid
+                - invalid
+                - dispute_open
+                - payment_pending
+                - refund_pending
+                - refunded
+                - points_used
+                - exigo_moves_off
+                - order_not_synced
+                - target_not_synced
+                - owner_not_synced
+                - rejected
+                - unconfirmed
     StandardErrorResponse:
       description: Common legacy error response envelope. Older endpoints may return one or more of these fields depending on the controller path.
       type: object
@@ -18565,6 +18625,12 @@ components:
                   - string
                   - number
                   - 'null'
+              member_id:
+                type:
+                  - string
+                  - 'null'
+                format: uuid
+                description: UUID of the member the catch-up is for, or null when that member was deleted or is in another company.
               suggestion_title:
                 type:
                   - string
@@ -19567,6 +19633,12 @@ components:
                   - number
                   - integer
                   - 'null'
+              member_id:
+                type:
+                  - string
+                  - 'null'
+                format: uuid
+                description: UUID of the customer's member in this company.
               user_company_id:
                 type:
                   - integer
@@ -21343,6 +21415,12 @@ components:
             - integer
             - 'null'
           description: ID of the member the catch-up was raised for, or null when that member no longer resolves.
+        member_id:
+          type:
+            - string
+            - 'null'
+          format: uuid
+          description: UUID of the member the catch-up is for, or null when that member was deleted or is in another company.
         status:
           type: boolean
           description: True while at least one of the catch-up's actions is still `pending`.
@@ -21375,6 +21453,12 @@ components:
             - integer
             - 'null'
           description: ID of the member the catch-up is for.
+        member_id:
+          type:
+            - string
+            - 'null'
+          format: uuid
+          description: UUID of the member the catch-up is for, or null when that member was deleted or is in another company.
         suggestion_title:
           type:
             - string
@@ -22870,6 +22954,12 @@ components:
                 type: string
               subscription_plan:
                 $ref: '#/components/schemas/CompanySubscriptionPlanSummary'
+              member_id:
+                type:
+                  - string
+                  - 'null'
+                format: uuid
+                description: UUID of the member who owns the subscription, or null when it has none.
               subscription_token:
                 type: string
               subscription_number:
@@ -24454,6 +24544,12 @@ components:
                   - unskipped_at
                   - updated_at
                 additionalProperties: false
+            member_id:
+              type:
+                - string
+                - 'null'
+              format: uuid
+              description: UUID of the member who owns the subscription, or null when it has none.
             subscription_token:
               type: string
             subscription_number:
@@ -25882,6 +25978,7 @@ components:
       required:
         - id
         - customer_id
+        - member_id
         - agreement_id
         - content_digest
         - content_snapshot
@@ -25896,6 +25993,12 @@ components:
         customer_id:
           type: integer
           format: int64
+        member_id:
+          type:
+            - string
+            - 'null'
+          format: uuid
+          description: UUID of the member who accepted the terms, or null when none was recorded.
         agreement_id:
           type: integer
           format: int64
@@ -50879,11 +50982,19 @@ paths:
         - bearer_auth: []
   /api/orders/{id}/transfer_customer:
     post:
+      x-successor: /api/v202604/orders/{order_id}/moves
       deprecated: true
       summary: Transfer an order to a different customer
       tags:
         - orders
-      description: Transfers an existing order to a different customer within the same company
+      description: |-
+        Moves an order to another customer of the same company, and credits it to that customer's sponsor. The order's payments, the owner's saved payment methods and everyone's place in the tree stay as they are.
+
+        The caller needs `orders.move_customer`, which no role holds until it is given by name.
+
+        An order with an open dispute, a pending payment or refund, any refund, or points earned or redeemed on it can't be moved.
+
+        For a company connected to Exigo the order moves there first. If Exigo refuses, nothing changes and the response carries Exigo's reason.
       operationId: commerce_v0_transfer_order_to_different_customer
       security:
         - bearer_auth: []
@@ -50931,11 +51042,56 @@ paths:
               schema:
                 $ref: '#/components/schemas/UnauthorizedResponse'
         '403':
-          description: The admin's role lacks `orders.update`. The order is unchanged.
+          description: The admin's role lacks `orders.move_customer`. The order is unchanged.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/StandardForbiddenResponse'
+        '404':
+          description: The order, or a customer with `customer_id`, isn't in the company.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TransferOrderErrorResponse'
+              example:
+                error_message: Not found
+                errors:
+                  customer:
+                    - Target customer not found
+                meta:
+                  request_id: 2d7b9e40-5f1c-4a83-9e26-b0c4d8f1a735
+                  timestamp: '2026-09-15T09:12:44Z'
+                  code: target_customer_not_found
+        '422':
+          description: The order can't be moved, and nothing changed. `meta.code` says why. The response has no code when a field is missing.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TransferOrderErrorResponse'
+              example:
+                error_message: Unprocessable entity
+                errors:
+                  customer:
+                    - This order already has a refund or return.
+                meta:
+                  request_id: 2d7b9e40-5f1c-4a83-9e26-b0c4d8f1a735
+                  timestamp: '2026-09-15T09:12:44Z'
+                  code: refunded
+        '502':
+          description: Exigo may have moved the order and Fluid did not. The order's timeline records it. Send the same request again to finish the move.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TransferOrderErrorResponse'
+              example:
+                error_message: Bad gateway
+                errors:
+                  customer:
+                    - Exigo may already show this order on the new account, but Fluid doesn't. Move it to the same account again to finish.
+                meta:
+                  request_id: 2d7b9e40-5f1c-4a83-9e26-b0c4d8f1a735
+                  timestamp: '2026-09-15T09:12:44Z'
+                  code: unconfirmed
       requestBody:
         content:
           application/json:
@@ -50943,6 +51099,7 @@ paths:
               $ref: '#/components/schemas/TransferOrderToDifferentCustomerRequestBodyApplicationJsonSchema'
             example:
               customer_id: 90417
+              reason: Placed on the wrong account by phone support
   /api/orders/{id}/update_warehouse:
     patch:
       summary: Update Order Warehouse
@@ -56858,6 +57015,7 @@ paths:
                 subscription_terms_acceptance:
                   id: 019e0b2c-7a41-7c3e-9d52-1f6a8b30c4d7
                   customer_id: 123
+                  member_id: 019ef5f2-1a23-7317-a2f2-60927fdb0921
                   agreement_id: 572567
                   content_digest: 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08
                   content_snapshot: <p>You authorize recurring charges until you cancel.</p>
