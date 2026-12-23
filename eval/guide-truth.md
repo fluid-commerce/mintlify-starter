@@ -3227,8 +3227,8 @@ From the daily review of fluid PRs merged on 2026-12-11:
   The 2026-11-16 bullets above that describe the gate are superseded. Show and update keep
   their `404` for another company's owner.
 - **Estonian, Latvian and Lithuanian are released to every company.** fluid#41251 retired
-  the `new-languages` gate. `en-GB`, `en-AU` and `es-419` still need
-  `country-language-versions` to be turned on.
+  the `new-languages` gate. `en-GB`, `en-AU` and `es-419` still needed
+  `country-language-versions` to be turned on; see the 2026-12-23 section below.
 - **`X-CDN-Cache` names its skip reason.** Since fluid#41032 (deployed 2026-12-11) a bypass
   answers `SKIP-` plus a reason (`SKIP-QUERY`, `SKIP-SIGNED-IN`, `SKIP-PREVIEW`,
   `SKIP-THEME-HEADER`, `SKIP-PATH`, `SKIP-METHOD`, and language reasons). A bare `SKIP` is
@@ -3253,3 +3253,18 @@ From the daily review of fluid PRs merged on 2026-12-12:
 - **Duplicate claim id fixed.** Two claims carried `sf-sites-080`. The one on the indexing
   sentence (`storefront/sites.mdx`, "A member's own site follows its owner's choice …") is now
   `sf-sites-084`.
+
+## Country languages released to every company (2026-12-23)
+
+- **The `country-language-versions` release gate serves on for every company** (LaunchDarkly
+  default rule, since 2026-12-23), and the flag is being removed from the code. Choosing
+  languages per country and regional languages (`fr-CA`, `es-MX`, `pt-BR`, `en-GB`, `en-AU`,
+  `es-419`) are available to every company, and nothing needs Fluid support. The pages no longer
+  mention the gate, the support request, or the `feature_disabled` refusal ("Choosing languages
+  per country isn't on for this company yet").
+- **Claims removed with their sentences:** `sf-regional-071` to `-076` (the "release gate"
+  section), `-094`, `-095`, `-151`, `-152` and `-166`. Reworded: `sf-regional-008`, `-009`
+  (now say any company can turn a regional language on), `-116`, `-117` (a `404` on the enable
+  call now means only that the `id` isn't a language) and `-174`.
+- **A regional language is always listed.** `GET /api/settings/languages` lists every regional
+  language for every company, so a missing regional tag is no longer a gate signal.
