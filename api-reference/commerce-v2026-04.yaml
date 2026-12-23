@@ -522,6 +522,110 @@ components:
             `shipping_method_unavailable`. Shipping and tax are re-quoted at
             the new method's price and the difference is settled on the
             original payment.
+    OrderMoveRequest:
+      type: object
+      required:
+      - member_id
+      - reason
+      properties:
+        member_id:
+          type: string
+          format: uuid
+          description: The member to move the order to. Must belong to the
+            order's company.
+          example: 01932f5e-7c1a-7b3e-9d42-5f6a7b8c9d0e
+        reason:
+          type: string
+          minLength: 1
+          maxLength: 500
+          description: Why the order is moving. Kept on the order's timeline.
+          example: Placed on the wrong account by phone support
+    OrderMoveResponse:
+      type: object
+      required:
+      - order
+      - status
+      - meta
+      properties:
+        order:
+          type: object
+          required:
+          - id
+          - member_id
+          properties:
+            id:
+              type: integer
+              description: The order's id.
+              example: 48213
+            member_id:
+              type: string
+              format: uuid
+              description: The member the order is on now.
+              example: 01932f5e-7c1a-7b3e-9d42-5f6a7b8c9d0e
+        status:
+          type: integer
+          description: HTTP status code, repeated in the body.
+          example: 201
+        meta:
+          "$ref": "#/components/schemas/Meta"
+    OrderMoveErrorResponse:
+      type: object
+      description: The `ErrorResponse` envelope, with why the order did not move
+        in `meta.code`.
+      required:
+      - error
+      - status
+      - meta
+      properties:
+        error:
+          type: object
+          required:
+          - message
+          properties:
+            message:
+              type: string
+              description: Why the order did not move, for a person to read.
+            details:
+              type: object
+              additionalProperties:
+                "$ref": "#/components/schemas/JsonValue"
+              description: Field-level error details.
+        status:
+          type: integer
+          description: HTTP status code of the error, repeated in the body.
+        meta:
+          type: object
+          properties:
+            request_id:
+              type:
+              - string
+              - 'null'
+              description: Server-assigned identifier for this request.
+            timestamp:
+              type: string
+              format: date-time
+              description: Server time the response was generated.
+            code:
+              type: string
+              description: Why the order did not move. Absent when the order
+                itself was not found.
+              enum:
+              - existing_customer_not_found
+              - target_customer_not_found
+              - same_customer
+              - reason_invalid
+              - invalid
+              - dispute_open
+              - payment_pending
+              - refund_pending
+              - refunded
+              - points_used
+              - exigo_moves_off
+              - order_not_synced
+              - target_not_synced
+              - owner_not_synced
+              - rejected
+              - unconfirmed
     PaidOrderCancellationRequest:
       type: object
       description: Cancel a paid order and say what happens to its money.
@@ -986,6 +1090,25 @@ components:
           oneOf:
           - "$ref": "#/components/schemas/PreviewSettlement"
           - type: 'null'
+        credit_available:
+          description: The product credit (the customer's reward points) a
+            `credit` part may spend, floored to the currency's minor unit.
+            Null when the order has no customer, points are off, or the
+            market or the cross-border rule refuses them. Omitted unless the
+            caller may read the customer's points balance (points.view,
+            points.update or points.add).
+          oneOf:
+          - type: object
+            required:
+            - amount_cents
+            - currency_code
+            properties:
+              amount_cents:
+                type: integer
+                minimum: 0
+              currency_code:
+                type: string
+          - type: 'null'
     BalanceSettlementRequest:
       type: object
       additionalProperties: false
@@ -1022,9 +1145,11 @@ components:
           description: How a charge is paid. Without it the whole balance is
             charged to the card on file. The parts may add up to less than the
             balance, and the rest stays open. At most one card part, which uses
-            the card on file. The card is held first and taken last; if the hold
-            is declined or any other part fails, nothing is recorded. Not
-            allowed for a refund.
+            the card on file, and one credit part, which spends the customer's
+            product credit up to `balance.credit_available`. The card is held
+            first and taken last; if the hold is declined or any other part
+            fails, nothing is recorded and no credit is spent. Not allowed for
+            a refund.
           type: array
           minItems: 1
           maxItems: 10
@@ -1037,9 +1162,9 @@ components:
             properties:
               method:
                 type: string
-                enum: [card, cash, external]
+                enum: [card, credit, cash, external]
                 description: "`cash` and `external` record money taken outside
-                  Fluid and need a `reference`."
+                  Fluid and need a `reference`. `credit` takes none."
               amount_cents:
                 type: integer
                 minimum: 1
@@ -1077,7 +1202,7 @@ components:
                 type: string
                 description: "`captured` or `refunded` when done; `committed`
                   or `requested` while a recovery job still has to finish it;
-                  `recorded` when only cash or external parts paid it. For a
+                  `recorded` when no card part paid it. For a
                   charge in parts, the amount is the sum of the parts."
         parts:
           description: How a charge was paid. Empty for a refund.
@@ -1091,7 +1216,7 @@ components:
             properties:
               method:
                 type: string
-                enum: [card, cash, external]
+                enum: [card, credit, cash, external]
               amount_cents:
                 type: integer
               reference:
@@ -1099,10 +1224,10 @@ components:
                 description: Present on cash and external parts.
               status:
                 type: string
-                enum: [captured, pending, recorded]
+                enum: [captured, pending, recorded, applied]
                 description: "`pending` when the card is held but the money is
                   not taken yet. Don't show it as paid. `recorded` for cash and
-                  external parts."
+                  external parts. `applied` for a credit part."
         status:
           type: integer
           description: HTTP status code, repeated in the body.
@@ -1643,6 +1768,10 @@ components:
         order_number:
           type: string
           description: Human-facing order number shown to buyers and staff.
+        member_id:
+          type: [string, 'null']
+          format: uuid
+          description: UUID of the member who bought the order, or null when it has none.
         token:
           type: string
           description: URL-safe public token for the order.
@@ -2255,10 +2384,13 @@ components:
         discount_not_carried:
           type: array
           description: Present only when an inserted line was priced with the
-            carry-order-discount behavior on and the order's discount did not
-            carry to it. `reason` is `none` (the order has no percentage
-            discount) or `mixed_rates` (its subscription lines do not share one
-            single percentage discount).
+            carry-order-discount behavior on and some of the order's discount
+            did not carry to it. `reason` is `none` (the order has no percentage
+            discount), `mixed_rates` (its subscription lines do not share one
+            single percentage discount), `not_carried` (an active flat, manual
+            or unsupported-scope discount on the order did not carry, though
+            other percentages may have) or `external_discount` (the order has
+            a discount from an external provider, which never carries).
           items:
             type: object
             required:
@@ -2272,6 +2404,8 @@ components:
                 enum:
                 - none
                 - mixed_rates
+                - not_carried
+                - external_discount
         dry_run:
           type: boolean
           const: true
@@ -2753,6 +2887,7 @@ paths:
                 orders:
                 - id: 48213
                   order_number: F148213
+                  member_id: 019ef5f2-1a23-7317-a2f2-60927fdb0921
                   token: ord_7Kq2mZr9TvXw4bLp
                   order_status: completed
                   financial_status: paid
@@ -2787,6 +2922,7 @@ paths:
                     status: active
                 - id: 48197
                   order_number: F148197
+                  member_id: 019ef5f2-2b34-7428-b3a3-71a38aec1a32
                   token: ord_Qm4Rt8YpW2nZx6Jc
                   order_status: processing
                   financial_status: paid
@@ -3082,7 +3218,10 @@ paths:
         `payment_id` is the id of its capture in `order.payments`, and a
         refund's `refund_id` is the id of its row in `order.refunds`. Each is
         null for the other kind, and `payment_id` is also null when the capture
-        is not listed. A charge or refund that is still open or left for a
+        is not listed. Product credit an edit paid is a `charge` entry with
+        `method` `credit`, `id` `credit-<payment id>`, the Points payment's
+        `payment_id` and its `transaction_id`, read from the same row. A charge
+        or refund that is still open or left for a
         person is not listed. A receiver can record each entry by `id` from
         whichever delivery first lists it.
 
@@ -3378,9 +3517,10 @@ paths:
             is already recorded on it (`details.code` `reference_taken`, with
             the earlier refund's `amount_cents`, `currency_code`, `method` and
             `recorded_at` in `details.earlier` when the caller holds
-            `refunds.view`), or the sent
-            `expected_refundable` no longer matches the order (`details.code`
-            `refundable_changed`). Nothing was recorded.
+            `refunds.view`), the sent `expected_refundable` no longer matches
+            the order (`details.code` `refundable_changed`), or product credit
+            paid part of the order (`edit_credit_refund_unavailable`). Nothing
+            was recorded.
           content:
             application/json:
               schema:
@@ -3642,16 +3782,20 @@ paths:
             the current one is in `details.settlement`. `settlement_pending`:
             another settlement is running, or the card's answer is unknown.
             `settlement_voided`: this key's charge was released; use a new key.
-            `reference_taken`: a cash or external part's reference is already
-            recorded on the order, named in `details.earlier` when the caller
-            holds `refunds.view`; checked before the card is touched."
+            `edit_credit_refund_unavailable`: product credit paid part of the order,
+            so nothing is refunded yet. `reference_taken`: a cash or external
+            part's reference is already recorded on the order, named in
+            `details.earlier` when the caller holds `refunds.view`; checked
+            before the card is touched."
           content:
             application/json:
               schema:
                 "$ref": "#/components/schemas/ErrorResponse"
         '422':
           description: "`payment_declined`, `nothing_to_settle`,
-            `parts_exceed_balance`, `settlement_unavailable` with the reason in
+            `parts_exceed_balance`, `credit_unavailable` when the credit part
+            is more than the customer's product credit can pay,
+            `settlement_unavailable` with the reason in
             `details.reason`, or `request_mismatch` when the key was used with
             a different request; or the `Idempotency-Key` is missing. No money
             moved."
@@ -3860,7 +4004,8 @@ paths:
             another refund is running or, for a `keep`, has not settled, the
             refund is still being checked with
             the payment provider, the reference is already recorded on the
-            order, or a charge or refund of an earlier edit is still open. The
+            order, a charge or refund of an earlier edit is still open, or
+            product credit paid part of the order (`edit_credit_refund_unavailable`). The
             order was not cancelled.
           content:
             application/json:
@@ -3899,6 +4044,110 @@ paths:
             application/json:
               schema:
                 "$ref": "#/components/schemas/ErrorResponse"
+  "/api/v202604/orders/{order_id}/moves":
+    post:
+      operationId: commerce_v2026_04_create_order_move
+      summary: Move an order to another member
+      description: |
+        Moves an order to another member of the same company, and credits it to
+        that member's sponsor. The order's payments, the owner's saved payment
+        methods and everyone's place in the tree stay as they are.
+
+        An order with an open dispute, a pending payment or refund, any
+        refund, or points earned or redeemed on it can't be moved.
+
+        For a company connected to Exigo the order moves there first. If Exigo
+        refuses, nothing changes and the answer carries Exigo's reason.
+
+        Admin credentials with `orders.move_customer` only, which no role
+        holds until it is given by name. While `admin-order-editing` is on for
+        the company, `orders.edit_customer` is needed too. A company token
+        whose API role holds them answers 404, because a move is recorded
+        under the staff member who made it, as do a droplet token and another
+        company's order.
+      tags:
+      - orders
+      security:
+      - bearer_auth: []
+      x-fluid-audience: company
+      parameters:
+      - "$ref": "#/components/parameters/OrderId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              "$ref": "#/components/schemas/OrderMoveRequest"
+            example:
+              member_id: 01932f5e-7c1a-7b3e-9d42-5f6a7b8c9d0e
+              reason: Placed on the wrong account by phone support
+      responses:
+        '201':
+          description: The order moved.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/OrderMoveResponse"
+              example:
+                order:
+                  id: 48213
+                  member_id: 01932f5e-7c1a-7b3e-9d42-5f6a7b8c9d0e
+                status: 201
+                meta:
+                  request_id: 018f2c1a-8b3a-7e6d-9f10-2a3b4c5d6e7f
+                  timestamp: '2026-12-22T12:00:00Z'
+        '400':
+          "$ref": "#/components/responses/BadRequest"
+        '401':
+          "$ref": "#/components/responses/Unauthorized"
+        '403':
+          "$ref": "#/components/responses/Forbidden"
+        '404':
+          description: The order, or a member with `member_id`, isn't in the
+            company.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/OrderMoveErrorResponse"
+        '422':
+          description: The order can't be moved, and nothing changed.
+            `meta.code` says why.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/OrderMoveErrorResponse"
+              examples:
+                refunded:
+                  summary: The order was refunded
+                  value:
+                    error:
+                      message: This order already has a refund or return.
+                      details: {}
+                    status: 422
+                    meta:
+                      request_id: 018f2c1a-8b3a-7e6d-9f10-2a3b4c5d6e7f
+                      timestamp: '2026-12-22T12:00:00Z'
+                      code: refunded
+        '502':
+          description: Exigo may have moved the order and Fluid did not. The
+            order's timeline records it. Send the same request again to finish
+            the move.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/OrderMoveErrorResponse"
+              examples:
+                unconfirmed:
+                  summary: Exigo did not confirm the move
+                  value:
+                    error:
+                      message: Exigo may already show this order on the new account, but Fluid doesn't. Move it to the same account again to finish.
+                      details: {}
+                    status: 502
+                    meta:
+                      request_id: 018f2c1a-8b3a-7e6d-9f10-2a3b4c5d6e7f
+                      timestamp: '2026-12-22T12:00:00Z'
+                      code: unconfirmed
   "/api/v202604/orders/{order_id}/edits/shipping-methods":
     get:
       operationId: commerce_v2026_04_list_order_edit_shipping_methods
