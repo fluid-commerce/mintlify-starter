@@ -662,6 +662,29 @@ paths:
                       type: string
                       maxLength: 10000
                       description: Additional request context; defaults to an empty string.
+                    kind:
+                      type:
+                        - string
+                        - 'null'
+                      enum:
+                        - bug
+                        - change
+                        - feature
+                        - design
+                        - support
+                        - null
+                      description: What kind of work this is, or null to leave it unclassified. Written with the work only, as due_on is.
+                    priority:
+                      type:
+                        - string
+                        - 'null'
+                      enum:
+                        - urgent
+                        - high
+                        - medium
+                        - low
+                        - null
+                      description: How urgent the work is, or null when nobody has judged it. Written with the work only, as due_on is.
                     due_on:
                       type:
                         - string
@@ -7014,7 +7037,7 @@ paths:
         - Task assessments
       x-fluid-audience: company
       summary: Ask Mist to check finished work
-      description: 'Asks Mist to check a task in review against the result its worker stored. The check is saved running and answered with 202; it then reads the task, the stored result and the storefront pages the result names, and settles once, succeeded with a score or failed with a reason. Read its outcome as the task''s latest_review. A check is paid work, so it requires multiplayer_tasks.update (or application_themes.update), as asking Mist to assess the task again does. A retry with the same client id returns the same check, in whatever state it is in; a client id names one task version''s check, so another task or version is a conflict. One check of a task runs at a time; one still running after an hour gives way to the next and fails, unless its call was sent and has no known outcome, which may have been billed: that one keeps running for 24 hours, then fails as outcome_unknown.'
+      description: Asks Mist to check a task in review against the result its worker stored. The check is saved running and answered with 202; it then reads the task, the stored result and the storefront pages the result names, and settles once, succeeded with a score or failed with a reason. Read its outcome as the task's latest_review. A check is paid work, so it requires multiplayer_tasks.update (or application_themes.update), as asking Mist to assess the task again does. A retry with the same client id returns the same check, in whatever state it is in; a client id names one task version's check, so another task or version is a conflict. One check of a task runs at a time; one still running an hour after it was saved gives way to the next and fails. One whose call was sent and has no known outcome, which may have been billed, keeps running until an hour after the call was sent, then fails as outcome_unknown. Its retry_at says when another check may be asked for.
       security:
         - bearer_auth: []
       parameters:
@@ -7073,6 +7096,7 @@ paths:
                   cap_reasons: []
                   step_verdicts: []
                   reopenable: false
+                  retry_at: '2026-12-08T22:10:00Z'
                   created_at: '2026-12-08T21:10:00Z'
                 status: 202
                 meta:
@@ -8904,7 +8928,7 @@ paths:
         - Agency work
       x-fluid-audience: company
       summary: Move a ticket sent to an agency
-      description: 'Requires an admin-tier user session whose user is a kept member of the agency, confirmed again on this request. Records a human decision on the ticket exactly as modifyMultiplayerTaskStatus does for the company''s admins: the same statuses and transitions, the observed version compared with the stored one, the move recorded in the ticket''s history with the member as the actor, where the company reads it. A ticket Mist holds (`handed`) is refused. A member who is not an admin of the ticket''s company leaves the company''s owner of the ticket alone. A ticket not sent to the agency, deleted, Cowork-less or unknown answers not-found.'
+      description: 'Requires an admin-tier user session whose user is a kept member of the agency, confirmed again on this request. Records a human decision on the ticket exactly as modifyMultiplayerTaskStatus does for the company''s admins: the same statuses and transitions, the observed version compared with the stored one, the move recorded in the ticket''s history with the member as the actor, where the company reads it. A ticket Mist holds (`handed`) is refused. A member who is not an admin of the ticket''s company leaves the company''s owner of the ticket alone. `skipped` (Done) is refused while the ticket is with the agency, because the customer finishes it by accepting the work. A ticket not sent to the agency, deleted, Cowork-less or unknown answers not-found.'
       security:
         - bearer_auth: []
       parameters:
@@ -9055,7 +9079,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
         '422':
-          description: The status is not a person's to name, the observed version is invalid, or the ticket cannot move there from where it is, as when Mist holds it.
+          description: The status is not a person's to name, the observed version is invalid, or the ticket cannot move there from where it is, as when Mist holds it. A move to `skipped` (Done) is refused while the ticket is with the agency, because the customer finishes it by accepting the work.
           content:
             application/json:
               schema:
@@ -11022,6 +11046,7 @@ components:
         - cap_reasons
         - step_verdicts
         - reopenable
+        - retry_at
         - created_at
       properties:
         id:
@@ -11047,7 +11072,7 @@ components:
             - changed
             - outcome_unknown
             - null
-          description: Why a failed check saved no score; null otherwise, and for a caller without mist.view, since a reason such as budget tells of the company's AI spend. changed means the work left review or changed before Mist read it; outcome_unknown, that its call was sent and reported nothing for 24 hours.
+          description: Why a failed check saved no score; null otherwise, and for a caller without mist.view, since a reason such as budget tells of the company's AI spend. changed means the work left review or changed before Mist read it; outcome_unknown, that its call was sent and reported nothing for an hour.
         checked_version:
           type: integer
           minimum: 0
@@ -11162,6 +11187,12 @@ components:
         reopenable:
           type: boolean
           description: 'Whether the reader may reopen the task from this check now, through the task status endpoint at the checked version: once it succeeded, while the task waits in review at that version, to a reader with the task update grant and Cowork on. Whether the work may be checked again is the task read''s checkable.'
+        retry_at:
+          type:
+            - string
+            - 'null'
+          format: date-time
+          description: When a running check stops holding its task and a person may ask for another; null once it has settled.
         created_at:
           type: string
           format: date-time
@@ -11198,7 +11229,7 @@ components:
           or null for a task.: null
         changes:
           type: object
-          description: 'Each changed field mapped to its value before and after the write. Fields are title, kind, status, assignee_kind, assignee_id, priority, due_on, tags, agency_id, discarded_at and description, plus resolution on a preview thread (how a Done comment was decided); a preview thread has no title, kind, due_on, tags or description. A description change is recorded as [null, null]: the work holds its current text, so history says only that the request was rewritten. A task''s activity that is no field of it is recorded the same way, with ids and kinds only: agency_step is [null, kind], an agency request step such as quoted, quote_accepted, declined, work_accepted, reopened or a reminder (a send and a withdrawal are agency_id changes); agency_owner is who at the agency held the ticket before and after, as user ids or null; agency_access is [null, user_ids] for store access given and [user_ids, null] for access taken away; mist_start is [null, requested | publish_requested | cancelled]; mist_assessment is [null, assessed]; mist_review is [null, reviewed]; and step_check is [null, checked | unchecked]. An agency''s own staff read history without any of this activity.'
+          description: 'Each changed field mapped to its value before and after the write. Fields are title, kind, status, assignee_kind, assignee_id, priority, due_on, tags, agency_id, discarded_at and description, plus resolution on a preview thread (how a Done comment was decided); a preview thread has no title, kind, due_on, tags or description. A description change is recorded as [null, null]: the work holds its current text, so history says only that the request was rewritten. A task''s activity that is no field of it is recorded the same way, with ids and kinds only: agency_step is [null, kind], an agency request step such as quoted, quote_accepted, declined, work_accepted, reopened or a reminder (a send and a withdrawal are agency_id changes); agency_owner is who at the agency held the ticket before and after, as user ids or null; agency_access is [null, user_ids] for store access given and [user_ids, null] for access taken away; mist_start is [null, requested | publish_requested | cancelled]; mist_assessment is [null, assessed]; mist_review is [null, reviewed]; file_added is [null, filename] and file_removed is [filename, null], the added or removed file''s name; and step_check is [null, checked | unchecked]. An agency''s own staff read history without any of this activity.'
           minProperties: 1
           additionalProperties:
             type: array
