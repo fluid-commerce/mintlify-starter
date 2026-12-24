@@ -4,6 +4,8 @@ info:
   title: Fluid Cart Payments API
   version: v2026-04
   description: |
+    The one cartless operation is the 3D Secure session of a card add, under /api/payments/v2026-04/card-adds/{session_token}, whose session token in the path is its credential.
+
     Consumer-agnostic, cart-scoped payment endpoints under /api/payments/v2026-04/carts/{cart_token}. The same endpoints serve checkout, admin, and portal identically. Authentication is cart-token based (the token in the path); no JWT or API key is required. The one exception is paying with a saved payment method on the set-payment-method endpoint, which requires a customer/user JWT (in the body, an Authorization header, or the session) and fails with 422 without one. Unknown request keys are stripped server-side rather than rejected, so the server accepts payloads that the strict request schemas in this document would flag. This spec is the source of truth for generated payment API clients and is intentionally separate from payment-v2026-04.yaml, which documents the bearer-authenticated gateway/transaction admin surface at /api/payment/v2026-04.
 
     **Sandbox test companies.** A sandbox test company is linked to a live
@@ -960,6 +962,75 @@ components:
             the challenge; `null` when not determined.'
         meta:
           "$ref": "#/components/schemas/Meta"
+    BasisTheoryThreeDsSessionSetupResponse:
+      type: object
+      description: |
+        The cart's card is held by the backup vault. Nothing is stored or
+        sent yet. Create the session with `POST .../3ds/sessions`, then send its
+        id as `basis_theory_3ds_session_id` when completing the cart.
+      properties:
+        three_ds_provider:
+          type: string
+          enum:
+          - basis_theory
+        meta:
+          "$ref": "#/components/schemas/Meta"
+      required:
+      - three_ds_provider
+      - meta
+      additionalProperties: false
+    BasisTheoryThreeDsSessionResponse:
+      type: object
+      description: |
+        A new Basis Theory 3DS session for the card of the cart or card add,
+        with the fingerprint request of the card's bank. It never names the
+        card token.
+      properties:
+        id:
+          type: string
+          format: uuid
+          description: For a cart, send it as `basis_theory_3ds_session_id` when completing the cart.
+        type:
+          type:
+          - string
+          - 'null'
+        cardBrand:
+          type:
+          - string
+          - 'null'
+        card_brand:
+          type:
+          - string
+          - 'null'
+        additional_card_brands:
+          type:
+          - array
+          - 'null'
+          items:
+            type: string
+        method_url:
+          type:
+          - string
+          - 'null'
+          description: The bank's fingerprint page. Absent or null when the bank has none.
+        method_notification_url:
+          type:
+          - string
+          - 'null'
+        directory_server_id:
+          type:
+          - string
+          - 'null'
+        recommended_version:
+          type:
+          - string
+          - 'null'
+        meta:
+          "$ref": "#/components/schemas/Meta"
+      required:
+      - id
+      - meta
+      additionalProperties: false
     PaypalClientSdkTokenResponse:
       description: Success body for the PayPal client SDK token.
       type: object
@@ -1258,7 +1329,8 @@ paths:
                   type: string
                   description: Payment type (credit_card, paypal, apple_pay,
                     klarna, bread, affirm, ach, or a platform type such
-                    as *_citcon, *_ppro, *_dlocal).
+                    as *_citcon, *_ppro, *_dlocal). Any other value on a new
+                    payment method is a 422 `Unsupported payment type`.
                 payment_method:
                   type: object
                   additionalProperties:
@@ -1616,7 +1688,9 @@ paths:
       description: |
         Starts 3D Secure device fingerprinting for the cart's payment method and
         returns the 3DS method content and the merchant transaction id for the
-        attempt. This is the `requires_3ds` branch of the card payment flow (see
+        attempt. For a card the backup vault holds, with Basis Theory 3DS
+        configured, it returns `BasisTheoryThreeDsSessionSetupResponse`
+        instead. This is the `requires_3ds` branch of the card payment flow (see
         `tokenize`): completing it authorizes the card and yields the Fluid payment
         reference the Cart checkout `complete_cart` step consumes as its
         `payment_uuid` query parameter (see the Checkout endpoints reference).
@@ -1678,7 +1752,9 @@ paths:
           content:
             application/json:
               schema:
-                "$ref": "#/components/schemas/VerifyResponse"
+                oneOf:
+                - "$ref": "#/components/schemas/VerifyResponse"
+                - "$ref": "#/components/schemas/BasisTheoryThreeDsSessionSetupResponse"
               examples:
                 initialized:
                   summary: 3DS device fingerprinting initialized
@@ -1705,6 +1781,218 @@ paths:
           description: 3DS not required, not configured, already in progress,
             card not registered, the 3DS state could not be reset, or the VGS 3DS
             API returned an error (surfaced with generic customer-facing copy)
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+      security: []
+  "/api/payments/v2026-04/carts/{cart_token}/3ds/sessions":
+    post:
+      summary: Create a Basis Theory 3DS session
+      description: |
+        Creates the 3D Secure session of a card the backup vault holds. Call it
+        after `verify` answers `three_ds_provider` = `basis_theory`. The session is
+        always for the cart's own card: the server adds the card token, and any
+        token in the body is ignored. Cart-token authenticated. Returns `404` when
+        the cart is not found, `410` when the cart has already been processed or
+        holds an authorized enrollment, and `422` when 3DS is not required, not
+        configured or already in progress, when the card is not held by the backup
+        vault, or when the session could not be created.
+      tags:
+      - payments
+      operationId: payments_v2026_04_create_three_ds_session
+      x-fluid-audience: public
+      parameters:
+      - name: cart_token
+        in: path
+        required: true
+        description: |
+          Opaque cart token returned by the create-cart response. It scopes the
+          request to a single cart and is the credential for these endpoints —
+          cart-token authentication carried in the path, with no bearer token or API
+          key.
+        schema:
+          type: string
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              description: The Basis Theory browser package sends more fields. Only
+                `device_info` is read.
+              properties:
+                device_info:
+                  type: object
+                  description: What the bank asks about the shopper's browser.
+                  properties:
+                    browser_color_depth:
+                      type: string
+                    browser_javascript_enabled:
+                      type: boolean
+                    browser_java_enabled:
+                      type: boolean
+                    browser_language:
+                      type: string
+                    browser_screen_height:
+                      type: string
+                    browser_screen_width:
+                      type: string
+                    browser_tz:
+                      type: string
+                    browser_user_agent:
+                      type: string
+            examples:
+              browser:
+                summary: The browser data of the shopper
+                value:
+                  device_info:
+                    browser_color_depth: '24'
+                    browser_javascript_enabled: true
+                    browser_java_enabled: false
+                    browser_language: en-US
+                    browser_screen_height: '1080'
+                    browser_screen_width: '1920'
+                    browser_tz: '360'
+                    browser_user_agent: Mozilla/5.0
+      responses:
+        '409':
+          description: |
+            A redirect payment is open at the provider, so the cart refuses writes
+            until the charge resolves (`meta.code` = `payment_in_progress`).
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/PaymentInProgressErrorResponse"
+        '200':
+          description: Session created
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/BasisTheoryThreeDsSessionResponse"
+              examples:
+                created:
+                  summary: Session with the bank's fingerprint page
+                  value:
+                    id: 7f2b8c14-3d5e-4a69-9b0c-1e8d6f4a2c57
+                    type: customer
+                    card_brand: VISA
+                    additional_card_brands: []
+                    method_url: https://acs.example.com/3ds/method
+                    method_notification_url: https://3ds.example.com/method-notification
+                    directory_server_id: A000000003
+                    recommended_version: 2.2.0
+                    meta:
+                      request_id: 9f1c2d3e-4b5a-4c6d-8e7f-0a1b2c3d4e5f
+                      timestamp: '2026-12-22T18:30:00Z'
+        '404':
+          description: Cart not found
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        '410':
+          description: Cart already processed or holds an authorized enrollment
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ProcessedCartResponse"
+        '422':
+          description: 3DS not required, not configured or already in progress, the
+            card is not held by the backup vault, or the session could not be created
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+      security: []
+  "/api/payments/v2026-04/card-adds/{session_token}/3ds/sessions":
+    post:
+      summary: Create the Basis Theory 3DS session of a card add
+      description: |
+        Creates the 3D Secure session of a card the backup vault holds, during a
+        card add with no cart. Call it after the card add answers
+        `three_ds_provider` = `basis_theory`, then confirm the card add with the
+        same `session_token`. The session is always for the card add's own card:
+        the server adds the card token, and any token in the body is ignored.
+
+        The `session_token` in the path is the credential; no cookie, CSRF token
+        or `Authorization` header is read, and the same path answers on the API,
+        storefront, portal and member site hosts. A repeat replaces the Basis
+        Theory session until the card add is confirmed. Every refusal is one
+        `422` answer, which does not say whether the token is unknown, used,
+        expired or not a backup vault card add.
+      tags:
+      - payments
+      operationId: payments_v2026_04_create_card_add_three_ds_session
+      x-fluid-audience: public
+      parameters:
+      - name: session_token
+        in: path
+        required: true
+        description: The `session_token` the card add answered.
+        schema:
+          type: string
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              description: The Basis Theory browser package sends more fields. Only
+                `device_info` is read.
+              properties:
+                device_info:
+                  type: object
+                  description: What the bank asks about the shopper's browser.
+                  properties:
+                    browser_color_depth:
+                      type: string
+                    browser_javascript_enabled:
+                      type: boolean
+                    browser_java_enabled:
+                      type: boolean
+                    browser_language:
+                      type: string
+                    browser_screen_height:
+                      type: string
+                    browser_screen_width:
+                      type: string
+                    browser_tz:
+                      type: string
+                    browser_user_agent:
+                      type: string
+            examples:
+              browser:
+                summary: The browser data of the shopper
+                value:
+                  device_info:
+                    browser_color_depth: '24'
+                    browser_javascript_enabled: true
+                    browser_java_enabled: false
+                    browser_language: en-US
+                    browser_screen_height: '1080'
+                    browser_screen_width: '1920'
+                    browser_tz: '360'
+                    browser_user_agent: Mozilla/5.0
+      responses:
+        '200':
+          description: Session created
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/BasisTheoryThreeDsSessionResponse"
+              examples:
+                created:
+                  summary: A new session with a fingerprint request
+                  value:
+                    id: 0e6a4c1e-7a4b-4a53-9d2f-5a7c9b1d2e3f
+                    type: customer
+                    method_url: https://acs.example.test/method
+                    meta:
+                      request_id: 1f0c2b6e-8d5a-4c1b-9a3e-2b7d4e5f6a70
+                      timestamp: '2026-12-22T18:00:00Z'
+        '422':
+          description: The session could not be created
           content:
             application/json:
               schema:
@@ -2464,9 +2752,9 @@ paths:
         `buy_and_tokenize` when the cart contains a subscription); the optional
         `intent` field is accepted for compatibility but ignored. Cart-token
         authenticated. Returns `400` when Klarna rejects the session, `404` when
-        the cart is not found, `410` when the cart has already been processed or
-        holds an authorized enrollment, and `422` when the request body fails
-        validation.
+        the cart is not found or has no Klarna payment account, `410` when the
+        cart has already been processed or holds an authorized enrollment, and
+        `422` when the request body fails validation.
       tags:
       - klarna
       operationId: payments_v2026_04_klarna_create_session
@@ -2531,7 +2819,8 @@ paths:
               schema:
                 "$ref": "#/components/schemas/ErrorResponse"
         '404':
-          description: Cart not found
+          description: Cart not found, or no Klarna payment account serves the cart's
+            country
           content:
             application/json:
               schema:
@@ -2555,7 +2844,8 @@ paths:
         Refreshes an existing Klarna session (identified by `session_id` in the
         body) against the cart's current line items and totals. Cart-token
         authenticated. Returns `400` when Klarna rejects the update, `404` when the
-        cart is not found, `410` when the cart has already been processed or holds an authorized enrollment, and `422`
+        cart is not found or has no Klarna payment account, `410` when the cart
+        has already been processed or holds an authorized enrollment, and `422`
         for invalid parameters.
       tags:
       - klarna
@@ -2620,7 +2910,8 @@ paths:
               schema:
                 "$ref": "#/components/schemas/ErrorResponse"
         '404':
-          description: Cart not found
+          description: Cart not found, or no Klarna payment account serves the cart's
+            country
           content:
             application/json:
               schema:
