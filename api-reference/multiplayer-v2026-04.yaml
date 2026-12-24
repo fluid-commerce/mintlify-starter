@@ -728,25 +728,6 @@ paths:
                             type: string
                             maxLength: 300
                             description: What the step looks like done. Surrounding whitespace is dropped and must leave text.
-                    source_chat:
-                      type: object
-                      required:
-                        - id
-                        - through
-                      description: The Mist chat the work came from, and the newest message to copy its files through. Once the ticket is written, when the company has Cowork, a job copies the photos, PDFs and text files the person sent in that chat up to that message onto the ticket. Only the caller's own chat counts; a chat or message that is not there yet copies nothing and never refuses the ticket. Nothing is copied either for a caller without `multiplayer_tasks.update`, which adding a file needs, or `mist.view`, which reading the chat needs, for a bot, for a company Site's page, or by a repeated create once Mist works the ticket. It is not stored and not part of the submission's identity.
-                      properties:
-                        id:
-                          type: string
-                          minLength: 1
-                          maxLength: 255
-                          pattern: ^[A-Za-z0-9_-]+$
-                          description: The id of the caller's Mist chat.
-                        through:
-                          type: string
-                          minLength: 1
-                          maxLength: 255
-                          pattern: ^[A-Za-z0-9_-]+$
-                          description: The id or client_id of the newest message whose files are copied, along the path from the chat's first message to it.
       responses:
         '201':
           description: The newly created or identically retried task.
@@ -1167,6 +1148,9 @@ paths:
                     description: The ticket's images and files, oldest first, each with a link that reads it for ten minutes.
                     items:
                       $ref: '#/components/schemas/TaskAttachment'
+                  agency_work:
+                    description: The files the latest done proposal and the latest change request on the agency request this read shows carry, named by attachment id. Present only for a company with Cowork on.
+                    $ref: '#/components/schemas/AgencyWork'
                   merged_files:
                     type: array
                     description: 'The files of tickets merged into this one, read-only here: each merged ticket with the files it still holds, oldest merge first, at most ten tickets, those merged through another ticket included. Nothing is copied or moved, so splitting the merge takes them off this ticket again. Present only while the company has Cowork; empty when none.'
@@ -1309,6 +1293,25 @@ paths:
                         - 'null'
                       format: date
                       description: The calendar day the work is due, as YYYY-MM-DD, or null to clear it.
+                    source_chat:
+                      type: object
+                      required:
+                        - id
+                        - through
+                      description: 'The Mist chat the work came from, and the newest message to copy its files through. Once the change is saved, when the company has Cowork, a job copies the photos, PDFs and text files the person sent in that chat up to that message onto the ticket; nothing is copied while Mist works the ticket. Only the caller''s own chat counts; neither a chat nor a message that is not there yet ever refuses the change: the job tries again for one that is not there yet, and while the message is missing copies the files sent before the ticket was made. Nothing is copied either for a caller without `multiplayer_tasks.update`, which adding a file needs, or `mist.view`, which reading the chat needs, for a bot, or for a company Site''s page. It does not count as a change on its own: a request carrying only it is refused, as is one whose version is stale. It is not stored.'
+                      properties:
+                        id:
+                          type: string
+                          minLength: 1
+                          maxLength: 255
+                          pattern: ^[A-Za-z0-9_-]+$
+                          description: The id or client_id of the caller's Mist chat.
+                        through:
+                          type: string
+                          minLength: 1
+                          maxLength: 255
+                          pattern: ^[A-Za-z0-9_-]+$
+                          description: The id or client_id of the newest message whose files are copied, along the path from the chat's first message to it.
       responses:
         '200':
           description: The task as changed.
@@ -1942,7 +1945,7 @@ paths:
         - Cowork tasks
       x-fluid-audience: company
       summary: Check a step of the work's plan off or back on
-      description: 'Requires a user session with both multiplayer_tasks.update (or the existing application_themes.update permission) and multiplayer_tasks.view (or the existing application_themes.view permission), and the company''s COWORK feature flag. Names a step of the ticket''s plan by its words and which occurrence of those words it is (nth, from 0), and checks it off with done: true or back on with done: false. Putting the same check twice is one check and keeps the first checker and time; unchecking a step that is not checked changes nothing. A ticket without a plan matches the words in its description. It takes no task version: a tick does not change the task and must not conflict with an edit someone has open. It may carry the plan revision it was made against: a plan that has changed since is a conflict, answered with the current task. Work in another company, deleted work, and an unknown id all answer the same not-found; work deleted after that read answers 410.'
+      description: 'Requires a user session with both multiplayer_tasks.update (or the existing application_themes.update permission) and multiplayer_tasks.view (or the existing application_themes.view permission), and the company''s COWORK feature flag. Names a step of the ticket''s plan by its words and which occurrence of those words it is (nth, from 0), and checks it off with done: true or back on with done: false. Putting the same check twice is one check and keeps the first checker and time; unchecking a step that is not checked changes nothing. A ticket without a plan matches the words in its description. It takes no task version: a tick does not change the task and must not conflict with an edit someone has open. It may carry the plan revision it was made against: a plan that has changed since is a conflict, answered with the current task. A ticket merged into another is frozen until it is split, so its checks answer 409 with type merged. Work in another company, deleted work, and an unknown id all answer the same not-found; work deleted after that read answers 410.'
       security:
         - bearer_auth: []
       parameters:
@@ -2036,11 +2039,13 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
         '409':
-          description: The plan changed since the plan_revision the request named. `error.details` carries the current task and its plan_revision, so the client can refresh and retry.
+          description: '`conflict`: the plan changed since the plan_revision the request named. `error.details` carries the current task and its plan_revision, so the client can refresh and retry. `merged`: the ticket was merged into another, which `error.details.merged_into` names, and takes no checks until it is split.'
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/StepCheckPlanConflictError'
+                oneOf:
+                  - $ref: '#/components/schemas/StepCheckPlanConflictError'
+                  - $ref: '#/components/schemas/StepCheckMergedError'
         '410':
           description: The task was deleted after it was read and before the check landed.
           content:
@@ -3188,6 +3193,14 @@ paths:
                       minLength: 1
                       maxLength: 2000
                       description: Why. The agency reads it.
+                    attachment_ids:
+                      type: array
+                      maxItems: 10
+                      uniqueItems: true
+                      description: The ticket's attachments the refusal carries, as ids of files already attached to it. Files of another ticket, or since removed, answer 422 with `details.type` `attachment_not_found`.
+                      items:
+                        type: string
+                        format: uuid
                     expected_version:
                       type: integer
                       minimum: 0
@@ -3195,6 +3208,7 @@ paths:
             example:
               agency_request:
                 reason: The delivery date is too late
+                attachment_ids: []
                 expected_version: 3
       responses:
         '200':
@@ -3307,11 +3321,13 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
         '422':
-          description: The body is invalid, or the answer is not allowed in the request's stage (`details.type` is `invalid`, with the task in `details.task`).
+          description: The body is invalid, the answer is not allowed in the request's stage (`details.type` is `invalid`, with the task in `details.task`), or a named file is no longer on the ticket (`details.type` is `attachment_not_found`, with the task in `details.task`).
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/Error'
+                anyOf:
+                  - $ref: '#/components/schemas/AttachmentNotFoundError'
+                  - $ref: '#/components/schemas/Error'
   /api/v202604/multiplayer/tasks/{id}/agency-request/accept-revision:
     post:
       operationId: acceptMultiplayerTaskAgencyRevision
@@ -8651,6 +8667,146 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+  /api/v202604/multiplayer/preview-threads/{id}/task:
+    post:
+      operationId: createMultiplayerPreviewThreadTask
+      tags:
+        - Preview threads
+      x-fluid-audience: company
+      summary: Make a ticket from a preview comment
+      description: Requires a user session with application_themes.update and the company's COWORK flag; a company without it answers 404. Creates a ticket carrying the comment's body, page and theme, links the comment to it, and answers 201 with the ticket's pointer, or a null ticket for a caller without multiplayer_tasks.view. Pressing again for a comment that already has a live ticket answers 200 with that ticket and creates nothing; a caller without multiplayer_tasks.view gets 409 instead, with nothing about the ticket. The comment's status and run are left as they are. A reply, deleted comment, another company's comment and an unknown id all answer the same 404.
+      security:
+        - bearer_auth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: The root preview thread's database id.
+          schema:
+            type: integer
+      responses:
+        '200':
+          description: The ticket the comment already pointed at.
+          content:
+            application/json:
+              example:
+                ticket:
+                  id: 9271f7b9-237c-5dbe-ab78-f866652d747a
+                  status: open
+                  title: Change this to 'your collection'
+                status: 200
+                meta:
+                  request_uuid: null
+                  timestamp: '2026-11-12T17:54:00Z'
+              schema:
+                type: object
+                required:
+                  - ticket
+                  - status
+                  - meta
+                properties:
+                  ticket:
+                    $ref: '#/components/schemas/PreviewThreadTicket'
+                  status:
+                    const: 200
+                  meta:
+                    $ref: '#/components/schemas/Meta'
+        '201':
+          description: The ticket this request made.
+          content:
+            application/json:
+              example:
+                ticket:
+                  id: 9271f7b9-237c-5dbe-ab78-f866652d747a
+                  status: open
+                  title: Change this to 'your collection'
+                status: 201
+                meta:
+                  request_uuid: null
+                  timestamp: '2026-11-12T17:54:00Z'
+              schema:
+                type: object
+                required:
+                  - ticket
+                  - status
+                  - meta
+                properties:
+                  ticket:
+                    description: Null for a caller without multiplayer_tasks.view.
+                    oneOf:
+                      - $ref: '#/components/schemas/PreviewThreadTicket'
+                      - type: 'null'
+                  status:
+                    const: 201
+                  meta:
+                    $ref: '#/components/schemas/Meta'
+        '401':
+          description: Authentication is required.
+          content:
+            application/json:
+              example:
+                message: Invalid credentials.
+              schema:
+                type: object
+                required:
+                  - message
+                properties:
+                  message:
+                    type: string
+        '403':
+          description: A user session, company admin status, and application_themes.update are required.
+          content:
+            application/json:
+              example:
+                error: Not authorized.
+              schema:
+                $ref: '#/components/schemas/PermissionFilterError'
+        '404':
+          description: The COWORK feature flag is off, or the comment is a reply, deleted, in another company, or unknown.
+          content:
+            application/json:
+              example:
+                error:
+                  message: Preview thread not found
+                  details: {}
+                status: 404
+                meta:
+                  request_uuid: null
+                  timestamp: '2026-11-12T17:54:00Z'
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: The comment already has a ticket the caller cannot read, or a competing request left none to answer.
+          content:
+            application/json:
+              example:
+                error:
+                  message: This comment already has a ticket
+                  details:
+                    type: conflict
+                status: 409
+                meta:
+                  request_uuid: null
+                  timestamp: '2026-11-12T17:54:00Z'
+              schema:
+                $ref: '#/components/schemas/ConflictError'
+        '422':
+          description: The ticket the comment would make is invalid.
+          content:
+            application/json:
+              example:
+                error:
+                  message: Task is invalid
+                  details:
+                    type: invalid
+                    title:
+                      - can't be blank
+                status: 422
+                meta:
+                  request_uuid: null
+                  timestamp: '2026-11-12T17:54:00Z'
+              schema:
+                $ref: '#/components/schemas/Error'
   /api/v202604/multiplayer/discussions:
     get:
       operationId: listMultiplayerDiscussions
@@ -9017,6 +9173,7 @@ paths:
                 required:
                   - task
                   - editable
+                  - agency_work
                   - status
                   - meta
                 properties:
@@ -9025,6 +9182,8 @@ paths:
                   editable:
                     type: boolean
                     description: Whether the member may change the status now; false while the ticket is `handed`.
+                  agency_work:
+                    $ref: '#/components/schemas/AgencyWork'
                   attachments:
                     type: array
                     description: The images and files the customer attached, oldest first, each with a link that reads it for one minute.
@@ -9086,6 +9245,9 @@ paths:
                     delivery_overdue: false
                     last_step: null
                 editable: true
+                agency_work:
+                  done: null
+                  refusal: null
                 status: 200
                 meta:
                   request_uuid: 0c5b1f0e-6d52-4e0a-9f6a-2d3a1e8f7b41
@@ -10273,6 +10435,14 @@ paths:
                         - string
                         - 'null'
                       maxLength: 2000
+                    attachment_ids:
+                      type: array
+                      maxItems: 10
+                      uniqueItems: true
+                      description: The ticket's attachments the done carries, as ids the agency uploaded. Files of another ticket, or since removed, answer 422 with `details.type` `attachment_not_found`.
+                      items:
+                        type: string
+                        format: uuid
                     expected_version:
                       type: integer
                       minimum: 0
@@ -10280,6 +10450,7 @@ paths:
             example:
               done:
                 note: Both videos are live
+                attachment_ids: []
                 expected_version: 5
       responses:
         '200':
@@ -10409,13 +10580,156 @@ paths:
               schema:
                 $ref: '#/components/schemas/AgencyTaskConflictError'
         '422':
-          description: The body is invalid, or the step is not allowed in the request's stage (`details.type` is `invalid`, with the ticket in `details.task`).
+          description: The body is invalid, the step is not allowed in the request's stage (`details.type` is `invalid`, with the ticket in `details.task`), or a named file is no longer on the ticket (`details.type` is `attachment_not_found`, with the ticket in `details.task`).
           content:
             application/json:
               schema:
                 anyOf:
                   - $ref: '#/components/schemas/AgencyTaskInvalidError'
+                  - $ref: '#/components/schemas/AgencyTaskAttachmentNotFoundError'
                   - $ref: '#/components/schemas/Error'
+  /api/v202604/agencies/{agency}/tasks/{id}/attachments:
+    post:
+      operationId: addAgencyTaskAttachment
+      tags:
+        - Agency work
+      x-fluid-audience: company
+      summary: Attach an image or file to a ticket sent to the agency
+      description: 'Requires an admin-tier user session whose user is a kept member of the agency, confirmed again on this request. Any kept member may add a file to a ticket in the agency''s queue, to carry with a done proposal or a change request; the member is its uploader. Takes one multipart file. Its type is read from its bytes, never its name: PNG, JPEG, GIF, WebP, PDF, Word, Excel and PowerPoint documents are recognised from their contents, and plain text, CSV and Markdown are accepted by name only when the bytes are text. SVG, HTML and anything else are refused. A file can be at most 25 MB and a ticket holds at most 20. The upload is refused while a run holds the work; a finished run''s result does not refuse it. The bytes are stored privately and read only through the one-minute link the ticket''s detail lists for an agency member. No route removes a file here: files leave with the ticket''s own attachments.'
+      security:
+        - bearer_auth: []
+      parameters:
+        - $ref: '#/components/parameters/AgencyKey'
+        - $ref: '#/components/parameters/AgencyTaskId'
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required:
+                - file
+              properties:
+                file:
+                  type: string
+                  format: binary
+                  description: The image or file to attach.
+                client_file_id:
+                  type: string
+                  minLength: 1
+                  maxLength: 255
+                  pattern: ^[A-Za-z0-9_-]+$
+                  description: 'Names this upload for retries: another upload of this ticket by the same person with the same client_file_id answers 200 with the attachment the first one added, and stores nothing. A retry after that attachment was removed answers 410 and adds nothing.'
+      responses:
+        '200':
+          description: 'A retry with the same client_file_id: the attachment the first upload added.'
+          content:
+            application/json:
+              example:
+                attachment:
+                  id: 01a1d0e4-22df-7ea1-86c0-2fe24a6081d3
+                  byte_size: 1874
+                  content_type: image/png
+                  created_at: '2026-11-12T17:52:54Z'
+                  filename: logo.png
+                  kind: image
+                  source: board
+                  url: https://storage.googleapis.com/private-bucket/cowork/ticket_attachments/96778814/9271f7b9-237c-5dbe-ab78-f866652d747a/01a1d0e4-22df-7ea1-86c0-2fe24a6081d3?expires=60
+                  uploader:
+                    id: '433400890'
+                    name: Admin Acme
+                    kind: user
+                status: 200
+                meta:
+                  request_uuid: null
+                  timestamp: '2026-11-12T17:52:54Z'
+              schema:
+                type: object
+                required:
+                  - attachment
+                  - status
+                  - meta
+                properties:
+                  attachment:
+                    $ref: '#/components/schemas/TaskAttachment'
+                  status:
+                    const: 200
+                  meta:
+                    $ref: '#/components/schemas/Meta'
+        '201':
+          description: The attachment as the ticket now lists it.
+          content:
+            application/json:
+              example:
+                attachment:
+                  id: 01a1d0e4-22df-7ea1-86c0-2fe24a6081d3
+                  byte_size: 1874
+                  content_type: image/png
+                  created_at: '2026-11-12T17:52:54Z'
+                  filename: logo.png
+                  kind: image
+                  source: board
+                  url: https://storage.googleapis.com/private-bucket/cowork/ticket_attachments/96778814/9271f7b9-237c-5dbe-ab78-f866652d747a/01a1d0e4-22df-7ea1-86c0-2fe24a6081d3?expires=60
+                  uploader:
+                    id: '433400890'
+                    name: Admin Acme
+                    kind: user
+                status: 201
+                meta:
+                  request_uuid: null
+                  timestamp: '2026-11-12T17:52:54Z'
+              schema:
+                type: object
+                required:
+                  - attachment
+                  - status
+                  - meta
+                properties:
+                  attachment:
+                    $ref: '#/components/schemas/TaskAttachment'
+                  status:
+                    const: 201
+                  meta:
+                    $ref: '#/components/schemas/Meta'
+        '401':
+          description: Authentication is required.
+        '403':
+          description: Either the caller is not an admin-tier user session (a bare `message` body), or the user is not a kept member of the agency (an error whose `details.type` is `not_member`).
+          content:
+            application/json:
+              schema:
+                anyOf:
+                  - $ref: '#/components/schemas/Error'
+                  - type: object
+                    required:
+                      - message
+                    properties:
+                      message:
+                        type: string
+        '404':
+          description: The agency key is not an agency, the ticket is not in its queue (including one deleted or whose company turned Cowork off while the upload ran), or the signed-in company does not have Cowork.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '410':
+          description: 'A retry with a client_file_id whose attachment was removed from the ticket since: nothing is stored.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          description: The file was missing, empty, over 25 MB, of a refused type, or the ticket already holds 20, or client_file_id was malformed; or a run holds the work. details.type names the reason.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: 'The file could not be stored; nothing was attached. Try again. With a client_file_id the file may already be attached: retry with the same client_file_id.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
   /api/v202604/agencies/{agency}/tasks/{id}/take-back-done:
     post:
       operationId: takeBackAgencyTaskDone
@@ -13502,6 +13816,10 @@ components:
           type: integer
           minimum: 0
           description: How many images and files the work holds. Present on the cards of the task list, a task, task writes, Mist's answers and assessments, and the board while the company has Cowork; left out otherwise.
+        unread_message_count:
+          type: integer
+          minimum: 0
+          description: 'How many messages on the ticket are new to the person looking: messages from someone else sent after their read marker. No message posted as a BotMessage counts, the "Ticket updates" notes included, and neither do thread-only replies; an archived or deleted conversation counts 0, and so does every ticket for a person who may not use Messaging. Reading the messages on any device clears it. Present while the company has Cowork on the cards of the task list, a task, the responses to task writes, duplicate merges, dismissals and splits, agency asks, and Mist''s answers and assessments. The key is left out, not 0, on the brief cards of refusals and start requests, on the board, and for a company without Cowork.'
         agency_request:
           description: 'Where the work stands with its agency: the open request, else the latest request when it closed as declined or done, else null. Present on the task list, a single task, and the writes the task routes themselves answer (creating and changing a task, and sending, withdrawing and answering its agency request), including the task in a 409 or 422. The key is left out, not null, on other responses that carry a task: assessments and their answers, discussion decisions, task links and reviews, the board, and the agency''s own read; read the task to see it. It names the agency and carries no agency member, owner, pick-up or time. A client sends its `version` as `expected_version` when it answers a quote or finished work.'
           anyOf:
@@ -14449,6 +14767,24 @@ components:
           type: integer
         meta:
           $ref: '#/components/schemas/Meta'
+    AttachmentNotFoundError:
+      description: A named file is no longer on the ticket (`details.type` is `attachment_not_found`), with the ticket as it is.
+      allOf:
+        - $ref: '#/components/schemas/Error'
+        - type: object
+          properties:
+            error:
+              type: object
+              properties:
+                details:
+                  type: object
+                  required:
+                    - type
+                  properties:
+                    type:
+                      const: attachment_not_found
+                    task:
+                      $ref: '#/components/schemas/Task'
     PermissionFilterError:
       description: A 403 body. The permission filter renders a bare error message when the caller lacks the grant; the operation's own refusals render the Error envelope.
       oneOf:
@@ -14554,6 +14890,43 @@ components:
                     plan_revision:
                       type: integer
                       minimum: 0
+    StepCheckMergedError:
+      description: A step check refused because the ticket was merged into another. Nothing was written; the ticket takes no checks until it is split.
+      allOf:
+        - $ref: '#/components/schemas/ConflictError'
+        - type: object
+          required:
+            - error
+          properties:
+            error:
+              type: object
+              required:
+                - details
+              properties:
+                details:
+                  type: object
+                  required:
+                    - type
+                    - merged_into
+                    - task
+                  properties:
+                    type:
+                      type: string
+                      enum:
+                        - merged
+                    merged_into:
+                      type: object
+                      required:
+                        - id
+                        - title
+                      properties:
+                        id:
+                          type: string
+                          format: uuid
+                        title:
+                          type: string
+                    task:
+                      $ref: '#/components/schemas/Task'
     StatusNotYoursError:
       description: A status write by someone who does not work the ticket (Cowork Phase 025). The ticket is as the viewer reads it.
       allOf:
@@ -14966,6 +15339,45 @@ components:
       properties:
         agency:
           $ref: '#/components/schemas/Agency'
+    AgencyWork:
+      type: object
+      description: The files the latest done proposal and the latest change request on the agency request carry (Cowork Phase 031), named by attachment id. The ticket's attachments list gives each file with its link.
+      required:
+        - done
+        - refusal
+      properties:
+        done:
+          description: The latest done proposal the agency has not taken back, or null when there is none.
+          anyOf:
+            - $ref: '#/components/schemas/AgencyWorkStep'
+            - type: 'null'
+        refusal:
+          description: The latest change request, or null when none was asked.
+          anyOf:
+            - $ref: '#/components/schemas/AgencyWorkStep'
+            - type: 'null'
+    AgencyWorkStep:
+      type: object
+      description: A done proposal or change request with the ticket files it carries.
+      required:
+        - at
+        - note
+        - attachment_ids
+      properties:
+        at:
+          type: string
+          format: date-time
+        note:
+          type:
+            - string
+            - 'null'
+          description: The done note or the reason for the change request.
+        attachment_ids:
+          type: array
+          description: The ticket attachments the step carries, ordered by the file's created_at and id. A file removed from the ticket since is left out.
+          items:
+            type: string
+            format: uuid
     AgencyTask:
       description: 'A ticket as an agency''s member reads it: the task API''s ticket plus the company it belongs to, who in the agency has picked it up, and the agency''s sent request for it. The customer''s linked threads and Mist''s plan stay with the company: `source_threads` is always empty, and `run_thread_id` and `plan` are always null. A pick-up or release sends the request''s `version` back as `expected_version`, so a change made since is refused.'
       allOf:
@@ -15140,6 +15552,24 @@ components:
                   properties:
                     type:
                       const: invalid
+                    task:
+                      $ref: '#/components/schemas/AgencyTask'
+    AgencyTaskAttachmentNotFoundError:
+      description: A named file is no longer on the ticket (`details.type` is `attachment_not_found`), with the ticket as it is.
+      allOf:
+        - $ref: '#/components/schemas/Error'
+        - type: object
+          properties:
+            error:
+              type: object
+              properties:
+                details:
+                  type: object
+                  required:
+                    - type
+                  properties:
+                    type:
+                      const: attachment_not_found
                     task:
                       $ref: '#/components/schemas/AgencyTask'
     AgencyTaskNotPickedUpError:
