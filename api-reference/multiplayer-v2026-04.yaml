@@ -458,9 +458,16 @@ paths:
             type: string
             enum:
               - waiting
+        - name: filter[turn]
+          in: query
+          description: '`you` keeps the work that is the signed-in user''s turn, the same work `/tasks/turn-count` counts. That is work whose agency waits for an answer, when this person sent it, or made it and no sender is shown, unless Mist''s run on it stopped (`run_stopped`). It is also work no agency has and Mist is not running: work this person owns, and work they made that has no owner and is in review, needs info, or has open questions from Mist. Any other value answers 422. The filter narrows what the caller may already read and grants no access of its own.'
+          schema:
+            type: string
+            enum:
+              - you
         - name: filter[title]
           in: query
-          description: Keep work whose title contains this text, ignoring case. `%` and `_` match themselves.
+          description: Keep work whose title or request contains this text, ignoring case. `%` and `_` match themselves.
           schema:
             type: string
             minLength: 1
@@ -935,6 +942,53 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+  /api/v202604/multiplayer/tasks/turn-count:
+    get:
+      operationId: getMultiplayerTasksTurnCount
+      tags:
+        - Cowork tasks
+      x-fluid-audience: company
+      summary: Count the tickets that are the signed-in user's turn
+      description: 'Requires a user session with multiplayer_tasks.view or application_themes.view. Counts the work that `filter[turn]=you` on the task list keeps for the signed-in user: the same tickets, counted the same way, without returning them. No request parameters: the reader is always the signed-in user.'
+      security:
+        - bearer_auth: []
+      responses:
+        '200':
+          description: The number of tickets that are the signed-in user's turn.
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - turn_count
+                  - status
+                  - meta
+                properties:
+                  turn_count:
+                    type: object
+                    additionalProperties: false
+                    required:
+                      - you
+                    properties:
+                      you:
+                        type: integer
+                        minimum: 0
+                        description: Tickets that are the signed-in user's turn.
+                  status:
+                    const: 200
+                  meta:
+                    $ref: '#/components/schemas/Meta'
+              example:
+                turn_count:
+                  you: 2
+                status: 200
+                meta:
+                  request_uuid: 0c5b1f0e-6d52-4e0a-9f6a-2d3a1e8f7b41
+                  timestamp: '2026-10-16T20:58:32Z'
+        '401':
+          description: Authentication is required.
+        '403':
+          description: A user session, company admin status, and read permission are required.
   /api/v202604/multiplayer/tasks/{id}:
     get:
       operationId: getMultiplayerTask
@@ -996,11 +1050,13 @@ paths:
                 start_request: null
                 accepted_start_request_run: false
                 result: null
+                theme: null
                 evidence: []
                 latest_review: null
                 checkable: false
                 editable: true
                 plannable: true
+                answerable: true
                 status: 200
                 meta:
                   request_uuid: null
@@ -1013,11 +1069,13 @@ paths:
                   - start_request
                   - accepted_start_request_run
                   - result
+                  - theme
                   - evidence
                   - latest_review
                   - checkable
                   - editable
                   - plannable
+                  - answerable
                   - status
                   - meta
                 properties:
@@ -1041,6 +1099,53 @@ paths:
                     anyOf:
                       - $ref: '#/components/schemas/StandaloneRunResult'
                       - type: 'null'
+                  theme:
+                    type:
+                      - object
+                      - 'null'
+                    description: The theme the ticket works on and where it came from, or null when it has none. A deleted theme's id is still named, with status deleted. Changeable is false while a run holds the task, for a ticket from a comment, and for a reader without the planning and theme view grants. A reader without application_themes.view gets a null name, status and live_since.
+                    required:
+                      - id
+                      - name
+                      - status
+                      - live_since
+                      - source
+                      - changeable
+                    properties:
+                      id:
+                        type: integer
+                        description: The theme's id.
+                      name:
+                        type:
+                          - string
+                          - 'null'
+                        description: The theme's name; null when the theme is deleted or belongs to another company, and for a reader who may not view themes.
+                      status:
+                        type:
+                          - string
+                          - 'null'
+                        enum:
+                          - live
+                          - draft
+                          - deleted
+                          - null
+                        description: Live when the theme is the company's active theme, draft otherwise, deleted when it no longer exists for the company; null for a reader who may not view themes.
+                      live_since:
+                        type:
+                          - string
+                          - 'null'
+                        format: date-time
+                        description: When the theme last went live, which can be before the ticket took it; null unless status is live and Fluid has that date.
+                      source:
+                        type: string
+                        enum:
+                          - comment
+                          - chosen
+                          - run
+                        description: 'Where the theme came from: comment, a comment the ticket came from; chosen, set on the ticket by a person or by the first run that used it; run, an older ticket with none set, the theme its last run worked on.'
+                      changeable:
+                        type: boolean
+                        description: Whether the reader may choose the ticket's theme now.
                   evidence:
                     type: array
                     maxItems: 20
@@ -1072,15 +1177,18 @@ paths:
                             $ref: '#/components/schemas/MistPageResult'
                   checkable:
                     type: boolean
-                    description: Whether the reader may ask Mist to check this work now. The task is in review with a result its worker stored, no check of it is running, Cowork is on, and the reader holds the check endpoint's grants.
+                    description: Whether the reader may ask Mist to check this work now. The work is in review or done, or marked done by its agency and waiting for the customer's answer, whoever did it, no check of it is running, Cowork is on, and the reader holds the check endpoint's grants and mist.view, which reading the outcome needs. False for people whose store access came from a ticket sent to an agency.
                   editable:
                     type: boolean
                     description: Whether the reader may rewrite this work's title and request through the content endpoint now. No run holds the work, and the reader holds multiplayer_tasks.update or application_themes.update.
                   plannable:
                     type: boolean
                     description: Whether the reader holds multiplayer_tasks.update or application_themes.update, the grant the priority, due date, owner, position and status endpoints ask for. A run on the work does not change it; each endpoint still checks the work's current state.
+                  answerable:
+                    type: boolean
+                    description: Whether the reader holds multiplayer_tasks.execute, the grant the endpoints that answer an agency ask for. Each endpoint still checks where the request stands.
                   latest_review:
-                    description: Mist's newest check of this work, running or settled, whoever asked for it, or null before any. Null without mist.view.
+                    description: Mist's newest check of this work, running or settled, whoever asked for it, or null before any. Null without mist.view, once the ticket's agency marks the work done again after a settled check, and for people whose store access came from a ticket sent to an agency.
                     anyOf:
                       - $ref: '#/components/schemas/TaskCheck'
                       - type: 'null'
@@ -1089,11 +1197,83 @@ paths:
                     description: The ticket's images and files, oldest first, each with a link that reads it for ten minutes.
                     items:
                       $ref: '#/components/schemas/TaskAttachment'
+                  agency_work:
+                    description: The files the latest done proposal and the latest change request on the agency request this read shows carry, named by attachment id. Present only for a company with Cowork on.
+                    $ref: '#/components/schemas/AgencyWork'
+                  merged_files:
+                    type: array
+                    description: 'The files of tickets merged into this one, read-only here: each merged ticket with the files it still holds, oldest merge first, at most ten tickets, those merged through another ticket included. Nothing is copied or moved, so splitting the merge takes them off this ticket again. Present only while the company has Cowork; empty when none.'
+                    items:
+                      type: object
+                      additionalProperties: false
+                      required:
+                        - ticket
+                        - attachments
+                      properties:
+                        ticket:
+                          type: object
+                          additionalProperties: false
+                          required:
+                            - id
+                            - title
+                          properties:
+                            id:
+                              type: string
+                              format: uuid
+                            title:
+                              type: string
+                        attachments:
+                          type: array
+                          description: The merged ticket's images and files, oldest first, each with a link that reads it as this ticket's attachments do.
+                          items:
+                            $ref: '#/components/schemas/TaskAttachment'
+                  comment_files:
+                    type: array
+                    maxItems: 50
+                    description: 'The files sent on the ticket''s comments, read-only here: names and links only, never previews, as the addresses came from senders'' clients. Holds only files on comments the reader can read: each on a message in the ticket''s channel seen since the reader''s own seat was added, newest message first, at most fifty. Nothing is copied, so a comment''s file leaves with the comment. Absent while the company does not have Cowork, when the caller lacks messaging.view, and to a company Site''s page; empty when there are none.'
+                    items:
+                      type: object
+                      additionalProperties: false
+                      required:
+                        - id
+                        - filename
+                        - content_type
+                        - byte_size
+                        - url
+                        - sent_at
+                      properties:
+                        id:
+                          type: string
+                          format: uuid
+                        filename:
+                          type: string
+                          description: The name the file was sent under, kept only as a label.
+                        content_type:
+                          type:
+                            - string
+                            - 'null'
+                          description: The type the sender's client said, or null when it sent none.
+                        byte_size:
+                          type:
+                            - integer
+                            - 'null'
+                          description: The size in bytes, or null when it was not sent.
+                        url:
+                          type: string
+                          format: uri
+                          description: The https address the sender's client gave; clients never load it by themselves.
+                        sent_at:
+                          type: string
+                          format: date-time
+                          description: When the file's message was sent.
                   people:
                     type: array
                     description: 'The people on the ticket: its comment channel''s active seats among the company''s eligible admins, ordered by name. Absent while the company does not have Cowork.'
                     items:
                       $ref: '#/components/schemas/TaskPerson'
+                  milestones:
+                    description: Who created, finished and approved the ticket, and when Mist started its run. Present only for a company with Cowork on.
+                    $ref: '#/components/schemas/TaskMilestones'
                   plan_revision:
                     type: integer
                     minimum: 0
@@ -1204,6 +1384,25 @@ paths:
                         - 'null'
                       format: date
                       description: The calendar day the work is due, as YYYY-MM-DD, or null to clear it.
+                    source_chat:
+                      type: object
+                      required:
+                        - id
+                        - through
+                      description: 'The Mist chat the work came from, and the newest message to copy its files through. Once the change is saved, when the company has Cowork, a job copies the photos, PDFs and text files the person sent in that chat up to that message onto the ticket; nothing is copied while Mist works the ticket. Only the caller''s own chat counts; neither a chat nor a message that is not there yet ever refuses the change: the job tries again for one that is not there yet, and while the message is missing copies the files sent before the ticket was made. Nothing is copied either for a caller without `multiplayer_tasks.update`, which adding a file needs, or `mist.view`, which reading the chat needs, for a bot, or for a company Site''s page. It does not count as a change on its own: a request carrying only it is refused, as is one whose version is stale. It is not stored.'
+                      properties:
+                        id:
+                          type: string
+                          minLength: 1
+                          maxLength: 255
+                          pattern: ^[A-Za-z0-9_-]+$
+                          description: The id or client_id of the caller's Mist chat.
+                        through:
+                          type: string
+                          minLength: 1
+                          maxLength: 255
+                          pattern: ^[A-Za-z0-9_-]+$
+                          description: The id or client_id of the newest message whose files are copied, along the path from the chat's first message to it.
       responses:
         '200':
           description: The task as changed.
@@ -1574,6 +1773,128 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+  /api/v202604/multiplayer/tasks/{id}/theme:
+    put:
+      operationId: modifyMultiplayerTaskTheme
+      tags:
+        - Cowork tasks
+      x-fluid-audience: company
+      summary: Say which theme the company's work works on
+      description: Requires a user session with multiplayer_tasks.update or the existing application_themes.update permission, and application_themes.view. Stores the theme the ticket works on. The choice is its own register and does not change the task version, so a waiting Start stays acceptable. A waiting Start that names another theme is cancelled. A choice is changed to another theme, never cleared. Work a run holds, work that came from a comment on a theme, and a theme deleted since it was read are refused. Work in another company, deleted work, and an unknown id all answer the same not-found; work deleted after that read and before the choice lands answers 410. A successful write announces a data-free invalidation on every theme this work's linked discussions sit on.
+      security:
+        - bearer_auth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: The task UUID returned at creation or in a task page.
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            example:
+              theme_change:
+                theme_id: 520942414
+            schema:
+              type: object
+              required:
+                - theme_change
+              properties:
+                theme_change:
+                  type: object
+                  required:
+                    - theme_id
+                  properties:
+                    theme_id:
+                      type: integer
+                      minimum: 1
+                      description: The theme the ticket works on.
+      responses:
+        '200':
+          description: The task with its theme chosen.
+          content:
+            application/json:
+              example:
+                task:
+                  id: 9271f7b9-237c-5dbe-ab78-f866652d747a
+                  agency: null
+                  agency_join_request: null
+                  agency_request: null
+                  assignee: null
+                  assigner: null
+                  board_position: null
+                  board_position_at_ms: null
+                  category: null
+                  client_id: acme-videos
+                  company_id: 96778814
+                  created_at: '2026-11-12T17:50:31Z'
+                  creator_id: 433400890
+                  description: Use videos from the media library
+                  due_on: null
+                  kind: null
+                  lock_version: 0
+                  merged_from: []
+                  merged_into: null
+                  mist_confidence:
+                    state: not_assessed
+                  plan: null
+                  priority: null
+                  run_id: null
+                  run_thread_id: null
+                  source_threads: []
+                  status: open
+                  status_editable: true
+                  tags: []
+                  title: Add customer videos
+                  updated_at: '2026-11-12T17:50:33Z'
+                status: 200
+                meta:
+                  request_uuid: null
+                  timestamp: '2026-11-12T17:50:33Z'
+              schema:
+                type: object
+                required:
+                  - task
+                  - status
+                  - meta
+                properties:
+                  task:
+                    $ref: '#/components/schemas/Task'
+                  status:
+                    const: 200
+                  meta:
+                    $ref: '#/components/schemas/Meta'
+        '401':
+          description: Authentication is required.
+        '403':
+          description: A user session, company admin status, planning permission, and theme view permission are required.
+        '404':
+          description: The task is unavailable in this company.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: The task was merged into another. The current task is included.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ConflictError'
+        '410':
+          description: The task was deleted after it was read and before the theme was chosen.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          description: The theme is unavailable, the task is held by a run, the ticket came from a comment, or the request is invalid.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
   /api/v202604/multiplayer/tasks/{id}/due-on:
     put:
       operationId: modifyMultiplayerTaskDueOn
@@ -1837,7 +2158,7 @@ paths:
         - Cowork tasks
       x-fluid-audience: company
       summary: Check a step of the work's plan off or back on
-      description: 'Requires a user session with both multiplayer_tasks.update (or the existing application_themes.update permission) and multiplayer_tasks.view (or the existing application_themes.view permission), and the company''s COWORK feature flag. Names a step of the ticket''s plan by its words and which occurrence of those words it is (nth, from 0), and checks it off with done: true or back on with done: false. Putting the same check twice is one check and keeps the first checker and time; unchecking a step that is not checked changes nothing. A ticket without a plan matches the words in its description. It takes no task version: a tick does not change the task and must not conflict with an edit someone has open. It may carry the plan revision it was made against: a plan that has changed since is a conflict, answered with the current task. Work in another company, deleted work, and an unknown id all answer the same not-found; work deleted after that read answers 410.'
+      description: 'Requires a user session with both multiplayer_tasks.update (or the existing application_themes.update permission) and multiplayer_tasks.view (or the existing application_themes.view permission), and the company''s COWORK feature flag. Names a step of the ticket''s plan by its words and which occurrence of those words it is (nth, from 0), and checks it off with done: true or back on with done: false. Putting the same check twice is one check and keeps the first checker and time; unchecking a step that is not checked changes nothing. A ticket without a plan matches the words in its description. It takes no task version: a tick does not change the task and must not conflict with an edit someone has open. It may carry the plan revision it was made against: a plan that has changed since is a conflict, answered with the current task. A ticket merged into another is frozen until it is split, so its checks answer 409 with type merged. Work in another company, deleted work, and an unknown id all answer the same not-found; work deleted after that read answers 410.'
       security:
         - bearer_auth: []
       parameters:
@@ -1931,11 +2252,13 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
         '409':
-          description: The plan changed since the plan_revision the request named. `error.details` carries the current task and its plan_revision, so the client can refresh and retry.
+          description: '`conflict`: the plan changed since the plan_revision the request named. `error.details` carries the current task and its plan_revision, so the client can refresh and retry. `merged`: the ticket was merged into another, which `error.details.merged_into` names, and takes no checks until it is split.'
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/StepCheckPlanConflictError'
+                oneOf:
+                  - $ref: '#/components/schemas/StepCheckPlanConflictError'
+                  - $ref: '#/components/schemas/StepCheckMergedError'
         '410':
           description: The task was deleted after it was read and before the check landed.
           content:
@@ -2634,6 +2957,11 @@ paths:
                     stage: accepted
                     version: 2
                     sent_at: '2026-11-12T17:51:47.993Z'
+                    sent_by:
+                      id: '433400890'
+                      name: Admin Acme
+                      kind: user
+                    auto_accept_at: null
                     quote:
                       hours: 4
                       deliver_on: '2026-11-14'
@@ -2801,6 +3129,11 @@ paths:
                     stage: requested
                     version: 3
                     sent_at: '2026-11-12T17:51:08.978Z'
+                    sent_by:
+                      id: '433400890'
+                      name: Admin Acme
+                      kind: user
+                    auto_accept_at: null
                     quote: null
                     last_step:
                       kind: quote_declined
@@ -2945,6 +3278,11 @@ paths:
                     stage: done_proposed
                     version: 1
                     sent_at: '2026-11-12T17:51:46.759Z'
+                    sent_by:
+                      id: '433400890'
+                      name: Admin Acme
+                      kind: user
+                    auto_accept_at: null
                     quote: null
                     last_step:
                       kind: work_accepted
@@ -3068,6 +3406,14 @@ paths:
                       minLength: 1
                       maxLength: 2000
                       description: Why. The agency reads it.
+                    attachment_ids:
+                      type: array
+                      maxItems: 10
+                      uniqueItems: true
+                      description: The ticket's attachments the refusal carries, as ids of files already attached to it. Files of another ticket, or since removed, answer 422 with `details.type` `attachment_not_found`.
+                      items:
+                        type: string
+                        format: uuid
                     expected_version:
                       type: integer
                       minimum: 0
@@ -3075,6 +3421,7 @@ paths:
             example:
               agency_request:
                 reason: The delivery date is too late
+                attachment_ids: []
                 expected_version: 3
       responses:
         '200':
@@ -3096,6 +3443,11 @@ paths:
                     stage: accepted
                     version: 4
                     sent_at: '2026-11-12T17:52:38.182Z'
+                    sent_by:
+                      id: '433400890'
+                      name: Admin Acme
+                      kind: user
+                    auto_accept_at: null
                     quote:
                       hours: 6.5
                       deliver_on: '2026-11-15'
@@ -3182,11 +3534,13 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
         '422':
-          description: The body is invalid, or the answer is not allowed in the request's stage (`details.type` is `invalid`, with the task in `details.task`).
+          description: The body is invalid, the answer is not allowed in the request's stage (`details.type` is `invalid`, with the task in `details.task`), or a named file is no longer on the ticket (`details.type` is `attachment_not_found`, with the task in `details.task`).
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/Error'
+                anyOf:
+                  - $ref: '#/components/schemas/AttachmentNotFoundError'
+                  - $ref: '#/components/schemas/Error'
   /api/v202604/multiplayer/tasks/{id}/agency-request/accept-revision:
     post:
       operationId: acceptMultiplayerTaskAgencyRevision
@@ -3246,6 +3600,11 @@ paths:
                     stage: accepted
                     version: 4
                     sent_at: '2026-11-12T17:52:39.994Z'
+                    sent_by:
+                      id: '433400890'
+                      name: Admin Acme
+                      kind: user
+                    auto_accept_at: null
                     quote:
                       hours: 9
                       deliver_on: '2026-11-18'
@@ -3403,6 +3762,11 @@ paths:
                     stage: accepted
                     version: 4
                     sent_at: '2026-11-12T17:52:38.813Z'
+                    sent_by:
+                      id: '433400890'
+                      name: Admin Acme
+                      kind: user
+                    auto_accept_at: null
                     quote:
                       hours: 6.5
                       deliver_on: '2026-11-15'
@@ -3560,6 +3924,11 @@ paths:
                     stage: accepted
                     version: 5
                     sent_at: '2026-11-12T17:52:38.554Z'
+                    sent_by:
+                      id: '433400890'
+                      name: Admin Acme
+                      kind: user
+                    auto_accept_at: null
                     quote:
                       hours: 6.5
                       deliver_on: '2026-11-15'
@@ -3705,6 +4074,11 @@ paths:
                     stage: requested
                     version: 0
                     sent_at: '2026-11-12T17:51:47.534Z'
+                    sent_by:
+                      id: '433400890'
+                      name: Admin Acme
+                      kind: user
+                    auto_accept_at: null
                     quote: null
                     last_step: null
                     revised_quote: null
@@ -3843,6 +4217,11 @@ paths:
                     stage: requested
                     version: 0
                     sent_at: '2026-11-12T17:51:44.222Z'
+                    sent_by:
+                      id: '433400890'
+                      name: Admin Acme
+                      kind: user
+                    auto_accept_at: null
                     quote: null
                     last_step: null
                     revised_quote: null
@@ -5657,7 +6036,7 @@ paths:
         - Mist runs
       x-fluid-audience: company
       summary: Save an authenticated Start in Mist instruction
-      description: 'Requires a user session, company admin status, and multiplayer_tasks.execute or application_themes.update. The caller must name the task version it saw. The task must be open or kept, or needs_info for a desktop request or one with a reply; saving the request leaves its assignee as it is, and the run claim on acceptance gives unassigned work to the requester. The request remains pending while Desktop is closed. A cloud request (`runner: cloud`) instead queues a box Rails starts for it, and `runner: auto` lets Rails choose between the two. A ticket an agency is building, whose open agency request is `accepted` or `done_proposed`, is refused with 422 (`details.type` `agency_building`) until the agency''s work is accepted or the request closes; a ticket at `requested` or `quoted` is not blocked. Its UUID is a reference, not a credential; a plain task URL never authorizes execution. An exact retry by the same requester and client id returns the original request without refreshing its task version or scope. A publish request (`action: publish`) puts the work the requester''s saved cloud box keeps onto the theme or Mist app that work ran on, which Rails names; it needs application_themes.update for a theme, or mist.code for a Mist app, and work in review, and its run returns the work to review, or to needs_info when it could not publish. A publish of Mist app work saves target `mist_app` and fills `requested_target_mist_id` with the app, which its run pushes to. A We-Bots bot calls this with its owner''s own login and names itself in `X-Fluid-Bot-Id`; a work request then records the bot in `requested_by_bot` (and the bot run it came from, whose conversation is told the cloud run''s result and wakes the bot there). The header is attribution only: the owner is the requester and accepts the Start, on Mist Desktop or through the cloud runner, as for any Start.'
+      description: 'Requires a user session, company admin status, and multiplayer_tasks.execute or application_themes.update. The caller must name the task version it saw. The task must be open, kept, or needs_info; saving the request leaves its assignee as it is, and the run claim on acceptance gives unassigned work to the requester. The request remains pending while Desktop is closed. A ticket starts work only in Mist Desktop now: `runner: auto` means `desktop`. A new request with `runner: cloud`, `action: publish` or a `reply` is refused with 422 and the words that say where to do that work now. An exact retry of a Start saved earlier, including an old cloud or publish Start, returns the original request without refreshing its task version or scope. A ticket an agency is building, whose open agency request is `accepted` or `done_proposed`, is refused with 422 (`details.type` `agency_building`) until the agency''s work is accepted or the request closes; a ticket at `requested` or `quoted` is not blocked. Its UUID is a reference, not a credential; a plain task URL never authorizes execution. A We-Bots bot calls this with its owner''s own login and names itself in `X-Fluid-Bot-Id`; a work request then records the bot in `requested_by_bot`, and the bot run it came from. The header is attribution only: the owner is the requester and accepts the Start in Mist Desktop, as for any Start, and the result is saved on the ticket.'
       security:
         - bearer_auth: []
       parameters:
@@ -5682,8 +6061,6 @@ paths:
               start_request:
                 client_id: f70203a2-7712-4713-acf8-d4d0b8ad09af
                 expected_version: 2
-                reply: 20% off, ending October 31
-                runner: cloud
             schema:
               type: object
               required:
@@ -5707,6 +6084,12 @@ paths:
                       type: integer
                       minimum: 1
                       description: Optional company theme chosen in the browser. Desktop chooses one if absent. Not allowed with the company_api target.
+                    seen_theme_id:
+                      type:
+                        - integer
+                        - 'null'
+                      minimum: 1
+                      description: The `theme.id` the ticket showed when Start was clicked, or null when it showed no theme. When the ticket's theme is another one by the time the request is saved, nothing is saved and the answer is 409. Choosing a theme leaves the task version alone, so `expected_version` does not catch it. Left out, the theme is not compared; an exact retry of a saved Start never compares it.
                     target:
                       type: string
                       enum:
@@ -5721,23 +6104,23 @@ paths:
                         - cloud
                         - auto
                       default: desktop
-                      description: 'Where Mist runs the work. `desktop` is the requester''s Mist Desktop. `cloud` is a box Rails starts and runs as the requester; it takes company_api or theme work, but not work from a preview discussion, needs the company''s MIST_CLOUD_RUNS flag, and only that box''s run can accept it. `auto` asks Rails to choose when it saves the request: `cloud` when the company has the flag on and the work is not from a preview discussion, `desktop` otherwise, and `desktop` for needs_info work without a reply, which only Mist Desktop picks up. The saved request names the runner Rails chose, never `auto`, and an exact retry returns it.'
+                      description: 'Where Mist runs the work. Tickets run work only in Mist Desktop: `desktop` is the requester''s Mist Desktop, and `auto` means `desktop` (the saved request names `desktop`, never `auto`). `cloud` is refused for a new request with 422 ("Tickets no longer run in the cloud. Start this one in Mist Desktop."); it stays in the enum for old clients, and an exact retry of an old saved cloud Start returns that Start.'
                     action:
                       type: string
                       enum:
                         - work
                         - publish
                       default: work
-                      description: What the run does. `work` does the task. `publish` puts the work the requester's saved cloud box keeps onto the theme or Mist app it ran on, as Mist Desktop's Publish does for a theme, merging edits made on that theme meanwhile; it runs in the cloud (runner defaults to cloud), names no theme or app, and starts from work in review.
+                      description: What the run does. `work` does the task. `publish` is refused for a new request with 422 ("Tickets no longer publish cloud work. Reopen the ticket and start it in Mist Desktop."); it stays in the enum for old clients, and an exact retry of an old saved publish Start returns that Start.
                     reply:
                       type: string
                       minLength: 1
                       maxLength: 10000
-                      description: The person's reply to what Mist's last run asked or said, for the next run to read with its brief. Work with a reply may also start from needs_info, where a run that needed something from the person left it, as may a desktop request, whose Mist can ask the person itself. Only a cloud request carries one; a publish takes none.
+                      description: Refused for a new request with 422 ("Mist asks its questions in Mist Desktop now. Start the ticket there to answer."). It stays in the schema for old clients, and an exact retry of an old saved Start carrying a reply returns that Start.
                     mist_chat_message_id:
                       type: string
                       format: uuid
-                      description: 'The Mist chat node a turn starts this work from, so the run''s result can come back to that chat. It must be a node of a chat the requester made in this company and has not deleted; any other id is refused with 422 "That chat message is unavailable". Saved with a new request only: a retry with the same client_id returns the Start the first request saved, even once the chat is deleted. A publish names none.'
+                      description: 'The Mist chat node a turn starts this work from, so the run''s result can come back to that chat. It must be a node of a chat the requester made in this company and has not deleted; any other id is refused with 422 "That chat message is unavailable". Saved with a new request only: a retry with the same client_id returns the Start the first request saved, even once the chat is deleted.'
       responses:
         '200':
           description: Exact idempotent replay of an earlier Start instruction.
@@ -5822,6 +6205,11 @@ paths:
                     stage: quoted
                     version: 0
                     sent_at: '2026-11-12T17:53:05.162Z'
+                    sent_by:
+                      id: '433400890'
+                      name: Admin Acme
+                      kind: user
+                    auto_accept_at: null
                     quote: null
                     last_step: null
                     revised_quote: null
@@ -5884,7 +6272,7 @@ paths:
         '401':
           description: Authentication is required.
         '403':
-          description: A user session, company admin status, and execution permission are required; a publish also needs application_themes.update, or mist.code when its work is on a Mist app.
+          description: A user session, company admin status, and execution permission are required.
         '404':
           description: The task is unavailable in this company.
           content:
@@ -5904,7 +6292,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
         '422':
-          description: Invalid request, unsupported task state, assignment, or company theme; or a cloud request in a company without cloud runs, or for work from a preview discussion; or a publish that names a theme or a target other than theme, asks for Mist Desktop, carries a reply, is for work not in review, or has no cloud theme or Mist app work of the requester's to publish; work in needs_info without a reply; or a reply for Mist Desktop; or a ticket an agency is building (`details.type` is `agency_building`).
+          description: 'Invalid request, unsupported task state, assignment, or company theme; or a new request with `runner: cloud`, `action: publish` or a `reply`; or company_api work on a theme or from a preview discussion; or a ticket an agency is building (`details.type` is `agency_building`).'
           content:
             application/json:
               schema:
@@ -6341,6 +6729,11 @@ paths:
                     stage: accepted
                     version: 0
                     sent_at: '2026-11-12T17:52:41.643Z'
+                    sent_by:
+                      id: '433400890'
+                      name: Admin Acme
+                      kind: user
+                    auto_accept_at: null
                     quote: null
                     last_step: null
                     revised_quote: null
@@ -6680,7 +7073,7 @@ paths:
         - Mist runs
       x-fluid-audience: company
       summary: End the run and store the answer it has to show
-      description: 'Requires a user session with multiplayer_tasks.execute or the existing application_themes.update permission. Moves work the run still owns to review (or to needs_info when the backstop marks the run unfinished, which must then carry a reply or result saying why) and, when a reply is supplied, stores it on the discussion that run was claimed from — both under one transaction, so a refused answer leaves the work where it was and a refused completion takes the answer back out. Omit expected_version and the run is answering for itself, so a priority set while it was out does not lose its answer; supply one for the backstop, which wants the work only if nothing has happened to it since. A reply is required while the discussion the run was claimed from is undeleted and still linked to this work, and finishing without one then is refused. Omit reply when there is no such discussion: standalone work, or a discussion deleted or unlinked while the run was out, which finishes without one rather than leaving the work stuck; supplying one for such work is refused. A standalone run accepted through a saved Start request instead requires a bounded plain-text result, stored on that same request in the completion transaction. Legacy standalone runs without a Start request may still finish without a result. Work in another company, deleted work, and an unknown id all answer the same not-found; work deleted after that read and before the completion lands answers 410. A successful completion announces a data-free invalidation on every theme this work''s linked discussions sit on.'
+      description: 'Requires a user session with multiplayer_tasks.execute or the existing application_themes.update permission. Moves work the run still owns to review (or to needs_info when the backstop marks the run unfinished, which must then carry a reply or result saying why) and, when a reply is supplied, stores it on the discussion that run was claimed from — both under one transaction, so a refused answer leaves the work where it was and a refused completion takes the answer back out. Omit expected_version and the run is answering for itself, so a priority set while it was out does not lose its answer; supply one for the backstop, which wants the work only if nothing has happened to it since. A reply or a result is required while the discussion the run was claimed from is undeleted and still linked to this work, and finishing without either then is refused; a result is saved on the accepted Start request and writes nothing on the discussion. Omit reply when there is no such discussion: standalone work, or a discussion deleted or unlinked while the run was out, which finishes without one rather than leaving the work stuck; supplying one for such work is refused. A standalone run accepted through a saved Start request instead requires a bounded plain-text result, stored on that same request in the completion transaction. Legacy standalone runs without a Start request may still finish without a result. Work in another company, deleted work, and an unknown id all answer the same not-found; work deleted after that read and before the completion lands answers 410. A successful completion announces a data-free invalidation on every theme this work''s linked discussions sit on.'
       security:
         - bearer_auth: []
       parameters:
@@ -6845,7 +7238,7 @@ paths:
                             $ref: '#/components/schemas/ReplyDataSnapshotInput'
                 result:
                   type: object
-                  description: Plain result for a standalone run accepted through a Start request. Required for that run; omit for preview replies or legacy standalone runs. Each field is limited to 32 KiB of UTF-8 text. Proof is reported evidence or links, not a claim of verified release.
+                  description: The task's plain result, for a run accepted through a Start request. Required for that run when the task has no live discussion; with one, send this or a reply, not both. Omit it for runs without a Start request. Each field is limited to 32 KiB of UTF-8 text. Proof is reported evidence or links, not a claim of verified release.
                   required:
                     - body
                   properties:
@@ -6957,8 +7350,8 @@ paths:
       tags:
         - Mist runs
       x-fluid-audience: company
-      summary: Save a standalone Start result and finish its run atomically
-      description: 'Requires a user session with multiplayer_tasks.execute or application_themes.update. The result must be present; a reply is refused. The run must be owned by an accepted Start request without a live discussion. The plain result and the transition commit together: to review, or to needs_info when run.unfinished is true, which then also returns the work to whoever handed it over. An exact retry returns the saved result only when it repeats the original body, proof, and optional expected_version. The distinct route lets clients fail closed on a server that does not yet support required result storage. A deleted, other-company, or unknown task answers not-found; deletion after the task was read answers gone.'
+      summary: Save a Start result and finish its run atomically
+      description: 'Requires a user session with multiplayer_tasks.execute or application_themes.update. The result must be present; a reply is refused. The run must be owned by an accepted Start request, with or without a live discussion; nothing is written on the discussion. The plain result and the transition commit together: to review, or to needs_info when run.unfinished is true, which then also returns the work to whoever handed it over. An exact retry returns the saved result only when it repeats the original body, proof, and optional expected_version. The distinct route lets clients fail closed on a server that does not yet support required result storage. A deleted, other-company, or unknown task answers not-found; deletion after the task was read answers gone.'
       security:
         - bearer_auth: []
       parameters:
@@ -7051,8 +7444,8 @@ paths:
                       description: Marks work that only Mist Desktop does, for a cloud run that stopped on finding it. Cowork then offers to open the task there. Only an unfinished run may send it; otherwise the request is refused with 422 and nothing is saved.
                     evidence:
                       type: array
-                      maxItems: 20
-                      description: 'What a reviewer compares beside the text: pages before and after the run, and the files it wrote. Each image must be a screenshot this company uploaded after the run was accepted; any other asset is 422. A retry keeps the evidence saved first.'
+                      maxItems: 70
+                      description: 'What a reviewer compares beside the text: pages before and after the run, the files it wrote, the records it changed through the API, photos it took, and a count of changes that did not fit. At most 1048576 bytes as JSON. Screenshots must be images this company uploaded after the run was accepted; any other asset is 422. Photos must be too, except that a discarded photo is accepted; a photo whose asset row is gone, deleted or another company''s, is left out when saving, and the item keeps its label and total, so photos may be empty. A retry keeps the evidence saved first.'
                       items:
                         $ref: '#/components/schemas/ResultEvidenceInput'
       responses:
@@ -7152,7 +7545,7 @@ paths:
         - Task assessments
       x-fluid-audience: company
       summary: Ask Mist to check finished work
-      description: Asks Mist to check a task in review against the result its worker stored. The check is saved running and answered with 202; it then reads the task, the stored result and the storefront pages the result names, and settles once, succeeded with a score or failed with a reason. Read its outcome as the task's latest_review. A check is paid work, so it requires multiplayer_tasks.update (or application_themes.update), as asking Mist to assess the task again does. A retry with the same client id returns the same check, in whatever state it is in; a client id names one task version's check, so another task or version is a conflict. One check of a task runs at a time; one still running an hour after it was saved gives way to the next and fails. One whose call was sent and has no known outcome, which may have been billed, keeps running until an hour after the call was sent, then fails as outcome_unknown. Its retry_at says when another check may be asked for.
+      description: Asks Mist to check finished work, in review or done, or marked done by its agency and waiting for the customer's answer, whoever did it. The check is saved running and answered with 202; it then reads the task, any stored result, the checked plan steps, the ticket's conversation and file names, and the storefront pages they name. For work an agency marked done, it also reads the agency's done notes, the notes the customer wrote when refusing or reopening the work, and the storefront pages the agency's newest done note links. It settles once, succeeded with a score or failed with a reason. Read its outcome as the task's latest_review. A check is paid work, so it requires multiplayer_tasks.update (or application_themes.update), as asking Mist to assess the task again does, and mist.view, which reading what Mist finds needs. A retry with the same client id returns the same check, in whatever state it is in; a client id names one task version's check, so another task or version is a conflict, and so is a finished check of work the agency has marked done again since. One check of a task runs at a time; one still running an hour after it was saved gives way to the next and fails. One whose call was sent and has no known outcome, which may have been billed, keeps running until an hour after the call was sent, then fails as outcome_unknown. Its retry_at says when another check may be asked for.
       security:
         - bearer_auth: []
       parameters:
@@ -7190,10 +7583,10 @@ paths:
                     expected_version:
                       type: integer
                       minimum: 0
-                      description: The task version the person saw in review. A mismatch is a conflict.
+                      description: The finished task version the person saw. A mismatch is a conflict.
       responses:
         '202':
-          description: The running check, or the saved one a retry with its client id names. Without mist.view, its score, summary, findings, unchecked, evidence and cap reasons are withheld (null or empty).
+          description: The running check, or the saved one a retry with its client id names.
           content:
             application/json:
               example:
@@ -7210,6 +7603,8 @@ paths:
                   evidence: []
                   cap_reasons: []
                   step_verdicts: []
+                  steps_complete: false
+                  withheld_reason: null
                   reopenable: false
                   retry_at: '2026-12-08T22:10:00Z'
                   created_at: '2026-12-08T21:10:00Z'
@@ -7233,7 +7628,7 @@ paths:
         '401':
           description: Authentication is required.
         '403':
-          description: A user session, company admin status, and the task update grant are required.
+          description: A user session, company admin status, and the task update grant are required, and the caller's store access must not come from a ticket sent to an agency.
         '404':
           description: The task is unavailable in this company, or Cowork is not enabled.
           content:
@@ -7241,13 +7636,13 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
         '409':
-          description: The task is no longer in review at that version, a check of it is already running, or the client id started a check of another task or version.
+          description: The task is no longer in review or done at that version, or marked done by its agency and waiting for the customer's answer, a check of it is already running, or the client id started a check of another task or version, or a finished check of work the agency has marked done again since.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
         '422':
-          description: Invalid parameters, or the work has no stored result to check (error.details.type no_result).
+          description: Invalid parameters.
           content:
             application/json:
               schema:
@@ -8216,7 +8611,7 @@ paths:
         - Preview threads
       x-fluid-audience: company
       summary: Read original preview context and a page of replies
-      description: Requires application_themes.view. Returns the canonical preview comment fields, including pin, anchor, before screenshot, and reply proof. Replies are ordered newest first by creation and row id. The next cursor loads older replies, so new replies remain on the first page. Work identity is null without multiplayer_tasks.view. A foreign, discarded, or reply id has the same not-found response as an unknown root id.
+      description: Requires application_themes.view. Returns the canonical preview comment fields, including pin, anchor, before screenshot, and reply proof. Replies, the ones people write in the comment's channel included, are ordered newest first by creation. The next cursor loads older replies, so new replies remain on the first page. Work identity is null without multiplayer_tasks.view. A foreign, discarded, or reply id has the same not-found response as an unknown root id.
       security:
         - bearer_auth: []
       parameters:
@@ -8491,6 +8886,146 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+  /api/v202604/multiplayer/preview-threads/{id}/task:
+    post:
+      operationId: createMultiplayerPreviewThreadTask
+      tags:
+        - Preview threads
+      x-fluid-audience: company
+      summary: Make a ticket from a preview comment
+      description: Requires a user session with application_themes.update and the company's COWORK flag; a company without it answers 404. Creates a ticket carrying the comment's body, page and theme, links the comment to it, and answers 201 with the ticket's pointer, or a null ticket for a caller without multiplayer_tasks.view. Pressing again for a comment that already has a live ticket answers 200 with that ticket and creates nothing; a caller without multiplayer_tasks.view gets 409 instead, with nothing about the ticket. The comment's status and run are left as they are. A reply, deleted comment, another company's comment and an unknown id all answer the same 404.
+      security:
+        - bearer_auth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: The root preview thread's database id.
+          schema:
+            type: integer
+      responses:
+        '200':
+          description: The ticket the comment already pointed at.
+          content:
+            application/json:
+              example:
+                ticket:
+                  id: 9271f7b9-237c-5dbe-ab78-f866652d747a
+                  status: open
+                  title: Change this to 'your collection'
+                status: 200
+                meta:
+                  request_uuid: null
+                  timestamp: '2026-11-12T17:54:00Z'
+              schema:
+                type: object
+                required:
+                  - ticket
+                  - status
+                  - meta
+                properties:
+                  ticket:
+                    $ref: '#/components/schemas/PreviewThreadTicket'
+                  status:
+                    const: 200
+                  meta:
+                    $ref: '#/components/schemas/Meta'
+        '201':
+          description: The ticket this request made.
+          content:
+            application/json:
+              example:
+                ticket:
+                  id: 9271f7b9-237c-5dbe-ab78-f866652d747a
+                  status: open
+                  title: Change this to 'your collection'
+                status: 201
+                meta:
+                  request_uuid: null
+                  timestamp: '2026-11-12T17:54:00Z'
+              schema:
+                type: object
+                required:
+                  - ticket
+                  - status
+                  - meta
+                properties:
+                  ticket:
+                    description: Null for a caller without multiplayer_tasks.view.
+                    oneOf:
+                      - $ref: '#/components/schemas/PreviewThreadTicket'
+                      - type: 'null'
+                  status:
+                    const: 201
+                  meta:
+                    $ref: '#/components/schemas/Meta'
+        '401':
+          description: Authentication is required.
+          content:
+            application/json:
+              example:
+                message: Invalid credentials.
+              schema:
+                type: object
+                required:
+                  - message
+                properties:
+                  message:
+                    type: string
+        '403':
+          description: A user session, company admin status, and application_themes.update are required.
+          content:
+            application/json:
+              example:
+                error: Not authorized.
+              schema:
+                $ref: '#/components/schemas/PermissionFilterError'
+        '404':
+          description: The COWORK feature flag is off, or the comment is a reply, deleted, in another company, or unknown.
+          content:
+            application/json:
+              example:
+                error:
+                  message: Preview thread not found
+                  details: {}
+                status: 404
+                meta:
+                  request_uuid: null
+                  timestamp: '2026-11-12T17:54:00Z'
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: The comment already has a ticket the caller cannot read, or a competing request left none to answer.
+          content:
+            application/json:
+              example:
+                error:
+                  message: This comment already has a ticket
+                  details:
+                    type: conflict
+                status: 409
+                meta:
+                  request_uuid: null
+                  timestamp: '2026-11-12T17:54:00Z'
+              schema:
+                $ref: '#/components/schemas/ConflictError'
+        '422':
+          description: The ticket the comment would make is invalid.
+          content:
+            application/json:
+              example:
+                error:
+                  message: Task is invalid
+                  details:
+                    type: invalid
+                    title:
+                      - can't be blank
+                status: 422
+                meta:
+                  request_uuid: null
+                  timestamp: '2026-11-12T17:54:00Z'
+              schema:
+                $ref: '#/components/schemas/Error'
   /api/v202604/multiplayer/discussions:
     get:
       operationId: listMultiplayerDiscussions
@@ -8597,20 +9132,27 @@ paths:
         - Agency work
       x-fluid-audience: company
       summary: List the tickets sent to an agency
-      description: Requires an admin-tier user session whose user is a kept member of the agency, confirmed again on this request; root admin does not stand in for membership. Returns undeleted tickets sent to the agency in companies with Cowork on, across every such company, most recently updated first, with stable cursor pagination. Each ticket names its company. The read never changes the session's company and returns no chat, theme, customer or order.
+      description: Requires an admin-tier user session whose user is a kept member of the agency, confirmed again on this request; root admin does not stand in for membership. Returns undeleted tickets sent to the agency in companies with Cowork on, across every such company, in the order `sort` names (most recently updated first by default), with stable cursor pagination. Each ticket names its company. The read never changes the session's company and returns no chat, theme, customer or order.
       security:
         - bearer_auth: []
       parameters:
         - $ref: '#/components/parameters/AgencyKey'
         - name: sort
           in: query
-          description: '`updated` (the default) and `board` both return the most recently updated tickets first: board positions belong to one company, so they order nothing across companies. `due` returns tickets by due date, earliest first, then tickets with no due date, ties by id.'
+          description: '`updated` (the default) and `board` both return the most recently updated tickets first: board positions belong to one company, so they order nothing across companies. `due` returns tickets by due date, earliest first, then tickets with no due date, ties by id. `turn` returns tickets in the order the agency should take them, in `time_zone` (UTC when omitted). Its four parts are: tickets overdue or due today, whoever owns them; then the caller''s own tickets; then everyone else''s; and last the tickets waiting on the customer (`quoted` and `done_proposed`), longest wait first. A `quoted` ticket dates from the created_at of its current quote, and a `done_proposed` ticket from the latest `done_proposed` event on its request. A `requested` ticket''s deadline is its pick-up deadline (`own_due_at`) while nobody has picked it up, otherwise the end of its due date (`due_on`). An `accepted` ticket''s deadline is the end of its current quote''s delivery date (`deliver_on`), or the resolve deadline (`resolve_due_at`) when that is earlier than the delivery date and the clock is not paused. An `accepted` ticket whose revised quote waits for an answer keeps its place by its deadline, because the agency keeps working. Ties by id.'
           schema:
             type: string
             enum:
               - updated
               - board
               - due
+              - turn
+        - name: time_zone
+          in: query
+          description: 'The IANA time zone (or `UTC`) that decides which day counts as today for `sort=turn`; older names such as `Asia/Calcutta` are accepted. Later pages keep the first page''s day, so midnight passing between pages moves nothing. Send the same time_zone with every page: a cursor whose day was changed, or that is used with another time_zone, is refused with 422.'
+          schema:
+            type: string
+            maxLength: 64
         - name: page[cursor]
           in: query
           description: Opaque cursor returned by the previous page.
@@ -8661,7 +9203,7 @@ paths:
             pattern: ^(design|support|eng|none)( *, *(design|support|eng|none))*$
         - name: filter[title]
           in: query
-          description: Keep tickets whose title contains this text, ignoring case. `%` and `_` match themselves.
+          description: Keep tickets whose title or request contains this text, ignoring case. `%` and `_` match themselves.
           schema:
             type: string
             minLength: 1
@@ -8702,6 +9244,12 @@ paths:
             type: string
             enum:
               - none
+        - name: filter[company_id]
+          in: query
+          description: Keep only tickets of this customer (company id). An id with no ticket in the queue matches nothing.
+          schema:
+            type: integer
+            minimum: 1
       responses:
         '200':
           description: A page of the agency's tickets.
@@ -8768,6 +9316,10 @@ paths:
                     request:
                       state: sent
                       sent_at: '2026-10-14T16:05:00.000Z'
+                      sent_by:
+                        id: '4120'
+                        name: Maya Chen
+                        kind: user
                       own_due_at: '2026-10-14T20:05:00.000Z'
                       resolve_due_at: null
                       resolve_breached_at: null
@@ -8844,6 +9396,7 @@ paths:
                 required:
                   - task
                   - editable
+                  - agency_work
                   - status
                   - meta
                 properties:
@@ -8852,6 +9405,13 @@ paths:
                   editable:
                     type: boolean
                     description: Whether the member may change the status now; false while the ticket is `handed`.
+                  agency_work:
+                    $ref: '#/components/schemas/AgencyWork'
+                  result:
+                    description: Mist's result, for a reader the customer gave store access; missing for everyone else. Null when the ticket shows no result now, as on the company's own read, which moving the ticket also causes.
+                    anyOf:
+                      - $ref: '#/components/schemas/StandaloneRunResult'
+                      - type: 'null'
                   attachments:
                     type: array
                     description: The images and files the customer attached, oldest first, each with a link that reads it for one minute.
@@ -8896,6 +9456,10 @@ paths:
                   request:
                     state: sent
                     sent_at: '2026-10-14T16:05:00.000Z'
+                    sent_by:
+                      id: '4120'
+                      name: Maya Chen
+                      kind: user
                     own_due_at: '2026-10-14T20:05:00.000Z'
                     resolve_due_at: null
                     resolve_breached_at: null
@@ -8913,6 +9477,9 @@ paths:
                     delivery_overdue: false
                     last_step: null
                 editable: true
+                agency_work:
+                  done: null
+                  refusal: null
                 status: 200
                 meta:
                   request_uuid: 0c5b1f0e-6d52-4e0a-9f6a-2d3a1e8f7b41
@@ -9151,6 +9718,10 @@ paths:
                   request:
                     state: sent
                     sent_at: '2026-10-14T16:05:00.000Z'
+                    sent_by:
+                      id: '4120'
+                      name: Maya Chen
+                      kind: user
                     own_due_at: '2026-10-14T20:05:00.000Z'
                     resolve_due_at: null
                     resolve_breached_at: null
@@ -9375,6 +9946,10 @@ paths:
                   request:
                     state: sent
                     sent_at: '2026-10-14T16:05:00.000Z'
+                    sent_by:
+                      id: '4120'
+                      name: Maya Chen
+                      kind: user
                     own_due_at: '2026-10-14T20:05:00.000Z'
                     resolve_due_at: null
                     resolve_breached_at: null
@@ -9517,6 +10092,10 @@ paths:
                   request:
                     state: sent
                     sent_at: '2026-10-14T16:05:00.000Z'
+                    sent_by:
+                      id: '4120'
+                      name: Maya Chen
+                      kind: user
                     own_due_at: '2026-10-14T20:05:00.000Z'
                     resolve_due_at: null
                     resolve_breached_at: null
@@ -9677,6 +10256,10 @@ paths:
                   request:
                     state: sent
                     sent_at: '2026-10-14T16:05:00.000Z'
+                    sent_by:
+                      id: '4120'
+                      name: Maya Chen
+                      kind: user
                     own_due_at: '2026-10-14T20:05:00.000Z'
                     resolve_due_at: null
                     resolve_breached_at: null
@@ -9842,6 +10425,10 @@ paths:
                   request:
                     state: sent
                     sent_at: '2026-11-12T17:52:39.388Z'
+                    sent_by:
+                      id: '4120'
+                      name: Maya Chen
+                      kind: user
                     own_due_at: null
                     resolve_due_at: null
                     resolve_breached_at: null
@@ -10100,6 +10687,14 @@ paths:
                         - string
                         - 'null'
                       maxLength: 2000
+                    attachment_ids:
+                      type: array
+                      maxItems: 10
+                      uniqueItems: true
+                      description: The ticket's attachments the done carries, as ids the agency uploaded. Files of another ticket, or since removed, answer 422 with `details.type` `attachment_not_found`.
+                      items:
+                        type: string
+                        format: uuid
                     expected_version:
                       type: integer
                       minimum: 0
@@ -10107,6 +10702,7 @@ paths:
             example:
               done:
                 note: Both videos are live
+                attachment_ids: []
                 expected_version: 5
       responses:
         '200':
@@ -10161,6 +10757,10 @@ paths:
                   request:
                     state: sent
                     sent_at: '2026-10-14T16:05:00.000Z'
+                    sent_by:
+                      id: '4120'
+                      name: Maya Chen
+                      kind: user
                     own_due_at: '2026-10-14T20:05:00.000Z'
                     resolve_due_at: null
                     resolve_breached_at: null
@@ -10236,7 +10836,317 @@ paths:
               schema:
                 $ref: '#/components/schemas/AgencyTaskConflictError'
         '422':
-          description: The body is invalid, or the step is not allowed in the request's stage (`details.type` is `invalid`, with the ticket in `details.task`).
+          description: The body is invalid, the step is not allowed in the request's stage (`details.type` is `invalid`, with the ticket in `details.task`), or a named file is no longer on the ticket (`details.type` is `attachment_not_found`, with the ticket in `details.task`).
+          content:
+            application/json:
+              schema:
+                anyOf:
+                  - $ref: '#/components/schemas/AgencyTaskInvalidError'
+                  - $ref: '#/components/schemas/AgencyTaskAttachmentNotFoundError'
+                  - $ref: '#/components/schemas/Error'
+  /api/v202604/agencies/{agency}/tasks/{id}/attachments:
+    post:
+      operationId: addAgencyTaskAttachment
+      tags:
+        - Agency work
+      x-fluid-audience: company
+      summary: Attach an image or file to a ticket sent to the agency
+      description: 'Requires an admin-tier user session whose user is a kept member of the agency, confirmed again on this request. Any kept member may add a file to a ticket in the agency''s queue, to carry with a done proposal or a change request; the member is its uploader. Takes one multipart file. Its type is read from its bytes, never its name: PNG, JPEG, GIF, WebP, PDF, Word, Excel and PowerPoint documents are recognised from their contents, and plain text, CSV and Markdown are accepted by name only when the bytes are text. SVG, HTML and anything else are refused. A file can be at most 25 MB and a ticket holds at most 20. The upload is refused while a run holds the work; a finished run''s result does not refuse it. The bytes are stored privately and read only through the one-minute link the ticket''s detail lists for an agency member. No route removes a file here: files leave with the ticket''s own attachments.'
+      security:
+        - bearer_auth: []
+      parameters:
+        - $ref: '#/components/parameters/AgencyKey'
+        - $ref: '#/components/parameters/AgencyTaskId'
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required:
+                - file
+              properties:
+                file:
+                  type: string
+                  format: binary
+                  description: The image or file to attach.
+                client_file_id:
+                  type: string
+                  minLength: 1
+                  maxLength: 255
+                  pattern: ^[A-Za-z0-9_-]+$
+                  description: 'Names this upload for retries: another upload of this ticket by the same person with the same client_file_id answers 200 with the attachment the first one added, and stores nothing. A retry after that attachment was removed answers 410 and adds nothing.'
+      responses:
+        '200':
+          description: 'A retry with the same client_file_id: the attachment the first upload added.'
+          content:
+            application/json:
+              example:
+                attachment:
+                  id: 01a1d0e4-22df-7ea1-86c0-2fe24a6081d3
+                  byte_size: 1874
+                  content_type: image/png
+                  created_at: '2026-11-12T17:52:54Z'
+                  filename: logo.png
+                  kind: image
+                  source: board
+                  url: https://storage.googleapis.com/private-bucket/cowork/ticket_attachments/96778814/9271f7b9-237c-5dbe-ab78-f866652d747a/01a1d0e4-22df-7ea1-86c0-2fe24a6081d3?expires=60
+                  uploader:
+                    id: '433400890'
+                    name: Admin Acme
+                    kind: user
+                status: 200
+                meta:
+                  request_uuid: null
+                  timestamp: '2026-11-12T17:52:54Z'
+              schema:
+                type: object
+                required:
+                  - attachment
+                  - status
+                  - meta
+                properties:
+                  attachment:
+                    $ref: '#/components/schemas/TaskAttachment'
+                  status:
+                    const: 200
+                  meta:
+                    $ref: '#/components/schemas/Meta'
+        '201':
+          description: The attachment as the ticket now lists it.
+          content:
+            application/json:
+              example:
+                attachment:
+                  id: 01a1d0e4-22df-7ea1-86c0-2fe24a6081d3
+                  byte_size: 1874
+                  content_type: image/png
+                  created_at: '2026-11-12T17:52:54Z'
+                  filename: logo.png
+                  kind: image
+                  source: board
+                  url: https://storage.googleapis.com/private-bucket/cowork/ticket_attachments/96778814/9271f7b9-237c-5dbe-ab78-f866652d747a/01a1d0e4-22df-7ea1-86c0-2fe24a6081d3?expires=60
+                  uploader:
+                    id: '433400890'
+                    name: Admin Acme
+                    kind: user
+                status: 201
+                meta:
+                  request_uuid: null
+                  timestamp: '2026-11-12T17:52:54Z'
+              schema:
+                type: object
+                required:
+                  - attachment
+                  - status
+                  - meta
+                properties:
+                  attachment:
+                    $ref: '#/components/schemas/TaskAttachment'
+                  status:
+                    const: 201
+                  meta:
+                    $ref: '#/components/schemas/Meta'
+        '401':
+          description: Authentication is required.
+        '403':
+          description: Either the caller is not an admin-tier user session (a bare `message` body), or the user is not a kept member of the agency (an error whose `details.type` is `not_member`).
+          content:
+            application/json:
+              schema:
+                anyOf:
+                  - $ref: '#/components/schemas/Error'
+                  - type: object
+                    required:
+                      - message
+                    properties:
+                      message:
+                        type: string
+        '404':
+          description: The agency key is not an agency, the ticket is not in its queue (including one deleted or whose company turned Cowork off while the upload ran), or the signed-in company does not have Cowork.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '410':
+          description: 'A retry with a client_file_id whose attachment was removed from the ticket since: nothing is stored.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          description: The file was missing, empty, over 25 MB, of a refused type, or the ticket already holds 20, or client_file_id was malformed; or a run holds the work. details.type names the reason.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: 'The file could not be stored; nothing was attached. Try again. With a client_file_id the file may already be attached: retry with the same client_file_id.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /api/v202604/agencies/{agency}/tasks/{id}/take-back-done:
+    post:
+      operationId: takeBackAgencyTaskDone
+      tags:
+        - Agency work
+      x-fluid-audience: company
+      summary: Take back a ticket's done proposal
+      description: Requires an admin-tier user session whose user is a kept member of the agency, confirmed again on this request. Any member may take back a `done_proposed` ticket's proposal while the customer has not answered yet. The stage returns to `accepted` and the agency carries on. Once the customer has answered, or the work was never marked done, answers 422.
+      security:
+        - bearer_auth: []
+      parameters:
+        - $ref: '#/components/parameters/AgencyKey'
+        - $ref: '#/components/parameters/AgencyTaskId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - done
+              properties:
+                done:
+                  type: object
+                  additionalProperties: false
+                  required:
+                    - expected_version
+                  properties:
+                    expected_version:
+                      type: integer
+                      minimum: 0
+                      description: The `request.version` of the ticket the caller read. A request changed since, or closed, answers 409 with `details.type` `conflict`.
+            example:
+              done:
+                expected_version: 6
+      responses:
+        '200':
+          description: The ticket with its request back at `accepted`.
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - task
+                  - status
+                  - meta
+                properties:
+                  task:
+                    $ref: '#/components/schemas/AgencyTask'
+                  status:
+                    const: 200
+                  meta:
+                    $ref: '#/components/schemas/Meta'
+              example:
+                task:
+                  id: 0197d4e2-7a31-7c3e-9b52-4f1d8a6e2c11
+                  client_id: acme-videos
+                  company_id: 42
+                  creator_id: 4120
+                  title: Add customer videos
+                  description: Use videos from the media library
+                  status: in_progress
+                  priority: high
+                  due_on: null
+                  kind: change
+                  category: eng
+                  plan: null
+                  board_position: null
+                  board_position_at_ms: null
+                  lock_version: 4
+                  run_id: null
+                  run_thread_id: null
+                  tags: []
+                  agency:
+                    key: example_agency
+                    name: Example agency
+                  assignee: null
+                  assigner: null
+                  source_threads: []
+                  created_at: '2026-10-14T16:02:11.000Z'
+                  updated_at: '2026-10-15T21:10:05.000Z'
+                  company:
+                    id: 42
+                    name: Acme Supply
+                  pickup: null
+                  request:
+                    state: sent
+                    sent_at: '2026-10-14T16:05:00.000Z'
+                    sent_by:
+                      id: '4120'
+                      name: Maya Chen
+                      kind: user
+                    own_due_at: '2026-10-14T20:05:00.000Z'
+                    resolve_due_at: null
+                    resolve_breached_at: null
+                    resolve_paused_at: null
+                    access: []
+                    you_have_access: false
+                    version: 7
+                    stage: accepted
+                    quote:
+                      hours: 6.5
+                      deliver_on: '2026-10-23'
+                      note: Two short videos
+                      quoted_at: '2026-10-15T21:10:05.000Z'
+                      quoted_by:
+                        id: '4120'
+                        name: Maya Okafor
+                        kind: user
+                    revised_quote: null
+                    changes_round: 0
+                    quote_accepted:
+                      at: '2026-10-15T21:10:05.000Z'
+                      by:
+                        id: '4120'
+                        name: Maya Okafor
+                        kind: user
+                    changes_asked: null
+                    done: null
+                    delivery_overdue: false
+                    last_step:
+                      kind: done_taken_back
+                      at: '2026-10-15T22:00:00.000Z'
+                      by:
+                        id: '4120'
+                        name: Maya Okafor
+                        kind: user
+                      note: null
+                status: 200
+                meta:
+                  request_uuid: 0c5b1f0e-6d52-4e0a-9f6a-2d3a1e8f7b41
+                  timestamp: '2026-10-15T22:00:00Z'
+        '401':
+          description: Authentication is required.
+        '403':
+          description: Either the caller is not an admin-tier user session (a bare `message` body) or the user is not a kept member of the agency (an error whose `details.type` is `not_member`), including a member removed while the step ran.
+          content:
+            application/json:
+              schema:
+                anyOf:
+                  - $ref: '#/components/schemas/Error'
+                  - type: object
+                    required:
+                      - message
+                    properties:
+                      message:
+                        type: string
+        '404':
+          description: The agency key is not an agency, the ticket is not in its queue (including one deleted or whose company turned Cowork off while the step ran), or the signed-in company does not have Cowork.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: The request changed since the caller read it, or closed (`details.type` is `conflict`, with the current ticket in `details.task`). A step repeated after its response was lost answers this too, with the ticket showing the step applied.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AgencyTaskConflictError'
+        '422':
+          description: The body is invalid, the customer has already answered, or the work was never marked done (`details.type` is `invalid`, with the ticket in `details.task`).
           content:
             application/json:
               schema:
@@ -10308,6 +11218,79 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+  /api/v202604/agencies/{agency}/customers:
+    get:
+      operationId: listAgencyCustomers
+      tags:
+        - Agency work
+      x-fluid-audience: company
+      summary: List the customers with tickets in the agency's queue
+      description: Requires an admin-tier user session whose user is a kept member of the agency, confirmed again on this request. Returns the companies with at least one undeleted ticket in the agency's queue, where Cowork is on, ordered by name then id, each with its id and name. Only those two fields are served. The read never changes the session's company.
+      security:
+        - bearer_auth: []
+      parameters:
+        - $ref: '#/components/parameters/AgencyKey'
+      responses:
+        '200':
+          description: The customers with at least one ticket in the queue, ordered by name then id.
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - companies
+                  - status
+                  - meta
+                properties:
+                  companies:
+                    type: array
+                    items:
+                      type: object
+                      required:
+                        - id
+                        - name
+                      properties:
+                        id:
+                          type: integer
+                          description: The company id.
+                        name:
+                          type: string
+                          description: The company name.
+                  status:
+                    const: 200
+                  meta:
+                    $ref: '#/components/schemas/Meta'
+              example:
+                companies:
+                  - id: 42
+                    name: Acme
+                  - id: 57
+                    name: Globex
+                status: 200
+                meta:
+                  request_uuid: 0c5b1f0e-6d52-4e0a-9f6a-2d3a1e8f7b41
+                  timestamp: '2026-10-15T21:10:05Z'
+        '401':
+          description: Authentication is required.
+        '403':
+          description: Either the caller is not an admin-tier user session (a bare `message` body), or the user is not a kept member of the agency (an error whose `details.type` is `not_member`).
+          content:
+            application/json:
+              schema:
+                anyOf:
+                  - $ref: '#/components/schemas/Error'
+                  - type: object
+                    required:
+                      - message
+                    properties:
+                      message:
+                        type: string
+        '404':
+          description: The agency key is not an agency, or the signed-in company does not have Cowork.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
   /api/v202604/agencies/{agency}/tasks/{id}/time-entries:
     get:
       operationId: listAgencyTaskTimeEntries
@@ -10315,7 +11298,7 @@ paths:
         - Agency time
       x-fluid-audience: company
       summary: Read the time recorded on a ticket
-      description: 'Requires an admin-tier user session whose user is a kept member of the agency, confirmed again on this request. Returns the ticket''s kept entries, newest day first, each with who worked, who entered it and whether the caller may change it, plus the total seconds. A running timer adds nothing to the total until it stops. Time is private to the agency: it appears in no customer read, history event or Mist tool, and root admin does not stand in for membership. A ticket no longer in the queue (withdrawn, deleted, Cowork-less or unknown) answers not-found.'
+      description: 'Requires an admin-tier user session whose user is a kept member of the agency, confirmed again on this request. Returns the ticket''s kept entries, newest day first, each with who worked, who entered it and whether the caller may change it, plus the total seconds. A running timer adds nothing to the total until it stops. Time is private to the agency: it appears in no customer read, history event or Mist tool, and root admin does not stand in for membership. A ticket sent to the agency whose request closed stays readable, kept or deleted since and even when its company turned Cowork off, so time logged late can be read back. A ticket never sent to the agency, sent only to another, or unknown answers not-found; while the agency has an open request for a ticket the queue decides, so one deleted or in a Cowork-less company answers not-found.'
       security:
         - bearer_auth: []
       parameters:
@@ -10386,7 +11369,7 @@ paths:
                       message:
                         type: string
         '404':
-          description: The agency key is not an agency, the company lacks Cowork, or the ticket has no sent request for this agency.
+          description: The agency key is not an agency, the company lacks Cowork, or the ticket has no request to this agency; a ticket with an open request to it that the queue does not hold (deleted or Cowork-less) answers this too.
           content:
             application/json:
               schema:
@@ -10991,6 +11974,110 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+  /api/v202604/agencies/{agency}/closed-requests:
+    get:
+      operationId: listAgencyClosedRequests
+      tags:
+        - Agency work
+      x-fluid-audience: company
+      summary: List the agency's closed requests
+      description: 'Requires an admin-tier user session whose user is a kept member of the agency, confirmed again on this request; root admin does not stand in for membership. Returns the requests that closed for the agency''s tickets (withdrawn, declined or done), newest close first, with stable cursor pagination. Each ticket appears once, by its newest request, and only while that request is closed: a ticket sent again is absent while the new request is open. A request outlives the queue: one whose ticket was deleted or whose company turned Cowork off stays listed. Each request gives the ticket''s title and company, the request''s state, when it closed, the time until which late time may still be logged and its owner; no description, notes or reason.'
+      security:
+        - bearer_auth: []
+      parameters:
+        - $ref: '#/components/parameters/AgencyKey'
+        - name: page[cursor]
+          in: query
+          description: Opaque cursor returned by the previous page.
+          schema:
+            type: string
+            maxLength: 4096
+        - name: page[limit]
+          in: query
+          description: Maximum records to return, defaulting to 25.
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+      responses:
+        '200':
+          description: A page of the agency's closed requests.
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - closed_requests
+                  - status
+                  - meta
+                properties:
+                  closed_requests:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/AgencyClosedRequest'
+                  status:
+                    const: 200
+                  meta:
+                    allOf:
+                      - $ref: '#/components/schemas/Meta'
+                      - type: object
+                        required:
+                          - pagination
+                        properties:
+                          pagination:
+                            $ref: '#/components/schemas/Pagination'
+              example:
+                closed_requests:
+                  - id: 0197d4e2-9b10-7a3d-8c21-5e6f7a8b9c01
+                    state: withdrawn
+                    closed_at: '2026-10-15T21:10:05.000Z'
+                    log_time_until: '2026-10-22T21:10:05.000Z'
+                    owner:
+                      id: '4120'
+                      name: Maya Okafor
+                      kind: user
+                    task:
+                      id: 0197d4e2-7a31-7c3e-9b52-4f1d8a6e2c11
+                      title: Add customer videos
+                      company:
+                        id: 42
+                        name: Acme Supply
+                status: 200
+                meta:
+                  pagination:
+                    cursor: null
+                    limit: 25
+                    prev_cursor: null
+                    next_cursor: null
+                  request_uuid: 0c5b1f0e-6d52-4e0a-9f6a-2d3a1e8f7b41
+                  timestamp: '2026-10-15T21:10:05Z'
+        '401':
+          description: Authentication is required.
+        '403':
+          description: Either the caller is not an admin-tier user session (a bare `message` body), or the user is not a kept member of the agency (an error whose `details.type` is `not_member`).
+          content:
+            application/json:
+              schema:
+                anyOf:
+                  - $ref: '#/components/schemas/Error'
+                  - type: object
+                    required:
+                      - message
+                    properties:
+                      message:
+                        type: string
+        '404':
+          description: The agency key is not an agency, or the company lacks Cowork.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          description: The pagination limit or cursor is invalid.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
   /api/v202604/agencies/{agency}/tasks/{id}/timer:
     post:
       operationId: startAgencyTaskTimer
@@ -11342,7 +12429,7 @@ components:
     TaskCheck:
       type: object
       additionalProperties: false
-      description: 'Mist''s check of one finished task version: running, or settled once, succeeded with a score or failed with a reason. Mist reads the task, the result its worker stored and the storefront pages that result names, not live records.'
+      description: 'Mist''s check of one finished task version: running, or settled once, succeeded with a score or failed with a reason. Mist reads the task, any result that was stored, the checked plan steps, the ticket''s conversation and file names, and the storefront pages they name, not live records.'
       required:
         - id
         - task_id
@@ -11356,6 +12443,8 @@ components:
         - evidence
         - cap_reasons
         - step_verdicts
+        - steps_complete
+        - withheld_reason
         - reopenable
         - retry_at
         - created_at
@@ -11383,11 +12472,11 @@ components:
             - changed
             - outcome_unknown
             - null
-          description: Why a failed check saved no score; null otherwise, and for a caller without mist.view, since a reason such as budget tells of the company's AI spend. changed means the work left review or changed before Mist read it; outcome_unknown, that its call was sent and reported nothing for an hour.
+          description: Why a failed check saved no score; null otherwise, and for a caller without mist.view, since a reason such as budget tells of the company's AI spend. changed means the work was no longer finished or changed before Mist read it; outcome_unknown, that its call was sent and reported nothing for an hour.
         checked_version:
           type: integer
           minimum: 0
-          description: The task version in review that was checked.
+          description: The finished task version, in review or done, or marked done by its agency and waiting for the customer's answer, that was checked.
         score:
           type:
             - integer
@@ -11401,7 +12490,7 @@ components:
             - 'null'
           minLength: 1
           maxLength: 500
-          description: One line on why; null unless succeeded.
+          description: One line on why; null unless succeeded and when withheld_reason is set.
         findings:
           type: array
           maxItems: 10
@@ -11434,7 +12523,7 @@ components:
         unchecked:
           type: array
           maxItems: 10
-          description: What Mist could not check.
+          description: What Mist could not check. Empty when withheld_reason is set.
           items:
             type: string
             minLength: 1
@@ -11459,7 +12548,7 @@ components:
                 as the result named it.: null
         cap_reasons:
           type: array
-          description: Why the server lowered the score to 3. Empty when the score was not lowered.
+          description: Why the server lowered the score to 3. Empty when the score was not lowered, and when withheld_reason is set.
           items:
             type: string
             enum:
@@ -11468,7 +12557,7 @@ components:
         step_verdicts:
           type: array
           maxItems: 8
-          description: 'Mist''s verdict on each step of the task''s plan, judged against the step''s outcome. A step is named as step_checks name it: the step''s title as the plan writes it, and which occurrence of that title it is (nth, from 0). A verdict is not a step check: a met step is not ticked. Empty for a task with no plan, a check saved before verdicts, one that has not succeeded, and a caller without mist.view.'
+          description: 'Mist''s verdict on each step the task''s plan has now, in the plan''s order, judged against the step''s outcome. A step is named as step_checks name it: the step''s title as the plan writes it, and which occurrence of that title it is (nth, from 0). A verdict is not a step check: a met step is not ticked. A step Mist did not judge, or whose title or outcome changed since, is unclear with an empty why. When the plan was removed after the check, the verdicts on the steps it had. Empty for a check of a task that had no plan and has none, one that has not succeeded, a caller without mist.view, and when withheld_reason is set.'
           items:
             type: object
             additionalProperties: false
@@ -11493,17 +12582,27 @@ components:
                   - unclear
               why:
                 type: string
-                minLength: 1
                 maxLength: 200
+        steps_complete:
+          type: boolean
+          description: Whether step_verdicts leaves out no step, so its length is the plan's step count. False for an older check whose plan was removed since, which may lack steps Mist gave no usable verdict on, for a check that has not succeeded, and when withheld_reason is set.
+        withheld_reason:
+          type:
+            - string
+            - 'null'
+          enum:
+            - messages
+            - null
+          description: 'Why Mist''s words are left out of this check for this reader; null when they are not. messages means the check used messages in the ticket''s channel the reader cannot read: they have no seat there, joined after one of those messages was sent, left, or one was removed since. summary is then null, findings, unchecked, cap_reasons and step_verdicts are empty, and steps_complete is false; the score and evidence stay.'
         reopenable:
           type: boolean
-          description: 'Whether the reader may reopen the task from this check now, through the task status endpoint at the checked version: once it succeeded, while the task waits in review at that version, to a reader with the task update grant and Cowork on. Whether the work may be checked again is the task read''s checkable.'
+          description: 'Whether the reader may reopen the task from this check now, through the task status endpoint at the checked version: once it succeeded, while the task is still finished, in review or done, at that version, and the agency''s own Reopen no longer applies to the ticket''s newest agency request, to a reader with the task update grant who may move this task''s status (not while an agency has it, nor when it is assigned to somebody else), with Cowork on. Whether the work may be checked again is the task read''s checkable.'
         retry_at:
           type:
             - string
             - 'null'
           format: date-time
-          description: When a running check stops holding its task and a person may ask for another; null once it has settled.
+          description: When a running check stops holding its task and the reader may ask for another; null once it has settled, for a reader without the task update grant, and while the task is not finished.
         created_at:
           type: string
           format: date-time
@@ -12369,7 +13468,7 @@ components:
       required:
         - kind
         - label
-      description: A screenshot item carries route, before and after; a files item carries files and total; a record_change item carries method, path, outcome and fields, with before_missing or after_missing when a side has no values; a data_snapshot item carries path, rows, an optional series, and when each side was read.
+      description: A screenshot item carries route, before and after, and viewport when it is a phone capture; a files item carries files, optional digests and total; a record_change item carries method, path, outcome and fields, with before_missing or after_missing when a side has no values and an optional lang; a create may also carry record_id, the new record's own id, and a failed write may also carry refused_fields, the field paths the store named without its error text; a data_snapshot item carries path, rows, an optional series, and when each side was read; a photos item carries photos and total, with its pictures and names only for a person who may view media (media.view); a more_changes item carries total.
       properties:
         kind:
           type: string
@@ -12378,13 +13477,36 @@ components:
             - files
             - record_change
             - data_snapshot
+            - photos
+            - more_changes
         label:
           type: string
           maxLength: 200
+        lang:
+          type: string
+          maxLength: 35
+          description: The language of the record change's values, when known.
+        record_id:
+          type: string
+          maxLength: 100
+          description: The new record's own id, on a create.
+        refused_fields:
+          type: array
+          minItems: 1
+          maxItems: 15
+          description: The field paths the store named when it refused the write, on a failed record change. Paths only, never the store's error text.
+          items:
+            type: string
+            maxLength: 200
         route:
           type: string
           maxLength: 2048
           description: The storefront path the screenshot shows.
+        viewport:
+          type: string
+          enum:
+            - phone
+          description: Set when the screenshot is a phone capture.
         before:
           $ref: '#/components/schemas/ResultEvidenceSideInput'
         after:
@@ -12394,10 +13516,24 @@ components:
           maxItems: 50
           items:
             type: string
+        digests:
+          type: array
+          maxItems: 50
+          description: The lowercase SHA-256 hex of each file's bytes as the run left them, in the same order as files, or an empty string for a file that was deleted or could not be read. Sent on files items only.
+          items:
+            type: string
+            maxLength: 64
+            pattern: ^([0-9a-f]{64})?$
+        photos:
+          type: array
+          maxItems: 30
+          description: The photos the run uploaded, as asset ids and optional names. Empty once every photo's asset was deleted; total still counts the uploads. A photos item is served with its pictures and names only to a person who may view media (media.view); any other reader gets it empty with values_withheld true.
+          items:
+            $ref: '#/components/schemas/ResultEvidencePhotoInput'
         total:
           type: integer
           minimum: 0
-          description: Every file the run wrote, including any beyond those listed.
+          description: Every file, photo or change the item counts, including any beyond those listed.
         method:
           type: string
           enum:
@@ -12421,7 +13557,7 @@ components:
           type: array
           maxItems: 15
           items:
-            $ref: '#/components/schemas/RecordChangeFieldInput'
+            $ref: '#/components/schemas/ResultRecordChangeFieldInput'
         before_missing:
           type: string
           maxLength: 500
@@ -12571,6 +13707,49 @@ components:
           type: string
           maxLength: 200
           description: Its value after the run, as text. Absent when the field was removed.
+    ResultRecordChangeFieldInput:
+      type: object
+      required:
+        - path
+      description: 'One field of a result''s record_change: its path, and its value before and after as text of up to 2,000 characters, with cut marks and a digest when a side was cut.'
+      properties:
+        path:
+          type: string
+          maxLength: 200
+          description: The field, as a dot path within the record; empty for the whole value.
+        before:
+          type: string
+          maxLength: 2000
+          description: Its value before the run, as text. Absent when the field was added.
+        after:
+          type: string
+          maxLength: 2000
+          description: Its value after the run, as text. Absent when the field was removed.
+        before_cut:
+          type: boolean
+          description: True when before was cut to fit.
+        after_cut:
+          type: boolean
+          description: True when after was cut to fit.
+        after_digest:
+          type: string
+          maxLength: 64
+          pattern: ^[0-9a-f]{64}$
+          description: A digest of the full after value; valid only when after_cut is true.
+    ResultEvidencePhotoInput:
+      type: object
+      required:
+        - asset_id
+      description: One photo a photos item lists, by asset id and optional name.
+      properties:
+        asset_id:
+          type: integer
+          minimum: 1
+          description: Id of the company's stored image asset.
+        name:
+          type: string
+          maxLength: 200
+          description: The photo's name, when it has one.
     ReplyRecordChangeInput:
       type: object
       required:
@@ -12651,6 +13830,40 @@ components:
           type: string
         after:
           type: string
+    ResultRecordChangeField:
+      type: object
+      required:
+        - path
+      properties:
+        path:
+          type: string
+        before:
+          type: string
+        after:
+          type: string
+        before_cut:
+          type: boolean
+        after_cut:
+          type: boolean
+        after_digest:
+          type: string
+    ResultEvidencePhoto:
+      type: object
+      required:
+        - url
+        - name
+      description: A photo by URL and its name, never its asset id.
+      properties:
+        url:
+          type:
+            - string
+            - 'null'
+          description: Null once the photo is deleted or discarded, or is not this company's.
+        name:
+          type:
+            - string
+            - 'null'
+          description: The photo's name, or null when it had none.
     ResultEvidenceSide:
       type: object
       description: A capture by URL, or why there is none.
@@ -12676,7 +13889,17 @@ components:
           type: string
         label:
           type: string
+        lang:
+          type: string
+        record_id:
+          type: string
+        refused_fields:
+          type: array
+          items:
+            type: string
         route:
+          type: string
+        viewport:
           type: string
         before:
           $ref: '#/components/schemas/ResultEvidenceSide'
@@ -12686,6 +13909,11 @@ components:
           type: array
           items:
             type: string
+        photos:
+          type: array
+          description: The photos by URL and name, only for a person who may view media (media.view); any other reader gets an empty list, values_withheld true, and the label and total.
+          items:
+            $ref: '#/components/schemas/ResultEvidencePhoto'
         total:
           type: integer
         method:
@@ -12697,7 +13925,7 @@ components:
         fields:
           type: array
           items:
-            $ref: '#/components/schemas/RecordChangeField'
+            $ref: '#/components/schemas/ResultRecordChangeField'
         before_missing:
           type: string
         after_missing:
@@ -12728,7 +13956,7 @@ components:
         values_withheld:
           type: boolean
           readOnly: true
-          description: 'True when this reader is not a person signed in to the company, such as a Droplet or an API token: the fields and paths are listed without their values.'
+          description: 'True when this item is withheld: a photos item for a reader who may not view media (media.view), or any item with values for a reader who is not a person signed in to the company, such as a Droplet or an API token. Fields and paths are listed without their values, and photos without pictures.'
     StandaloneRunResult:
       type: object
       required:
@@ -12739,6 +13967,7 @@ components:
         - evidence
         - target_theme_id
         - target_mist_id
+        - theme
         - preview_url
         - publishable
         - publish_stopped
@@ -12762,7 +13991,7 @@ components:
             - 'null'
         evidence:
           type: array
-          description: Pages before and after the run, the files it wrote and the records it changed through the API; empty when it gathered none.
+          description: Pages before and after the run, the files it wrote and the records it changed through the API; empty when it gathered none. Photos are shown only to a person who may view media (media.view).
           items:
             $ref: '#/components/schemas/ResultEvidence'
         target_theme_id:
@@ -12776,6 +14005,44 @@ components:
             - 'null'
           format: uuid
           description: The Mist app the run worked on; null for every other target.
+        theme:
+          type:
+            - object
+            - 'null'
+          description: The theme the run worked on and whether its work is live on the storefront or only a draft; null for company API work and work on a Mist app.
+          required:
+            - id
+            - name
+            - deleted
+            - state
+            - live_since
+          properties:
+            id:
+              type: integer
+              description: The theme's id.
+            name:
+              type:
+                - string
+                - 'null'
+              description: The theme's name; null when the theme is deleted or belongs to another company, and for a reader without application_themes.view.
+            deleted:
+              type: boolean
+              description: True when the theme is deleted or belongs to another company.
+            state:
+              type:
+                - string
+                - 'null'
+              enum:
+                - live
+                - draft
+                - null
+              description: 'Live when every file the run changed is what the active theme serves now, published after the run began. Draft when the theme isn''t active, or neither the theme nor any template the run listed was published since it began, with or without digests. Null when Fluid can''t tell: the run listed no template, the theme serves a release, it was a publish run whose files aren''t live, the theme changed since and Fluid has no record of when it went live, or something was published since and the contents can''t be matched (no digests, a different or deleted file, an asset, a styles.css or a variables.json).'
+            live_since:
+              type:
+                - string
+                - 'null'
+              format: date-time
+              description: When these files or the theme were last published, whichever is later; not when first. Null unless state is live.
         preview_url:
           type:
             - string
@@ -12784,7 +14051,7 @@ components:
           description: For a cloud run's theme work, a storefront link that previews the development theme its work is on, signed so that theme opens only through such a link; each read signs a fresh one, valid for 7 days. Null for a reader without application_themes.view, and otherwise.
         publishable:
           type: boolean
-          description: 'Whether the reader may publish this work now: it is their cloud work on a theme or a Mist app, they may edit themes (or use mist.code for a Mist app), cloud runs can start for the company, its saved box is still there, and no run is using the box.'
+          description: Always false; tickets publish nothing, and the field is kept for clients that read it.
         publish_stopped:
           type: boolean
           description: True when this is work whose publish was cancelled after Mist took it, so part of it may already be live.
@@ -12976,12 +14243,12 @@ components:
         mist_confidence:
           $ref: '#/components/schemas/MistConfidence'
         source:
-          description: 'Where the work came from when an outside work tool sent it, such as a Linear issue someone labelled Cowork, else null for work made in Fluid. Present on every full card while the company has Cowork: the task list, a task, the answers to task writes, duplicate merges, dismissals and splits, and agency asks, and the board. The key is left out, not null, on the brief cards of refusals and run flows, and for a company without Cowork. Read only: Fluid never writes back to the outside tool.'
+          description: 'Where the work came from when an outside work tool sent it, such as a Linear issue someone labelled Cowork, else null for work made in Fluid. Present on every full card while the company has Cowork: the task list, a task, the answers to task writes, Mist''s answers and assessments, duplicate merges, dismissals and splits, and agency asks, and the board. The key is left out, not null, on the brief cards of refusals and run flows, and for a company without Cowork. Read only: Fluid never writes back to the outside tool.'
           anyOf:
             - $ref: '#/components/schemas/TaskSource'
             - type: 'null'
         source_message:
-          description: 'The Flow message the work came from: the one that woke the bot whose run opened the ticket, else null. A message removed in Flow is still named; it is null only once the message itself is gone. Present while the company has Cowork on the cards of the task list, a task, the responses to task writes, duplicate merges, dismissals and splits, and agency asks, and the board. The key is left out, not null, on the cards Mist''s answer and assessment endpoints return, on the brief cards of refusals and run flows, and for a company without Cowork. Rails sets it from the bot''s run; a create request cannot name it. Whether the reader may open the message is Messaging''s to decide.'
+          description: 'The Flow message the work came from: the one that woke the bot whose run opened the ticket, else null. A message removed in Flow is still named; it is null only once the message itself is gone. Present while the company has Cowork on the cards of the task list, a task, the responses to task writes, Mist''s answers and assessments, duplicate merges, dismissals and splits, and agency asks, and the board. The key is left out, not null, on the brief cards of refusals and run flows, and for a company without Cowork. Rails sets it from the bot''s run; a create request cannot name it. Whether the reader may open the message is Messaging''s to decide.'
           anyOf:
             - $ref: '#/components/schemas/TaskSourceMessage'
             - type: 'null'
@@ -12989,10 +14256,19 @@ components:
           type: integer
           minimum: 0
           description: How many images and files the work holds. Present on the cards of the task list, a task, task writes, Mist's answers and assessments, and the board while the company has Cowork; left out otherwise.
+        unread_message_count:
+          type: integer
+          minimum: 0
+          description: 'How many messages on the ticket are new to the person looking: messages from someone else sent after their read marker. No message posted as a BotMessage counts, the "Ticket updates" notes included, and neither do thread-only replies; an archived or deleted conversation counts 0, and so does every ticket for a person who may not use Messaging. Reading the messages on any device clears it. Present while the company has Cowork on the cards of the task list, a task, the responses to task writes, duplicate merges, dismissals and splits, agency asks, and Mist''s answers and assessments. The key is left out, not 0, on the brief cards of refusals and start requests, on the board, and for a company without Cowork.'
         agency_request:
-          description: 'Where the work stands with its agency: the open request, else the latest request when it closed as declined or done, else null. Present on the task list, a single task, and the writes the task routes themselves answer (creating and changing a task, and sending, withdrawing and answering its agency request), including the task in a 409 or 422. The key is left out, not null, on other responses that carry a task: assessments and their answers, discussion decisions, task links and reviews, the board, and the agency''s own read; read the task to see it. It names the agency and carries no agency member, owner, pick-up or time. A client sends its `version` as `expected_version` when it answers a quote or finished work.'
+          description: 'Where the work stands with its agency: the open request, else the latest request when it closed as declined or done, else null. Present on the task list, a single task, the writes the task routes themselves answer (creating and changing a task, and sending, withdrawing and answering its agency request), and Mist''s answers and assessments, including the task in a 409 or 422. The key is left out, not null, on other responses that carry a task: discussion decisions, task links and reviews, the board, and the agency''s own read; read the task to see it. It names the agency and carries no agency member, owner, pick-up or time. A client sends its `version` as `expected_version` when it answers a quote or finished work.'
           anyOf:
             - $ref: '#/components/schemas/TaskAgencyRequest'
+            - type: 'null'
+        removed_agency:
+          description: 'The agency that had the ticket and was deleted by Fluid, which brought the ticket back, or null when none was: also once the ticket is sent to another agency, and when the customer withdrew it themselves. Present wherever `agency_request` is, and left out wherever that is.'
+          anyOf:
+            - $ref: '#/components/schemas/Agency'
             - type: 'null'
         agency_join_request:
           description: 'Where the work stands with an ask for an agency Fluid does not have yet (POST /tasks/{id}/agency-join-requests): the pending request, else the latest one Fluid declined while the work has no agency and no newer request, else the latest one Fluid approved but did not send the work to while the work still has no agency, the agency it was approved for is kept, and the work has not been sent to any agency since the decision, else null. An approved request that sent the work is not shown (the work''s `agency` says it), and neither is a cancelled one. Present wherever `agency_request` is, and left out, not null, wherever that is. It names the agency asked for, the agency an approved request was for, the state, the decline reason and why an approved send was skipped, and never the contact email, the note or who decided. A client sends its `lock_version` as `expected_version` when it cancels the request.'
@@ -13016,7 +14292,7 @@ components:
           description: The id of the ticket's messaging channel, the conversation in the company where the customer talks about the ticket, or null before the ticket's first send to an agency. A switch to another agency keeps it. Present only for a company with the COWORK feature flag on, and then wherever `agency_request` is; left out, not null, otherwise. Whether the reader may open the channel is up to Messaging.
         status_editable:
           type: boolean
-          description: 'Whether the viewer may move this task''s status now: the status rules hold (not sent to an agency; assigned to nobody or to the viewer; in a company without Cowork, always), Mist is not running it, and the viewer holds multiplayer_tasks.update or application_themes.update. Per viewer, so a client does not derive it. Present on the cards of the task list, a single task and the writes the task routes answer, wherever `agency_request` is, and left out, not false, wherever that is and for a caller that is not a user session. The status route still decides: this is a hint for the control, not the check.'
+          description: 'Whether the viewer may move this task''s status now: the status rules hold (not sent to an agency; assigned to nobody or to the viewer; in a company without Cowork, always), Mist is not running it, and the viewer holds multiplayer_tasks.update or application_themes.update. Per viewer, so a client does not derive it. Present on the cards of the task list, a single task, the writes the task routes answer, and Mist''s answers and assessments, wherever `agency_request` is, and left out, not false, wherever that is and for a caller that is not a user session. The status route still decides: this is a hint for the control, not the check.'
         created_at:
           type: string
           format: date-time
@@ -13235,6 +14511,8 @@ components:
         - stage
         - version
         - sent_at
+        - sent_by
+        - auto_accept_at
         - quote
         - revised_quote
         - changes_round
@@ -13291,6 +14569,17 @@ components:
         sent_at:
           type: string
           format: date-time
+        sent_by:
+          description: The customer's person who sent the ticket to the agency, or null when nobody was recorded or the sender is not, or is no longer, one of the company's own admins.
+          anyOf:
+            - $ref: '#/components/schemas/Person'
+            - type: 'null'
+        auto_accept_at:
+          type:
+            - string
+            - 'null'
+          format: date-time
+          description: When finished work is accepted by itself, 7 days after the agency last marked it done. Null unless the work waits for the customer's check.
         quote:
           description: The current quote, or null while no quote stands.
           anyOf:
@@ -13363,7 +14652,7 @@ components:
               properties:
                 kind:
                   type: string
-                  description: One of `sent`, `quoted`, `declined`, `quote_accepted`, `quote_declined`, `done_proposed`, `work_accepted`, `work_refused`, `withdrawn`, `quote_revised`, `revision_accepted`, `revision_declined`, `reopened`, `done_reminded`, `quote_reminded` or `delivery_missed`. A client treats a kind it does not know as a step it cannot name.
+                  description: One of `sent`, `quoted`, `declined`, `quote_accepted`, `quote_declined`, `done_proposed`, `work_accepted`, `work_refused`, `withdrawn`, `quote_revised`, `revision_accepted`, `revision_declined`, `reopened`, `done_reminded`, `quote_reminded`, `delivery_missed` or `done_taken_back`. A client treats a kind it does not know as a step it cannot name.
                 at:
                   type: string
                   format: date-time
@@ -13375,7 +14664,7 @@ components:
             - type: 'null'
     MistConfidence:
       type: object
-      description: 'Mist''s confidence that it could do the work as written, scored from the task''s title, request, kind and plan before work starts. Present on the task list, a task, a write that answers with the task, and the board; absent where a task is embedded elsewhere. It only informs: no status, assignment, run or Start reads it. The state is derived from saved assessments and the task''s current content, never from a queue.'
+      description: 'Mist''s confidence that it could do the work as written, scored from the task''s title, request, kind and plan before work starts. Present on the task list, a task, a write or refusal that answers with the task, Mist''s answers and assessments, and the board; absent where a task is embedded elsewhere. It only informs: no status, assignment, run or Start reads it. The state is derived from saved assessments and the task''s current content, never from a queue.'
       required:
         - state
       properties:
@@ -13707,6 +14996,43 @@ components:
           format: int64
           minimum: 1
           description: The Recipient id of the person's seat in the ticket's comment channel, as a mention writes it (@[recipient=ID]). Anyone who can read the ticket's people reads it.
+    TaskMilestones:
+      type: object
+      additionalProperties: false
+      required:
+        - creator
+        - finished_by
+        - approved_by
+        - approved_at
+        - run_started_at
+      properties:
+        creator:
+          description: The person who made the ticket, or null.
+          oneOf:
+            - $ref: '#/components/schemas/Person'
+            - type: 'null'
+        finished_by:
+          description: The person whose move finished the ticket into review, Mist when its run or its own move did, or null.
+          oneOf:
+            - $ref: '#/components/schemas/Person'
+            - type: 'null'
+        approved_by:
+          description: The person who approved the ticket by moving it from review to Done or accepting the agency's work, or null, also when their account is gone.
+          oneOf:
+            - $ref: '#/components/schemas/Person'
+            - type: 'null'
+        approved_at:
+          type:
+            - string
+            - 'null'
+          format: date-time
+          description: When the ticket was approved, or null.
+        run_started_at:
+          type:
+            - string
+            - 'null'
+          format: date-time
+          description: When Mist started its run on the ticket, or null.
     TaskPeopleResponse:
       type: object
       required:
@@ -13886,9 +15212,11 @@ components:
             - linear
           description: board when someone attached it in Cowork; linear when it was copied from the Linear issue the ticket came from.
         url:
-          type: string
+          type:
+            - string
+            - 'null'
           format: uri
-          description: 'A link that reads the file for a short time: ten minutes for the ticket''s own company, one minute for an agency member, so a link issued before the customer withdraws the ticket stops soon after.'
+          description: 'A link that reads the file for a short time: ten minutes for the ticket''s own company, one minute for an agency member, so a link issued before the customer withdraws the ticket stops soon after. Null when the link can''t be made right now; reading the ticket again may give one.'
         created_at:
           type: string
           format: date-time
@@ -13918,6 +15246,24 @@ components:
           type: integer
         meta:
           $ref: '#/components/schemas/Meta'
+    AttachmentNotFoundError:
+      description: A named file is no longer on the ticket (`details.type` is `attachment_not_found`), with the ticket as it is.
+      allOf:
+        - $ref: '#/components/schemas/Error'
+        - type: object
+          properties:
+            error:
+              type: object
+              properties:
+                details:
+                  type: object
+                  required:
+                    - type
+                  properties:
+                    type:
+                      const: attachment_not_found
+                    task:
+                      $ref: '#/components/schemas/Task'
     PermissionFilterError:
       description: A 403 body. The permission filter renders a bare error message when the caller lacks the grant; the operation's own refusals render the Error envelope.
       oneOf:
@@ -14023,6 +15369,43 @@ components:
                     plan_revision:
                       type: integer
                       minimum: 0
+    StepCheckMergedError:
+      description: A step check refused because the ticket was merged into another. Nothing was written; the ticket takes no checks until it is split.
+      allOf:
+        - $ref: '#/components/schemas/ConflictError'
+        - type: object
+          required:
+            - error
+          properties:
+            error:
+              type: object
+              required:
+                - details
+              properties:
+                details:
+                  type: object
+                  required:
+                    - type
+                    - merged_into
+                    - task
+                  properties:
+                    type:
+                      type: string
+                      enum:
+                        - merged
+                    merged_into:
+                      type: object
+                      required:
+                        - id
+                        - title
+                      properties:
+                        id:
+                          type: string
+                          format: uuid
+                        title:
+                          type: string
+                    task:
+                      $ref: '#/components/schemas/Task'
     StatusNotYoursError:
       description: A status write by someone who does not work the ticket (Cowork Phase 025). The ticket is as the viewer reads it.
       allOf:
@@ -14435,6 +15818,45 @@ components:
       properties:
         agency:
           $ref: '#/components/schemas/Agency'
+    AgencyWork:
+      type: object
+      description: The files the latest done proposal and the latest change request on the agency request carry (Cowork Phase 031), named by attachment id. The ticket's attachments list gives each file with its link.
+      required:
+        - done
+        - refusal
+      properties:
+        done:
+          description: The latest done proposal the agency has not taken back, or null when there is none.
+          anyOf:
+            - $ref: '#/components/schemas/AgencyWorkStep'
+            - type: 'null'
+        refusal:
+          description: The latest change request, or null when none was asked.
+          anyOf:
+            - $ref: '#/components/schemas/AgencyWorkStep'
+            - type: 'null'
+    AgencyWorkStep:
+      type: object
+      description: A done proposal or change request with the ticket files it carries.
+      required:
+        - at
+        - note
+        - attachment_ids
+      properties:
+        at:
+          type: string
+          format: date-time
+        note:
+          type:
+            - string
+            - 'null'
+          description: The done note or the reason for the change request.
+        attachment_ids:
+          type: array
+          description: The ticket attachments the step carries, ordered by the file's created_at and id. A file removed from the ticket since is left out.
+          items:
+            type: string
+            format: uuid
     AgencyTask:
       description: 'A ticket as an agency''s member reads it: the task API''s ticket plus the company it belongs to, who in the agency has picked it up, and the agency''s sent request for it. The customer''s linked threads and Mist''s plan stay with the company: `source_threads` is always empty, and `run_thread_id` and `plan` are always null. A pick-up or release sends the request''s `version` back as `expected_version`, so a change made since is refused.'
       allOf:
@@ -14471,6 +15893,7 @@ components:
                   required:
                     - state
                     - sent_at
+                    - sent_by
                     - own_due_at
                     - resolve_due_at
                     - resolve_breached_at
@@ -14504,6 +15927,11 @@ components:
                     sent_at:
                       type: string
                       format: date-time
+                    sent_by:
+                      description: The customer's person who sent the ticket to the agency, by name and never by email, or null when nobody is on record.
+                      anyOf:
+                        - $ref: '#/components/schemas/AgencyPerson'
+                        - type: 'null'
                     own_due_at:
                       type:
                         - string
@@ -14611,6 +16039,24 @@ components:
                       const: invalid
                     task:
                       $ref: '#/components/schemas/AgencyTask'
+    AgencyTaskAttachmentNotFoundError:
+      description: A named file is no longer on the ticket (`details.type` is `attachment_not_found`), with the ticket as it is.
+      allOf:
+        - $ref: '#/components/schemas/Error'
+        - type: object
+          properties:
+            error:
+              type: object
+              properties:
+                details:
+                  type: object
+                  required:
+                    - type
+                  properties:
+                    type:
+                      const: attachment_not_found
+                    task:
+                      $ref: '#/components/schemas/AgencyTask'
     AgencyTaskNotPickedUpError:
       description: A quote on a ticket nobody has picked up (`details.type` is `not_picked_up`), with the ticket as it is.
       allOf:
@@ -14669,7 +16115,7 @@ components:
       properties:
         kind:
           type: string
-          description: One of `sent`, `quoted`, `declined`, `quote_accepted`, `quote_declined`, `done_proposed`, `work_accepted`, `work_refused`, `withdrawn`, `quote_revised`, `revision_accepted`, `revision_declined`, `reopened`, `done_reminded`, `quote_reminded` or `delivery_missed`. A client treats a kind it does not know as a step it cannot name.
+          description: One of `sent`, `quoted`, `declined`, `quote_accepted`, `quote_declined`, `done_proposed`, `work_accepted`, `work_refused`, `withdrawn`, `quote_revised`, `revision_accepted`, `revision_declined`, `reopened`, `done_reminded`, `quote_reminded`, `delivery_missed` or `done_taken_back`. A client treats a kind it does not know as a step it cannot name.
         at:
           type: string
           format: date-time
@@ -14683,6 +16129,62 @@ components:
             - string
             - 'null'
           description: The quote or done note, or the reason a step gave.
+    AgencyClosedRequest:
+      type: object
+      description: 'A request that closed for an agency''s ticket (withdrawn, declined or done), as any of its members reads it: the ticket''s title and company, the request''s state, when it closed, the time until which late time may still be logged and its owner. No description, notes or reason.'
+      required:
+        - id
+        - state
+        - closed_at
+        - log_time_until
+        - owner
+        - task
+      properties:
+        id:
+          type: string
+          format: uuid
+        state:
+          type: string
+          enum:
+            - withdrawn
+            - declined
+            - done
+        closed_at:
+          type: string
+          format: date-time
+        log_time_until:
+          type:
+            - string
+            - 'null'
+          format: date-time
+          description: The time until which the agency may still log time on the request, or null once that has passed.
+        owner:
+          description: Who in the agency owns the ticket when it closed, or null when nobody did or once that user is erased.
+          anyOf:
+            - $ref: '#/components/schemas/Person'
+            - type: 'null'
+        task:
+          type: object
+          required:
+            - id
+            - title
+            - company
+          properties:
+            id:
+              type: string
+              format: uuid
+            title:
+              type: string
+            company:
+              type: object
+              required:
+                - id
+                - name
+              properties:
+                id:
+                  type: integer
+                name:
+                  type: string
     AgencyQuoteAcceptance:
       type: object
       description: The customer's acceptance of a quote, the latest of the quote or a revised quote.
@@ -14913,7 +16415,7 @@ components:
             - type: 'null'
     AgencyPerson:
       type: object
-      description: A member of an agency, as another member chooses whom to hand a ticket to. It carries no email.
+      description: 'A person as an agency''s members read them: a member to hand a ticket to, or someone on the customer''s side of a ticket. It carries no email.'
       required:
         - id
         - name
@@ -14924,7 +16426,7 @@ components:
           description: The user id as a string.
         name:
           type: string
-          description: The member's name, or `Unnamed person` when they have none. It never falls back to their email address.
+          description: The person's name, or `Unnamed person` when they have none. It never falls back to their email address.
         kind:
           type: string
           enum:

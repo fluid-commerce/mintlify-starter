@@ -1853,12 +1853,14 @@ components:
                   enum:
                   - wallet
                   description: Set to `wallet` when a payment method (Apple Pay,
-                    Google Pay, PayPal, Braintree) supplied the `email`. A wallet
-                    email only fills a blank cart email; it never replaces or
-                    clears an email the cart already holds, and the response is
-                    `200` with the email unchanged. The other attributes in the
-                    same request are still saved. Omit it for an email the shopper
-                    typed, which overwrites the cart email.
+                    Google Pay, PayPal, Braintree) supplied the `email` or `phone`.
+                    A wallet email only fills a blank cart email; it never replaces
+                    or clears an email the cart already holds. A wallet phone only
+                    fills a cart with no usable phone, on the cart or on its
+                    member's profile. The response is `200` with the kept value
+                    unchanged, and the other attributes in the same request are
+                    still saved. Omit it for contact details the shopper typed,
+                    which overwrite the cart's.
             - title: Enrollment target update
               type: object
               required:
@@ -2622,7 +2624,7 @@ components:
         shipping_method:
           description: |
             The shipping method the profile renews with, from the primary
-            member's stored shipping snapshot. `null` when no method is stored.
+            member's latest change or checkout. `null` when no method is known.
           anyOf:
           - "$ref": "#/components/schemas/SubscriptionProfileCurrentShippingMethod"
           - type: 'null'
@@ -5286,6 +5288,12 @@ components:
             shipping_discount_codes:
               type: array
               description: Applied discount codes that target shipping.
+              items:
+                type: string
+            unapplied_shipping_discount_codes:
+              type: array
+              description: Free-shipping codes the shopper entered that do not cover
+                the chosen shipping method. Automatic discounts are left out.
               items:
                 type: string
             # --- small structured (strict) ---
@@ -8734,6 +8742,12 @@ components:
             null when the country cannot be resolved.
         default:
           type: [boolean, 'null']
+        editable:
+          type: boolean
+          description: >-
+            Sent on the address list rows only. `false` marks an address from the
+            company's own book for this customer: it can be selected, but the
+            member address routes cannot edit, delete or default it.
     CheckoutCustomerNote:
       description: Customer note rendered by CustomerNoteBlueprinter.
       type: object
@@ -9446,6 +9460,78 @@ components:
                 kind: external
                 amount: 28.0
                 amount_in_currency: "$28.00"
+            in_line_pricing:
+              type: [object, 'null']
+              description: |
+                What the order page shows in place of its usual prices when a discount
+                provider asked for its discount to show inside the line prices
+                (`show_in_line_price` on an `update_cart_discount` source). Null when the
+                usual prices apply. It is display only: the order's discount, tax and total
+                are the same either way. Only get_order returns it. The subtotals and rows
+                also leave out the free gifts that `gift_display` shows, so read all of them
+                from here when this is set, and only the gifts' codes from `gift_display`.
+              additionalProperties: false
+              required: [sub_total_in_currency, gross_subtotal_in_currency, discount_lines, items]
+              properties:
+                sub_total_in_currency:
+                  type: string
+                  description: The order's `sub_total_in_currency` less the discount the items now show and the free gifts in `gift_display`.
+                gross_subtotal_in_currency:
+                  type: string
+                  description: The `gross_subtotal_in_currency` of `totals` less the discount the items now show and the free gifts in `gift_display`.
+                discount_lines:
+                  type: array
+                  description: The rows of the order's `discount_lines` that still stand, each less what the items now show and the free gifts in `gift_display`.
+                  items:
+                    type: object
+                    additionalProperties: false
+                    required: [code, description, kind, amount, amount_in_currency]
+                    properties:
+                      code:
+                        type: [string, 'null']
+                        description: The discount code, or null for an external source or the unattributed remainder.
+                      description:
+                        type: [string, 'null']
+                        description: The external source's description, or null for a code.
+                      kind:
+                        type: string
+                        enum: [code, external, unattributed]
+                        description: Where the line's amount comes from.
+                      amount:
+                        type: number
+                        description: What the line takes off, a positive amount in the currency's minor-unit precision.
+                      amount_in_currency:
+                        type: string
+                        description: The amount formatted in the currency, e.g. "$28.00".
+                items:
+                  type: array
+                  description: One entry per order item whose price takes in part of the discount. Every other item keeps its own prices.
+                  items:
+                    type: object
+                    additionalProperties: false
+                    required: [id, display_total, display_full_total, savings_in_currency]
+                    properties:
+                      id:
+                        type: integer
+                        description: The id of the order item in `items`.
+                      display_total:
+                        type: string
+                        description: The item's total with the discount taken off.
+                      display_full_total:
+                        type: string
+                        description: The item's total before its subscription saving and the discount.
+                      savings_in_currency:
+                        type: string
+                        description: The subscription saving and the discount together, for the whole quantity.
+              example:
+                sub_total_in_currency: "$191.97"
+                gross_subtotal_in_currency: "$191.97"
+                discount_lines: []
+                items:
+                - id: 4821
+                  display_total: "$43.99"
+                  display_full_total: "$54.99"
+                  savings_in_currency: "$11.00"
             discount_codes:
               type: array
               description: Discount codes applied to the order.
@@ -12786,6 +12872,12 @@ components:
               type: array
               items:
                 "$ref": "#/components/schemas/JsonValue"
+            unapplied_shipping_discount_codes:
+              type: array
+              description: Free-shipping codes the shopper entered that do not cover
+                the chosen shipping method. Automatic discounts are left out.
+              items:
+                type: string
             shipping_method:
               type: object
               properties:
@@ -14164,6 +14256,12 @@ components:
           type: [integer, 'null']
         default:
           type: [boolean, 'null']
+        editable:
+          type: boolean
+          description: >-
+            Sent on the address list rows only. `false` marks an address from the
+            company's own book for this customer: it can be selected, but the
+            member address routes cannot edit, delete or default it.
     CheckoutMemberAddressResponse:
       type: object
       properties:
@@ -14217,7 +14315,8 @@ components:
             "$ref": "#/components/schemas/CheckoutCustomerAddress"
         # Isolated companies (company.isolated_payment_tokens? === true) return
         # `fluid_pay_account: null` because no shared FluidPayAccount is
-        # involved. Shared-wallet companies always return the FPA envelope.
+        # involved. A shared-wallet company returns it too for a shopper who has
+        # no wallet yet and only the company's book to list.
         fluid_pay_account:
           type:
           - object
@@ -23319,7 +23418,7 @@ paths:
                   checkout_url: https://checkout.fluid.app/checkouts/ct_4mK8vQ2nR7xT9pL3wY6zBd?fluid_shop=dunder-mifflin
                   shop_url: https://shop.dundermifflin.com/
         '422':
-          description: Unprocessable Entity. A cart that holds a subscribed line whose subscription plan was deactivated after the line was added is refused with `errors.pricing_reason` = `subscription_plan_inactive`; this response carries no `meta.code`. Delete the line or switch it to a one-time purchase to continue.
+          description: Unprocessable Entity. A cart that holds a subscribed line whose subscription plan was deactivated after the line was added is refused with `errors.pricing_reason` = `subscription_plan_inactive`; this response carries no `meta.code`. Delete the line or switch it to a one-time purchase to continue. A saved `address_id` the request cannot use is refused with `meta.code` = `address_not_found`.
           content:
             application/json:
               schema:
@@ -26895,6 +26994,18 @@ paths:
                 "$ref": "#/components/schemas/CheckoutCustomerCompanyListResponse"
         '401':
           "$ref": "#/components/responses/Unauthorized"
+        '403':
+          description: The session was opened with the email the company keeps for the member, which reaches that company only. Sign in with the main login to list the others.
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error_message
+                properties:
+                  error_message:
+                    type: string
+                    example: Sign in with your main login to do this.
   "/api/checkout/v2026-04/members/me/addresses":
     get:
       summary: List member addresses
@@ -26904,6 +27015,7 @@ paths:
       x-fluid-lint-exempt: "Member-native successor of the matching customers/me operation, on the checkout shopper credential the storefront already uses; it is neither a company nor a /api/member/ operation."
       description: |
         Lists the member's saved addresses. Each `id` is the address UUID the member API shows.
+        The rows, `editable` included, are those of `GET /customers/me/addresses`.
         Available only while the `CHECKOUT_MEMBER_SELF_ROUTES` flag is on; every request answers `404` while it is off.
       security:
       - bearer_auth: []
@@ -28373,6 +28485,14 @@ paths:
         When the customer's default address at this company is among the saved
         addresses, it is listed first and is the only address with
         `default: true`. Otherwise each address keeps its stored `default` value.
+
+        At a company with a shared wallet the list also holds the addresses in
+        the customer's own book at that company that are on no wallet, marked
+        `editable: false`, one for each location the wallet does not hold. A
+        customer with no wallet is listed those alone, with
+        `fluid_pay_account: null`. When the wallet has no default of its own and
+        already holds the location of the company's default, that wallet address
+        is marked default and named in `default_address_id`.
       security:
       - bearer_auth: []
       parameters:
@@ -28906,6 +29026,18 @@ paths:
             application/json:
               schema:
                 "$ref": "#/components/schemas/UnauthorizedResponse"
+        '403':
+          description: The session was opened with the email the company keeps for the member, which reaches that company only. Sign in with the main login to list the others.
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error_message
+                properties:
+                  error_message:
+                    type: string
+                    example: Sign in with your main login to do this.
   "/api/checkout/v2026-04/customers/me/orders":
     get:
       deprecated: true
