@@ -1,7 +1,7 @@
 ---
 title: "Fluid API Reference"
 sidebarTitle: "Overview"
-description: "The Fluid API is a versioned REST API. This overview covers base URLs, the v2026-04 surface, the standard response envelope, error shapes, and cursor pagination."
+description: "The Fluid API is a versioned REST API. This overview covers base URLs, the v2026-04 surface, the standard response envelope, error shapes, checkout refusals and what they say about payment, refund refusals that stop a refund from being repeated, subscription refusals for a payment method no renewal can charge, and cursor pagination."
 ---
 
 The Fluid API is a versioned REST API that gives you programmatic access to your storefront: catalog, content, media, and the resources that back your storefront pages. Requests and responses are JSON, and every response follows a single, predictable envelope so your integration can parse success and error bodies the same way across every endpoint.
@@ -133,8 +133,50 @@ Status codes follow these conventions:
 | `401` | Missing or invalid token |
 | `403` | Authenticated, but the token lacks the required permission |
 | `404` | Resource not found. On the public storefront surface, also returned when the host names no store, and for a slug lookup of an archived or deleted resource. The public surface never returns `403`. |
+| `409` | Conflict: the request clashes with the resource's current state, and nothing was changed. For refunds, see [Refund refusals](#refund-refusals). |
 | `422` | Validation failed, including an invalid cursor or a `page[limit]` above `100`; failing fields are keyed under `error.details` (for example `page.cursor`) |
 | `429` | Too many requests. Wait the number of seconds in the `Retry-After` header before you retry. The body isn't the `error`/`status`/`meta` envelope, so read the header. |
+| `503` | Temporarily unavailable. If the response has a `Retry-After` header, wait that many seconds before you retry. For example, `POST /api/refunds` and `POST /api/refunds/items` answer `503` while refund writes are paused for platform maintenance: nothing was recorded and nothing was sent to a payment provider. Retry the same request later; `errors.base` holds the reason. Don't tell anyone the refund went through until a retry succeeds. |
+
+### Checkout refusals
+
+When checkout refuses a cart, the `422` carries `meta.error_details`: one entry for each reason, each with a stable `code`, the cart `field` to fix (or `null`), a `message`, and a `payment` outcome. Read `payment` before you report anything:
+
+| `payment` | What it means |
+|-----------|---------------|
+| `not_attempted` | No charge was attempted. Fix the cause and resubmit. |
+| `declined` | The payment was refused. Resubmit with another payment method. This reflects the stored payment status; for some gateways an unconfirmed failure is still reported as `declined`. |
+| `held` | The cart's only money is the payment a resubmit reuses. Fix the field and resubmit with the same payment method; checkout won't charge again. |
+| `unknown` | Money may have moved. Check the order for that payment before you charge again. |
+
+**A gateway that timed out.** When the merchant has more than one card gateway, checkout can try the card on the next one after a soft decline. It doesn't after a timeout (`408`) or a server error (`5xx`), because the request reached the first gateway, which may have taken the money. One attempt charges the card on at most that one gateway. Where Fluid can look the charge up on that gateway, the payment stays open and the entry's `payment` is `unknown`. On some gateways the same failure still reads `declined` (see the table). In both cases, check the order for that payment before you charge again, and don't resubmit with the same card in a loop.
+
+Never report an order as placed after a refusal. A request refused before checkout runs, such as one that fails parameter validation, carries no `meta.error_details`.
+
+**A draft order that no longer matches its cart.** Create Order (`POST /api/orders`, company token) charges the cart's card for the cart's total and then moves the cart's saved draft order on with the draft's own lines. When that draft no longer matches the cart (a different total, or different lines or quantities), the request is refused with `422` and a `cart_state` entry. No order is placed, the draft stays a draft, and no payment is taken (`payment` is `not_attempted` unless the cart already held money). Make the draft and the cart match before you retry. Requests that skip the charge aren't refused for this: an order attribute `status`, `payment_status` or `financial_status` of `draft`, `free`, `marked_paid` or `marked_free` (a cash payment needs `status` `draft`, so it counts too). Those settle the draft's own total and charge nothing. The exception is a cart that pays by redirect or through a Droplet, which opens a charge for the cart's total whatever the order attributes say, so it is still checked.
+
+**A product that is no longer for sale.** When a cart line's product is archived or a draft, checkout refuses the cart with a `product_unavailable` entry: `field` is `items`, `payment` is `not_attempted`, and the shopper message asks them to remove the item. Remove the line, or replace it with a product that is active, and resubmit. Lines the shopper can't remove themselves aren't refused for this: a custom line added by an admin, a gift item a discount added, and an enrollment pack line. A bundle is judged by its own product, not by the products inside it. A cart that already holds paid money isn't refused either; its order is placed with the line.
+
+### Refund refusals
+
+A refund repeated from a page or a read that is out of date can return the same money twice. To stop that, send `expected_refundable` with the refund: the order's `refundable_amount` as you last read it, as `{ "amount_cents": 4500, "currency_code": "USD" }` in the currency's minor unit. It is optional. `POST /api/refunds` (including split refunds), `POST /api/refunds/items` and Record a refund paid outside Fluid (`POST /api/v202604/orders/{order_id}/manual-refunds`) accept it.
+
+Fluid compares it with what the order can refund now, while no other refund of that order can run. When they differ, or a refund of the order is still waiting on its payment provider, the request answers `409` with the code `refundable_changed`, and nothing is refunded or sent to a provider. The current value is in the body: `errors.code` and `errors.refundable` on `/api/refunds` and `/api/refunds/items`, `error.details.code` and `error.details.refundable` on manual refunds. Read the order again, confirm with whoever asked for the refund that it is still wanted, and resend with the new value. Don't report the refund as done after a `409`.
+
+A retry with the same idempotency key still answers with the refund it already made. A request without `expected_refundable` isn't checked. A refund of CV or QV only returns no money, so it doesn't change `refundable_amount`, and repeating one isn't caught by this check.
+
+### Subscription refusals
+
+Create a subscription (`POST /api/subscriptions`) checks, before it saves anything, that a renewal could charge the payment method you send. Fluid asks the same question the renewal will ask: which active payment account would bill this method, in this country and currency, for this amount. The request is refused with `422` when no account can, or when the account it finds can't take subscriptions. Many local payment methods take one-off payments only (the **Subscriptions** column on the [APM screen](/help/admin/settings/apm) shows which), and some take renewals on sandbox accounts only, such as [TygaPay](/help/admin/settings/apm/tygapay). The answer is `errors.payment_method_id`: `["cannot be charged for renewals: no active payment account can rebill it"]`. No subscription is created.
+
+Ask the shopper for a payment method that can renew, such as a saved card, and send the request again. Don't report the subscription as started after this `422`. Before this check covered gateways that can't take subscriptions, the subscription was created and its first renewal failed.
+
+**GCash can't pay for a subscription.** GCash has no recurring charge, so Fluid refuses it wherever a subscription would end up billed to it:
+
+- On a cart that starts or renews a subscription, including a cart whose only subscription is one a Droplet will create after checkout, attaching GCash with [Sets cart payment method](/api-reference/carts/sets-cart-payment-method) (`POST /api/public/v2025-06/commerce/carts/{cart_token}/payment_methods/{type}`) or picking a saved GCash method answers `422` with `errors.payment_method` `["does not support subscription"]`. The storefront picks a saved method with its own route, `POST /api/carts/{cart_token}/set_saved_payment_method`, which has no reference page yet. Checkout refuses a GCash charge on such a cart too. A cart with no subscription can still pay with GCash.
+- Moving an existing subscription to a GCash method, for example with Update a subscription (`PATCH /api/subscriptions/{token}`), answers `422` with `errors.payment_method_id` `["does not support subscription"]`, and the subscription keeps its payment method. The member API, subscription profiles and the portal refuse the same move.
+
+Ask the shopper for another payment method, such as a card, for the subscription. A subscription already on GCash isn't changed and can still be edited.
 
 ## Pagination
 
