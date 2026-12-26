@@ -48,7 +48,7 @@ The docs at https://docs.fluid.app are the source of truth. When this file and a
 | Deploy a Site from Claude with the Fluid MCP server | https://docs.fluid.app/sites/deploy-from-claude |
 | A Site's sign-in, the Passport account menu and where it sits, hiding the floating cart and lead-capture buttons, opening the Passport from your own button | https://docs.fluid.app/sites/passport |
 | What the Passport is, every place it runs (storefront, around a Site, Mist) and what a member can do in each | https://docs.fluid.app/passport/overview |
-| Add the Passport to a storefront theme page, configure it (placement, links, what members can change, colors, words), open it from your own buttons or scripts (`fluid.passport.open()`), and see which of its features are live | https://docs.fluid.app/passport/web |
+| Add the Passport to a storefront theme page, configure it (placement, Sites list, colors, words), open it from your own buttons or scripts (`fluid.passport.open()`), and see which of its features are live | https://docs.fluid.app/passport/web |
 | Show a Site to members: pin, require, feature, or make it their home; which link to share | https://docs.fluid.app/sites/overview#show-a-site-to-members |
 | Call a third-party API from a Site's function with a company vault credential | https://docs.fluid.app/sites/functions#call-another-service-with-a-vault-credential |
 | Use Mist, Fluid's AI assistant desktop app | https://docs.fluid.app/help/mist |
