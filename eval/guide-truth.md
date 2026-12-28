@@ -3268,3 +3268,16 @@ From the daily review of fluid PRs merged on 2026-12-12:
   call now means only that the `id` isn't a language) and `-174`.
 - **A regional language is always listed.** `GET /api/settings/languages` lists every regional
   language for every company, so a missing regional tag is no longer a gate signal.
+
+## Meta ad media is a nested oneOf (2026-12-28)
+
+From the daily review of fluid PRs merged on 2026-12-27:
+
+- **`ads-026` is semantic now.** The `admin-v2025-06` sync of 2026-12-28 moved `image_url` on
+  `POST /api/v202506/company/ads/meta/launches` into an **Image ad** / **Video ad** `oneOf` on each
+  `ads[]` item. The checker's `one_of_title` selects only a top-level request-body `oneOf`, so the
+  claim can't anchor mechanically. The operation description backs it: video ads are being turned on
+  company by company, and until then an ad needs an `image_url`.
+- **Video ads stay out of the guide** while they are turned on per company. Document `video_url` and
+  `thumbnail_url`, the `202` launch and the `processing_video` status once video ads reach every
+  company.
