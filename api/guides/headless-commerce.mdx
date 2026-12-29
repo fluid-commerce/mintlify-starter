@@ -274,8 +274,23 @@ These operations act as the signed-in shopper, so they need the shopper's own Be
 | Pause, until it's resumed or for a fixed window (`next_bill_date` or `number_of_orders`, not both) | `POST /api/checkout/v2026-04/subscriptions/{token}/pause` |
 | Resume a paused subscription | `POST /api/checkout/v2026-04/subscriptions/{token}/resume` |
 | Cancel straight away | `POST /api/checkout/v2026-04/subscriptions/{token}/cancel` |
+| Move the next bill date (`subscription.next_bill_date`) | `PATCH /api/checkout/v2026-04/subscriptions/{token}` |
 
 Each change returns `422` when the subscription can't make it in its current state, for example a skip when the next cycle can't be skipped. A cancel can carry the shopper's `reason_code` and `reason_text`; without one, Fluid records the reason as `unknown`.
+
+### Move a bill date without overwriting a newer one
+
+The shopper may have changed the date in another tab, or staff or a renewal may have moved it, after the agent read the subscription. To stop a save from overwriting a schedule the shopper never saw, send the date the shopper was shown back as `subscription.expected_next_bill_date`, beside the new `subscription.next_bill_date`. Copy it exactly as the read returned it.
+
+- If the subscription is now scheduled for another day, in its own timezone, the update is refused with `422` and `meta.code` `next_bill_date_changed`, and nothing is saved. `meta.current_next_bill_date` carries the current schedule, or `null` when none is scheduled. Show it to the shopper and ask again.
+- If the subscription already has the `next_bill_date` you send, the update isn't refused, so you can safely retry a save that may have gone through.
+- Without `expected_next_bill_date`, the update works as before and saves the new date whatever the current one is.
+
+A date earlier than the scheduled one places and charges an order early, so the shopper has to confirm it: send `confirm_early_order` as true, or the update is refused with `early_order_confirmation_required`.
+
+To resume a paused subscription on its planned date, send the `resume_next_bill_date` the shopper was shown as the `expected_next_bill_date` query parameter on `resume`. If the resume would now bill on another day, nothing changes, and the answer is `422` with `resume_date_changed` and the new `meta.resume_next_bill_date`.
+
+Some companies can also preview a later date before the shopper saves it. `GET /api/checkout/v2026-04/subscriptions/{token}/bill-date-change?next_bill_date=YYYY-MM-DD` returns the `next_bill_date` and `following_bill_date` that day would give, using the same rules as the save, blackout days included, and changes nothing. Its `scheduled_bill_date` is the value to send back as `expected_next_bill_date`. This preview is in a limited release, and a company outside it gets `404`.
 
 ### Subscriptions that renew together
 
@@ -293,7 +308,7 @@ Change the group as a whole, so its subscriptions keep renewing together. Each c
 | Resume the paused subscriptions on the group's next bill date | `POST /api/checkout/v2026-04/subscription-profiles/resume` |
 | Cancel every subscription in the group, with one optional `reason_code` | `POST /api/checkout/v2026-04/subscription-profiles/cancel` |
 
-Check the group's flags before offering a change. `can_skip`, `can_undo_skip`, `can_pause` and `can_change_bill_date` are false when any subscription in the group can't make that change, and the call is then refused. A refused change returns `422` with the reason in `meta.code`, and nothing is written: if one subscription can't skip, none is skipped. A date earlier than a subscription's schedule places and charges an order early, so the call is refused with `early_order_confirmation_required` unless it sends `confirm_early_order` as true; ask the shopper first. A `409` with `profile_changed` means the group changed since the agent read it: read it again and retry with the current tokens. A `404` means a token isn't the shopper's or the company doesn't offer these groups.
+Check the group's flags before offering a change. `can_skip`, `can_undo_skip`, `can_pause` and `can_change_bill_date` are false when any subscription in the group can't make that change, and the call is then refused. A refused change returns `422` with the reason in `meta.code`, and nothing is written: if one subscription can't skip, none is skipped. A date earlier than a subscription's schedule places and charges an order early, so the call is refused with `early_order_confirmation_required` unless it sends `confirm_early_order` as true; ask the shopper first. A merchant agent working on the Company API with the company's token has the same rule: a single-subscription write (`PATCH /api/subscriptions/{token}`, schedule, skip, pause or resume) that would change a term the group shares, such as the bill date, address, payment method, plan or paused state, is refused with `422` and `meta.code` `subscription_in_autoship_profile`, and nothing is written. The error names the `POST /api/subscriptions/{token}/profile/...` endpoint that changes every member together. A write that repeats the current value passes, as do quantity, notes, metadata and cancelling. A `409` with `profile_changed` means the group changed since the agent read it: read it again and retry with the current tokens. A `404` means a token isn't the shopper's or the company doesn't offer these groups.
 
 ### Cancel with the merchant's save offers
 
@@ -306,7 +321,7 @@ When the company uses the Subscription Pro cancel flow, cancel through a session
 
 The shopper can cancel at every step: every session response carries `cancel_now_allowed` as true, so never make the shopper take an offer to leave. A session lasts 30 minutes. After that, the reason and accept steps return `409`, and cancel still works.
 
-To cancel a whole group of subscriptions that renew together, run the same steps on the group. Start with `POST /api/checkout/v2026-04/subscription-profiles/cancellation-sessions`, then use `POST /api/checkout/v2026-04/subscription-profiles/cancellation-sessions/{id}/reason`, `POST /api/checkout/v2026-04/subscription-profiles/cancellation-sessions/{id}/accept` and `POST /api/checkout/v2026-04/subscription-profiles/cancellation-sessions/{id}/cancel`. Send every member's token in `subscription_tokens` with each step. An accepted offer changes every subscription in the group, and a group is never offered `swap` or `free_gift`. A `409` with `profile_changed` means the group changed since the agent read it.
+To cancel a whole group of subscriptions that renew together, run the same steps on the group. Start with `POST /api/checkout/v2026-04/subscription-profiles/cancellation-sessions`, then use `POST /api/checkout/v2026-04/subscription-profiles/cancellation-sessions/{id}/reason`, `POST /api/checkout/v2026-04/subscription-profiles/cancellation-sessions/{id}/accept` and `POST /api/checkout/v2026-04/subscription-profiles/cancellation-sessions/{id}/cancel`. Send every member's token in `subscription_tokens` with each step. An accepted offer changes every subscription in the group, and a group is never offered `swap` or `free_gift`. A merchant agent working on the Company API with the company's token has the same rule: a single-subscription write (`PATCH /api/subscriptions/{token}`, schedule, skip, pause or resume) that would change a term the group shares, such as the bill date, address, payment method, plan or paused state, is refused with `422` and `meta.code` `subscription_in_autoship_profile`, and nothing is written. The error names the `POST /api/subscriptions/{token}/profile/...` endpoint that changes every member together. A write that repeats the current value passes, as do quantity, notes, metadata and cancelling. A `409` with `profile_changed` means the group changed since the agent read it.
 
 ## Related surfaces
 
