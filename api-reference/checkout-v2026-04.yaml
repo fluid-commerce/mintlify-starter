@@ -1747,6 +1747,10 @@ components:
                     type: string
                     format: date
                     description: The scheduled date the caller's confirmation showed, sent with confirm_early_order. When the subscription is now scheduled for another day and the requested date is still earlier than that day, the write is refused with 422 and meta.code early_order_confirmation_required, and meta.scheduled_date carries the current one, so the client can ask again. Without it, confirm_early_order confirms an order earlier than whatever date is scheduled now.
+                  expected_next_bill_date:
+                    type: string
+                    format: date-time
+                    description: The next_bill_date the shopper was shown, sent back as it was given. When the subscription is now scheduled for another day in its own timezone, a request that changes next_bill_date is refused with 422 and meta.code next_bill_date_changed, nothing is saved, and meta.current_next_bill_date carries the current schedule. A next_bill_date the subscription already has is never refused, so a retry is safe. Not read without next_bill_date.
                   volume_rep_id:
                     type: [integer, 'null']
                   metadata:
@@ -2241,7 +2245,7 @@ components:
           format: date-time
         code:
           type: string
-          description: Machine code for the refusal, for example `payment_unconfirmed`, `subscription_plan_inactive` (a subscribed line or requested plan is no longer active), `next_bill_date_blackout` when a merchant caller (an admin credential) picks a bill date on a blackout day, `early_order_confirmation_required` when a shopper's earlier date is not confirmed, `late_order_confirmation_required` when an undone skip's billing time has passed and the request did not send `confirm_late_order` set to true, or `resume_date_changed` when a resume with no date picked would bill on another day than `expected_next_bill_date`. A shopper is never refused for a blackout day. Their date is saved on the next open day and the success response carries the saved date.
+          description: Machine code for the refusal, for example `payment_unconfirmed`, `subscription_plan_inactive` (a subscribed line or requested plan is no longer active), `next_bill_date_blackout` when a merchant caller (an admin credential) picks a bill date on a blackout day, `early_order_confirmation_required` when a shopper's earlier date is not confirmed, `late_order_confirmation_required` when an undone skip's billing time has passed and the request did not send `confirm_late_order` set to true, `resume_date_changed` when a resume with no date picked would bill on another day than `expected_next_bill_date`, or `next_bill_date_changed` when an update picks a date but the subscription is no longer scheduled for the day `expected_next_bill_date` names. A shopper is never refused for a blackout day. Their date is saved on the next open day and the success response carries the saved date.
         blocked_date:
           type: string
           format: date
@@ -2285,6 +2289,13 @@ components:
           format: date-time
           description: Present with `resume_date_changed`. The next bill time the resume would set now, the one to show before the shopper confirms again.
           example: '2026-11-14T09:27:31-05:00'
+        current_next_bill_date:
+          type:
+          - string
+          - 'null'
+          format: date-time
+          description: Present with `next_bill_date_changed`. The next bill time the subscription has now, in its own timezone, or null when none is scheduled. Show it before the shopper chooses again.
+          example: '2027-02-14T12:00:00-07:00'
         payment_uuid:
           type: string
           description: Present with `payment_unconfirmed`. The payment to look up before charging again.
@@ -4513,6 +4524,47 @@ components:
           type: string
       required:
       - message
+    BillDateChangePreview:
+      description: |
+        The schedule a next bill date would give. The dates are in the
+        subscription's timezone with its offset, so the first ten characters
+        of each are the day.
+      type: object
+      additionalProperties: false
+      required:
+      - scheduled_bill_date
+      - next_bill_date
+      - following_bill_date
+      - timezone
+      properties:
+        scheduled_bill_date:
+          type: string
+          format: date-time
+          description: The next bill time the subscription has now. Send it back as `expected_next_bill_date` when the shopper saves.
+        next_bill_date:
+          type: string
+          format: date-time
+          description: The next bill time the requested date would save. It is a later day than the one requested when the merchant blocks that day.
+        following_bill_date:
+          type:
+          - string
+          - 'null'
+          format: date-time
+          description: The bill time after `next_bill_date`, once that renewal is paid, or null when that renewal is the plan's last.
+        timezone:
+          type: string
+          description: The subscription's IANA timezone.
+    BillDateChangePreviewResponse:
+      type: object
+      additionalProperties: false
+      required:
+      - bill_date_change
+      - meta
+      properties:
+        bill_date_change:
+          "$ref": "#/components/schemas/BillDateChangePreview"
+        meta:
+          "$ref": "#/components/schemas/CheckoutMeta"
     FailedCycleWaiverPreview:
       description: Authoritative schedule preview for abandoning an exhausted failed cycle.
       type: object
@@ -38568,6 +38620,84 @@ paths:
                 "$ref": "#/components/schemas/ErrorResponse"
         '404':
           description: Not Found
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+  "/api/checkout/v2026-04/subscriptions/{token}/bill-date-change":
+    get:
+      summary: Preview a later bill date
+      description: |
+        Returns the next two bill dates a new next bill date would give, by the
+        same rules the update saves with, and changes nothing. Without
+        `next_bill_date` it returns the current schedule. In a limited release:
+        a company outside it gets a 404.
+      tags:
+      - subscriptions
+      operationId: checkout_v2026_04_bill_date_change_preview
+      x-fluid-audience: company
+      security:
+      - bearer_auth: []
+      parameters:
+      - name: token
+        in: path
+        required: true
+        description: Subscription token
+        schema:
+          type: string
+      - name: next_bill_date
+        in: query
+        required: false
+        description: The day to preview, as an ISO 8601 calendar date in the subscription's timezone.
+        schema:
+          type: string
+          format: date
+        example: '2027-01-21'
+      - name: id
+        in: query
+        required: false
+        deprecated: true
+        description: |
+          Legacy numeric subscription id, still accepted and integer-coerced by the
+          shared subscription params schema. Never used for lookup here.
+        schema:
+          type: integer
+      responses:
+        '200':
+          description: The schedule the date would give
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/BillDateChangePreviewResponse"
+              example:
+                bill_date_change:
+                  scheduled_bill_date: '2027-01-14T12:00:00-07:00'
+                  next_bill_date: '2027-01-21T12:00:00-07:00'
+                  following_bill_date: '2027-02-21T12:00:00-07:00'
+                  timezone: America/Denver
+                meta:
+                  request_id: b4d8f2a6-5c1e-4b39-a7d3-8f1c5e2b9a64
+                  timestamp: '2026-12-24T15:49:18Z'
+        '401':
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/UnauthorizedResponse"
+        '404':
+          description: |
+            The subscription does not exist, it is not visible to the
+            authenticated principal, or the company is outside the release.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        '422':
+          description: |
+            The date cannot be saved, or the subscription has no schedule to
+            move. A date before the scheduled one answers `meta.code`
+            `early_order_confirmation_required`: this preview covers later
+            dates only.
           content:
             application/json:
               schema:
