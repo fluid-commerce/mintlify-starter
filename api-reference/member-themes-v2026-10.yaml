@@ -234,8 +234,113 @@ components:
             properties:
               pagination:
                 "$ref": "#/components/schemas/PaginationMeta"
+              own_copies:
+                type: array
+                description: >-
+                  The member's own copies of the company's MySite themes, the last changed first. A copy that was taken
+                  down or that a company admin locked is left out. Sent only while the company's MySite is on member sites,
+                  to a client that authenticates with its own bearer credential.
+                items:
+                  "$ref": "#/components/schemas/OwnCopy"
+              serving:
+                description: >-
+                  What the member's `/my/<username>` shows now, or null while it shows no member site. Sent only while
+                  the company's MySite is on member sites, to a client that authenticates with its own bearer credential.
+                oneOf:
+                - "$ref": "#/components/schemas/Serving"
+                - type: 'null'
             required:
             - pagination
+    OwnCopy:
+      type: object
+      description: The member's own copy of a MySite theme.
+      additionalProperties: false
+      properties:
+        site_id:
+          type: string
+          format: uuid
+          description: Public id of the copy.
+        name:
+          type: string
+          description: Name of the copy.
+        handle:
+          type: string
+          description: Handle of the copy.
+        theme_id:
+          type: string
+          format: uuid
+          description: Public UUID of the theme it is a copy of.
+        theme_name:
+          type:
+          - string
+          - 'null'
+          description: Display name of that theme.
+        theme_site_id:
+          type:
+          - string
+          - 'null'
+          format: uuid
+          description: Public id of the theme's site it was copied from.
+        published:
+          type: boolean
+          description: Whether the copy has a published version.
+        serving:
+          type: boolean
+          description: Whether `/my/<username>` shows this copy now.
+        pickable:
+          type: boolean
+          description: >-
+            Whether the settings write takes this copy as `site_id`. It does not take a copy that has a password, is not
+            published or live, or is of a theme the member can no longer select.
+        updated_at:
+          type: string
+          format: date-time
+          description: When the copy last changed.
+      required:
+      - site_id
+      - name
+      - handle
+      - theme_id
+      - theme_name
+      - theme_site_id
+      - published
+      - serving
+      - pickable
+      - updated_at
+    Serving:
+      type: object
+      description: What the member's MySite shows.
+      additionalProperties: false
+      properties:
+        kind:
+          type: string
+          enum:
+          - copy
+          - theme
+          - default
+          description: >-
+            `copy` for the member's own copy, `theme` for the company's version of the member's theme, `default` for the
+            company's version of a default theme.
+        theme_id:
+          type: string
+          format: uuid
+          description: Public UUID of the theme shown.
+        theme_site_id:
+          type:
+          - string
+          - 'null'
+          format: uuid
+          description: >-
+            Public id of the theme's site: the site shown for `theme` and `default`, and the site the copy was made from
+            for `copy`.
+        site_id:
+          type: string
+          format: uuid
+          description: Public id of the copy shown. Sent only when `kind` is `copy`.
+      required:
+      - kind
+      - theme_id
+      - theme_site_id
     Design:
       type: object
       description: A company site the company offers as a rep page design.
@@ -699,12 +804,20 @@ paths:
       summary: Update supported MySite settings
       description: >-
         Set theme_id to a public UUID from the available theme list, or null to clear it. Only public company-owned
-        themes backed by a company MySite template are selectable. Requires a writable opaque member or AuthToken
+        themes backed by a company MySite template are selectable. While the company's MySite is on member sites, a theme
+        an admin created there is not selectable until they publish it, unless it is the member's current theme. Requires a writable opaque member or AuthToken
         credential or a portal JWT; a member JWT, or a portal JWT minted read-only, is read-only. Supply slug to change the tenant username or email_signature
         to update or clear the signature. Slugs use legacy Unicode-aware lowercase normalization and honor the tenant
         username edit lock, reserved words, existing routes, redirects and tenant identity uniqueness.
         Supplied settings change atomically; omitted settings remain unchanged. Other settings writes are rejected. Successful
         changes invalidate MySite pages and publish mysite_settings.updated after commit. Requires a rep-eligible membership or root administrator.
+        While the company's MySite is on member sites, `site_id`, sent alone, serves one of the member's own published
+        MySite copies (`own_copies` of the theme list) at `/my/<username>`: the copy becomes public, the member's other
+        copies of that theme become private, and the member's theme becomes the copy's theme. Sending `theme_id` then
+        means the company's version of that theme (or, for null, of the default theme): the member's public copies of it
+        become private, also when the theme is the one already selected. Both need a client that authenticates with its
+        own bearer credential: from a page's script on a browser mount `site_id` is not allowed, and `theme_id` changes
+        the theme alone.
       requestBody:
         required: true
         content:
@@ -720,6 +833,12 @@ paths:
                   - 'null'
                   format: uuid
                   description: Available theme UUID, or null to clear the selection.
+                site_id:
+                  type: string
+                  format: uuid
+                  description: >-
+                    Public id of the member's own published MySite copy to serve. Must be the only setting sent.
+                    Accepted only while the company's MySite is on member sites; otherwise it is refused as not allowed.
                 slug:
                   type: string
                   minLength: 1
@@ -771,7 +890,9 @@ paths:
               schema:
                 "$ref": "#/components/schemas/ErrorEnvelope"
         '422':
-          description: Invalid body, unavailable theme, or settings changed concurrently; reload and retry concurrent edits.
+          description: >-
+            Invalid body, unavailable theme, a `site_id` that is not the member's own published MySite copy or names a
+            copy that has a password, or settings changed concurrently; reload and retry concurrent edits.
           content:
             application/json:
               schema:
@@ -786,7 +907,12 @@ paths:
       description: >-
         Use the same public, company-owned theme picker as the existing member API. Excludes root themes, private
         development copies, and themes without a company-owned MySite template. Sorted by name then public UUID.
+        While the company's MySite is on member sites, a theme an admin created there is left out until they publish it, unless it is the member's own or the company's default.
         Requires a rep-eligible membership or root administrator. A signed cursor lasts three days; a cursor from another company restarts the list in the current company.
+        While the company's MySite is on member sites, a client that authenticates with its own bearer credential also
+        gets `own_copies` and `serving` in every page's `meta`, and its response is not reused without asking again
+        (`Cache-Control: max-age=0`). A page's script on a browser mount, and the session an emailed link opens, get
+        neither field.
       parameters:
       - name: If-None-Match
         in: header
