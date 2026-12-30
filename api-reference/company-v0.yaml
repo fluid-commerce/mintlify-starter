@@ -461,11 +461,23 @@ components:
       description: |-
         Validation failure (including `subscription.metadata` containing platform-reserved keys, which the error names) or subscription activation blocked by the current plan billing-cycle limit. `meta.code` is `tax_quote_unavailable` when the subscription is cancelled, the request sends a `status` other than `cancelled`, the selling country or the ship-to country uses a tax mode that cannot calculate tax at renewal (Sovos), and the customer is not tax exempt. The ship-to country is the country of the `address_id` the request sends, or of the subscription's own address when it sends none. Nothing is written and the subscription stays cancelled.
         `meta.code` is `early_order_confirmation_required` when a shopper's, or a machine credential (a droplet, partner, company API or client token; rolling out per company)'s, `next_bill_date` is earlier than the scheduled one and the request does not send `confirm_early_order: true`. `meta` then carries `scheduled_date`, `requested_date` and, when the subscription has billed before, `last_bill_date` as ISO 8601 dates; `last_bill_date` is null for a subscription that has never billed. Nothing is written.
+        `meta.code` is `subscription_in_autoship_profile` when the subscription is a member of an autoship profile (Subscription Pro) and the request changes a term the profile shares. A write that repeats the subscription's current value changes nothing and passes, so a client may send a whole form. These keys are refused: `next_bill_date` that is blank, not a date, or not the current one (`.../profile/reschedule`); `address_id` or `payment_method_id` or `subscription_plan_id` that is not the current id (`.../profile/change-address`, `.../profile/change-payment-method`, `.../profile/change-frequency`); `status` `paused` on a subscription that is not paused, or any status other than `paused` and `cancelled` on a paused one, and `disabled` `true` on a subscription that is not disabled (`.../profile/pause`, `.../profile/resume`). The error names the `POST /api/subscriptions/{token}/profile/...` endpoint that changes every member together, with the subscription's `sb_` token. Every other key passes (`quantity`, `notes`, `metadata`, `volume_rep_id`, the points opt-in and cancelling). Nothing is validated or written.
       content:
         application/json:
           schema:
             $ref: '#/components/schemas/StandardErrorResponse'
           examples:
+            subscription_in_autoship_profile:
+              summary: The subscription is a member of an autoship profile
+              value:
+                error_message: This subscription is part of an autoship profile, so changing the bill date applies to the whole autoship profile. Use POST /api/subscriptions/sb_8f3a2c91d7e4/profile/reschedule instead.
+                errors:
+                  subscription:
+                    - This subscription is part of an autoship profile, so changing the bill date applies to the whole autoship profile. Use POST /api/subscriptions/sb_8f3a2c91d7e4/profile/reschedule instead.
+                meta:
+                  request_id: 2e8c5a19-6f3d-4b70-9d41-a7c3e1b5f862
+                  timestamp: '2026-12-04T12:00:00Z'
+                  code: subscription_in_autoship_profile
             tax_quote_unavailable:
               summary: Tax cannot be calculated at renewal
               value:
@@ -2163,6 +2175,9 @@ components:
                           - integer
                           - 'null'
                         description: ID of the charge this refund was paid from.
+            order_edit_settlement_id:
+              type: integer
+              description: ID of the order edit settlement that sent the refund. Absent otherwise.
             paid_outside_fluid:
               type: boolean
               description: True when staff recorded the refund as paid outside Fluid. Absent otherwise.
@@ -5390,7 +5405,7 @@ components:
           format: date-time
         code:
           type: string
-          description: Machine code for the refusal, for example `payment_unconfirmed`, `next_bill_date_blackout` when a merchant caller picks a bill date on a blackout day, or `early_order_confirmation_required` when an earlier date from a shopper, or from a machine credential (a droplet, partner, company API or client token; rolling out per company), is not confirmed, `late_order_confirmation_required` when an undone skip's billing time has passed and the request did not send `confirm_late_order` set to true, or `resume_date_changed` when a resume with no date picked would bill on another day than `expected_next_bill_date`. A customer JWT is never refused for a blackout day; its date is saved on the next open day.
+          description: Machine code for the refusal, for example `payment_unconfirmed`, `next_bill_date_blackout` when a merchant caller picks a bill date on a blackout day, or `early_order_confirmation_required` when an earlier date from a shopper, or from a machine credential (a droplet, partner, company API or client token; rolling out per company), is not confirmed, `late_order_confirmation_required` when an undone skip's billing time has passed and the request did not send `confirm_late_order` set to true, `resume_date_changed` when a resume with no date picked would bill on another day than `expected_next_bill_date`, or `next_bill_date_changed` when an update picks a date but the subscription is no longer scheduled for the day `expected_next_bill_date` names. A customer JWT is never refused for a blackout day; its date is saved on the next open day.
         blocked_date:
           type: string
           format: date
@@ -5434,6 +5449,13 @@ components:
           format: date-time
           description: Present with `resume_date_changed`. The next bill time the resume would set now, the one to show before the caller confirms again.
           example: '2026-11-14T09:27:31-05:00'
+        current_next_bill_date:
+          type:
+            - string
+            - 'null'
+          format: date-time
+          description: Present with `next_bill_date_changed`. The next bill time the subscription has now, in its own timezone, or null when none is scheduled. Show it before the caller chooses again.
+          example: '2027-02-14T12:00:00-07:00'
         payment_uuid:
           type: string
           description: Present with `payment_unconfirmed`. The payment to look up before charging again.
@@ -8494,7 +8516,7 @@ components:
           type:
             - array
             - 'null'
-          description: Only included if video_shopping_enabled is true and display_comments is true. A comment's contact carries its contact details only for its owner (one who owns it through their member must still be an active rep of its company) or a caller signed in as an admin of the contact's company with the `contacts.view` permission there (an admin, a company or partner token whose role grants it, or a droplet whose scopes reach contacts), as the contacts endpoints require; any other caller gets only who the contact is.
+          description: Only included if video_shopping_enabled is true and display_comments is true. A comment's contact carries its contact details only for its owner (one who owns it through their member must still be an active rep of its company) or a caller signed in as an admin of the contact's company with the `contacts.view` permission there (an admin, a company or partner token whose role grants it, or a droplet whose scopes reach contacts), as the contacts endpoints require; any other caller gets only who the contact is. A comment's author carries `email` only for that author, an admin of the comment's company, or a server credential of that company (a company, partner or droplet token, or a client application with a secret); for any other caller the key is left out.
           items:
             anyOf:
               - type: object
@@ -10910,6 +10932,12 @@ components:
               type:
                 - string
                 - 'null'
+              description: The card's network, for example `visa`. Without it, or `bin`, a card check that needs the network authorizes a small amount and voids it.
+            bin:
+              type:
+                - string
+                - 'null'
+              description: The first 6 to 8 digits of the card number. The network is read from them when `card_network` is absent.
             exp_month:
               type:
                 - integer
@@ -15220,6 +15248,10 @@ components:
           type: string
           format: date-time
           description: ISO 8601 timestamp when the response was built.
+        code:
+          type: string
+          description: The reason for a refusal, as a stable identifier. Sent only by operations that refuse for a reason a client can act on.
+          example: sealed_lane_required
     DomainReconcileResponse:
       description: A domain after a reconcile check.
       type: object
@@ -17451,7 +17483,8 @@ components:
             - enrollment
             - login
             - subscription_creation
-          description: Where the agreement was accepted. `subscription_creation` means an admin confirmed it while creating a subscription for the customer.
+            - subscription_item
+          description: Where the agreement was accepted. `subscription_creation` means an admin confirmed it while creating a subscription for the customer. `subscription_item` means the customer accepted it while adding an item to their autoship profile.
         acceptance_method:
           type: string
           enum:
@@ -20275,6 +20308,10 @@ components:
             - object
             - 'null'
           properties:
+            name:
+              type: string
+              minLength: 1
+              description: New name for the role; its slug follows. A built-in role such as Admin keeps its name, and no other role can take one (422).
             permission_keys:
               type: array
               items:
@@ -20853,6 +20890,10 @@ components:
               type: string
               format: date
               description: The scheduled date the caller's confirmation showed, sent with confirm_early_order. When the subscription is now scheduled for another day and the requested date is still earlier than that day, the write is refused with 422 and meta.code early_order_confirmation_required, and meta.scheduled_date carries the current one, so the client can ask again. Without it, confirm_early_order confirms an order earlier than whatever date is scheduled now.
+            expected_next_bill_date:
+              type: string
+              format: date-time
+              description: The next_bill_date the caller was shown, sent back as it was given. When the subscription is now scheduled for another day in its own timezone, a request that changes next_bill_date is refused with 422 and meta.code next_bill_date_changed, nothing is saved, and meta.current_next_bill_date carries the current schedule. A next_bill_date the subscription already has is never refused, so a retry is safe. Not read without next_bill_date.
             volume_rep_id:
               type:
                 - integer
@@ -22301,6 +22342,10 @@ components:
                   - string
                   - 'null'
                 description: Preview image URL supplied for the theme, or null when none was set.
+              member_site_id:
+                type: string
+                format: uuid
+                description: Public id of the member site that serves this theme on members' MySite pages. Edit the theme there, in the member-site editor, because changes to its Liquid template do not reach members. Present only for a theme backed by a member site, while the company's MySite pages are served from member sites; otherwise the field is absent.
               name:
                 type:
                   - string
@@ -22407,6 +22452,10 @@ components:
             - integer
             - 'null'
           description: Id of the company that owns the theme.
+        member_site_id:
+          type: string
+          format: uuid
+          description: Public id of the member site that serves this theme on members' MySite pages. Edit the theme there, in the member-site editor, because changes to its Liquid template do not reach members. Only the get response carries it (not create or update), for a theme backed by a member site, while the company's MySite pages are served from member sites; otherwise the field is absent.
         template:
           $ref: '#/components/schemas/CompanyLegacyThemeTemplate'
     CompanyLegacyThemeResponse:
@@ -23910,7 +23959,7 @@ components:
           description: Whether the calling user liked the comment.
         user:
           type: object
-          description: Author user summary (`id`, `first_name`, `last_name`, `full_name`, `active`, `email`, `avatar`, `bio`, `time_zone`, `country`), or an empty object for a contact comment.
+          description: Author user summary (`id`, `first_name`, `last_name`, `full_name`, `active`, `email`, `avatar`, `bio`, `time_zone`, `country`), or an empty object for a contact comment. `email` is present only for the comment's author, an admin of the comment's company, or a server credential of that company (a company, partner or droplet token, or a client application with a secret); for any other caller the key is left out. `bio` is left out where the company's member messaging settings hide it from other members.
         contact:
           type:
             - object
@@ -24188,7 +24237,9 @@ components:
               type: object
               properties:
                 account_id:
-                  type: string
+                  type:
+                    - string
+                    - 'null'
                 active:
                   type: boolean
                 addresses:
@@ -24950,6 +25001,7 @@ components:
         - payment_method
         - item
         - confirmation
+        - agreements
       properties:
         outcome:
           description: |
@@ -25039,6 +25091,57 @@ components:
         confirmation:
           description: A signed token that binds every term above. It is valid for one hour, and only the add for the same customer accepts it.
           type: string
+        agreements:
+          description: |
+            The agreements checkout would show for this item, with the text to
+            show the customer. Send the ones the customer accepts as
+            `accepted_agreement_versions` on the add. Empty when the item owes
+            none.
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            required:
+              - id
+              - title
+              - kind
+              - required
+              - description
+              - content_digest
+              - attachments
+            properties:
+              id:
+                type: integer
+              title:
+                type: string
+              kind:
+                description: What the agreement covers, such as `subscription_terms`. Null when the company set none.
+                type:
+                  - string
+                  - 'null'
+              required:
+                description: Whether the customer must accept it to add the item.
+                type: boolean
+              description:
+                description: The agreement's text as HTML. Empty string when it has none.
+                type: string
+              content_digest:
+                description: Names this version of the text.
+                type: string
+                pattern: ^[0-9a-f]{64}$
+              attachments:
+                type: array
+                items:
+                  type: object
+                  additionalProperties: false
+                  required:
+                    - name
+                    - url
+                  properties:
+                    name:
+                      type: string
+                    url:
+                      type: string
     SubscriptionShippingMethodsResponse:
       description: The shipping methods a subscription can change to, for every subscription on its renewal order.
       type: object
@@ -25395,8 +25498,9 @@ components:
                 method, date and billing-cycle checks the subscription writes
                 share. On the item add, `quote_changed` (409): the profile's date,
                 address, card or plan or the item's price changed since the preview,
-                or the confirmation is expired or is for other terms; preview
-                again. 422: `confirmation_required` (the preview's outcome is
+                the confirmation is expired or is for other terms, a required
+                agreement is left out or an accepted agreement's text changed;
+                preview again. 422: `confirmation_required` (the preview's outcome is
                 `align_required`, so the add needs its `confirmation`);
                 `join_refused` (`errors.refusals` lists the reasons: `currency`,
                 `country`, `tax_pricing_mode`, `shipping_pricing_mode`,
@@ -40903,7 +41007,7 @@ paths:
       operationId: company_v0_get_api_company_roles_by_id
     put:
       summary: Updates a role
-      description: 'Replaces the permission keys a role grants. Send the complete `permission_keys` list: it overwrites the role''s current keys, and omitting it leaves them unchanged. The role''s name cannot be changed here. Requires a company admin Bearer token with the `roles.update` permission. You can add only permissions you hold yourself; keys already on the role and removals always pass, except that only a platform operator can remove permissions from a full-access system role. Otherwise it returns 403. Returns 404 when the role does not belong to your company and 422 when a permission key is not recognised.'
+      description: 'Replaces the permission keys a role grants. Send the complete `permission_keys` list: it overwrites the role''s current keys, and omitting it leaves them unchanged. Send `name` to rename the role; omitting it leaves the name unchanged. A built-in role such as Admin cannot be renamed (422), and a droplet token cannot rename any role (403). Requires a company admin Bearer token with the `roles.update` permission. You can add only permissions you hold yourself; keys already on the role and removals always pass, except that only a platform operator can remove permissions from a full-access system role. Otherwise it returns 403. Returns 404 when the role does not belong to your company and 422 when a permission key is not recognised.'
       tags:
         - roles
       security:
@@ -40951,6 +41055,12 @@ paths:
                 $ref: '#/components/schemas/UnauthorizedResponse'
         '403':
           description: The caller is not a company admin, lacks the roles.update permission, adds a permission it does not hold, or removes a permission from a full-access system role. When the grant limit refuses the change, `errors.reason` names why and `errors.ungranted_permissions` lists the permission keys the caller does not hold.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StandardErrorResponse'
+        '422':
+          description: The name is blank, belongs to a built-in role, or is already taken by another role.
           content:
             application/json:
               schema:
@@ -44306,6 +44416,8 @@ paths:
                 token_provider: vgs
                 exp_month: 11
                 exp_year: 2029
+                card_network: visa
+                bin: '424242'
               default_payment_method: true
   /api/customers/{customer_id}/payment_methods/vault:
     get:
@@ -49964,6 +50076,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/UnauthorizedResponse'
+        '422':
+          description: The username or theme was refused, and nothing changed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StandardErrorResponse'
       security:
         - bearer_auth: []
   /api/mysite/views:
@@ -54374,6 +54492,9 @@ paths:
                         - integer
                         - 'null'
                       description: Shipping address for the bundle, from the customer's addresses. Required for physical subscriptions.
+                    payment_method_id:
+                      type: integer
+                      description: The saved payment method every subscription in the bundle bills from its next renewal. It must be one the caller may use for this customer. The date, address, rep and payment method save together, or none of them does. When omitted, each subscription keeps the payment method it has.
                     next_bill_date:
                       type: string
                       format: date-time
@@ -54481,6 +54602,12 @@ paths:
                 $ref: '#/components/schemas/StandardForbiddenResponse'
               example:
                 error_message: Not authorized
+        '404':
+          description: A subscription, the address, the volume rep or the payment method could not be found.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StandardErrorResponse'
         '422':
           description: 'The bundle was refused, for example because bundling is not enabled, a subscription cannot be bundled, or `next_bill_date` is in the past, beyond a member plan''s bill-date limit or on a blackout day. A blackout day sets `meta.code` to `next_bill_date_blackout` and adds `meta.blocked_date`, `meta.blocked_day` and `meta.allowed_date`. A customer JWT is never refused for a blackout day: the bundle is saved on the next open day.'
           content:
@@ -55862,7 +55989,7 @@ paths:
                 quantity: 1
                 timezone: America/New_York
                 next_bill_date: '2026-10-02'
-        description: Subscription params. next_bill_date is required and must be a date string in YYYY-MM-DD format.
+        description: Subscription params. next_bill_date is required and must be a date string in YYYY-MM-DD format. When an admin creates the subscription, including with an admin's API token, the customer's existing renewal timezone (see GET /api/subscriptions/renewal-timezone) replaces the timezone sent, so that their subscriptions renew on one order. A customer with no live subscription, and a droplet, partner or company token, keep the timezone sent.
   /api/subscriptions/bulk_cancel:
     post:
       summary: Bulk cancel subscriptions
@@ -56324,6 +56451,7 @@ paths:
           description: |-
             Success. For a caller that is not the customer (an admin, a droplet or another server token), `subscription.subscription_terms_acceptance_id` is the `id` of the subscription-terms acceptance the subscription was created with, or null.
             For a signed-in admin (not a rep, a shopper, a droplet or another server token), `subscription.renewal_bundle` lists every subscription that renews together with this one, because the points are spent against one renewal order; a subscription that renews alone reports itself as the single member. The key is optional and left out for any other caller. `renewal_bundle.auto_apply_points_state` is `all`, `none` or `mixed` across the members, and a `bundle`-scoped `auto_apply_points` write resolves `mixed`. Each member's `auto_apply_points_available` is sent only to a caller that may read the product's settings (admin tier with products.view), as on the subscription itself.
+            `subscription.process_now_next_bill_date` is the next bill date to suggest for a "Process now" order placed today: the scheduled date when it is half a billing cycle away or further, else the date one cycle after it. Null when no date can be chosen.
           content:
             application/json:
               schema:
@@ -56504,6 +56632,7 @@ paths:
                   quantity: 1
                   qv: '40.0'
                   qv_total: '40.0'
+                  process_now_next_bill_date: '2026-11-02'
                   renewal_bundle:
                     auto_apply_points_state: none
                     members:
@@ -57224,6 +57353,66 @@ paths:
                 $ref: '#/components/schemas/StandardErrorResponse'
         '404':
           description: The acceptance is unknown, malformed, or belongs to another company.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StandardErrorResponse'
+  /api/subscriptions/renewal-timezone:
+    get:
+      x-fluid-audience: company
+      x-fluid-lint-exempt: Nested under the existing unversioned /api/subscriptions routes beside /profiles and /sms_consent, which the fluid-admin subscription pages call; a dated path would need a dated subscriptions controller, a separate change.
+      summary: Show the timezone a member's subscriptions renew in
+      description: The timezone of the member's oldest subscription that is set to renew (active, or paused with a resume date). With none, that of their oldest other live one (past due, or paused with no resume date). Disabled subscriptions are ignored. Create a new subscription in it, so that subscriptions due the same day renew on one order. Requires the `subscriptions` view permission; a shopper or a rep is refused.
+      tags:
+        - subscriptions
+      operationId: commerce_v0_show_subscription_renewal_timezone
+      security:
+        - bearer_auth: []
+      parameters:
+        - name: member_id
+          in: query
+          required: true
+          description: The member's UUID.
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - timezone
+                  - meta
+                properties:
+                  timezone:
+                    type:
+                      - string
+                      - 'null'
+                    description: An IANA timezone, or null when the member has no live subscription in the company.
+                  meta:
+                    $ref: '#/components/schemas/Meta'
+              example:
+                timezone: America/Denver
+                meta:
+                  request_id: 3e8b1f2a-6c4d-4a7e-9b10-2d5f8c3a1e67
+                  timestamp: '2026-12-29T19:13:02Z'
+        '401':
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StandardUnauthorizedResponse'
+        '403':
+          description: Missing the subscriptions view permission, or a shopper or a rep.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StandardErrorResponse'
+        '422':
+          description: member_id is missing or is not a UUID
           content:
             application/json:
               schema:
@@ -59543,6 +59732,14 @@ paths:
                     total: '180.0'
                     currency_code: USD
                   confirmation: eyJfcmFpbHMiOnsibWVzc2FnZSI6IkJBaDdDVG9KYzNWaWFtVmpkQ0lMY0hKbGRtbGxkdz09In19
+                  agreements:
+                    - id: 912
+                      title: Autoship Terms
+                      kind: subscription_terms
+                      required: true
+                      description: <p>Your autoship renews every month until you cancel.</p>
+                      content_digest: 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08
+                      attachments: []
                 meta:
                   request_id: 0d6c3f92-8b1e-4a75-9d2c-4f7e1a5b8c30
                   timestamp: '2026-09-30T14:05:22Z'
@@ -59595,7 +59792,10 @@ paths:
         `confirmation_required`. The add refuses with `quote_changed` when the
         profile's date, address, card or plan, or the item's price, changed
         since the preview, or when the confirmation is expired or is for other
-        terms. Preview again and ask the customer to confirm.
+        terms. It refuses with `quote_changed` too when an accepted agreement's
+        text changed, or when a required agreement is left out while the
+        company's `admin-subscription-agreements` release is on. Preview again
+        and ask the customer to confirm.
 
         Generate one `request_key` per add and send it again on a retry. A retry
         with the same `request_key` answers `201` with the same
@@ -59678,7 +59878,7 @@ paths:
                         description: The bundle group the pick belongs to.
                         type: integer
                 accepted_agreement_versions:
-                  description: The agreements that the signed-in admin confirms the customer agreed to, each as its `id` with the `content_digest` that `GET /api/agreements/{id}` returned with the text the admin read. That text is recorded against the new subscription. Ids that do not apply to the item are ignored, none is required, and a droplet's are not recorded. The item is refused when a digest no longer names the agreement's live text.
+                  description: The agreements that the signed-in admin confirms the customer agreed to, each as its `id` with the `content_digest` that the preview's `quote.agreements` or `GET /api/agreements/{id}` returned with the text the admin read. That text is recorded against the new subscription. Ids that do not apply to the item are ignored, and a droplet's are not recorded. The add answers `409` `quote_changed` when a digest no longer names the agreement's live text, and when a required agreement is left out while the company's `admin-subscription-agreements` release is on. A droplet is not asked for any.
                   type:
                     - array
                     - 'null'
@@ -60590,15 +60790,24 @@ paths:
               schema:
                 $ref: '#/components/schemas/StandardUnauthorizedResponse'
         '422':
-          description: 'The subscription cannot be paused: it is already paused or cancelled, the resume date is not in the future or is past the plan''s cap, or the parameters conflict.'
+          description: 'The subscription cannot be paused: it is already paused or cancelled, the resume date is not in the future or is past the plan''s cap, or the parameters conflict. A member of an autoship profile (Subscription Pro) is refused with `meta.code` `subscription_in_autoship_profile`; the error names `POST /api/subscriptions/{token}/profile/pause`, which pauses every member together. Nothing is validated or written.'
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/StandardErrorResponse'
+              example:
+                error_message: This subscription is part of an autoship profile, so pausing applies to the whole autoship profile. Use POST /api/subscriptions/sb_8f3a2c91d7e4/profile/pause instead.
+                errors:
+                  subscription:
+                    - This subscription is part of an autoship profile, so pausing applies to the whole autoship profile. Use POST /api/subscriptions/sb_8f3a2c91d7e4/profile/pause instead.
+                meta:
+                  request_id: 2e8c5a19-6f3d-4b70-9d41-a7c3e1b5f862
+                  timestamp: '2026-12-04T12:00:00Z'
+                  code: subscription_in_autoship_profile
   /api/subscriptions/{token}/reactivate:
     post:
       summary: Reactivate a cancelled subscription
-      description: Reactivate a previously cancelled subscription. Without next_bill_date or process_immediately, billing resumes on the plan's next date from today, but never before the end of a cycle the subscription already paid for. Returns 422 when the subscription cannot be reactivated, including when its maximum successful billing-cycle limit is reached, its product variant is no longer available, or the requested date's local day already has billing activity, or a customer's or a machine credential (a droplet, partner, company API or client token; rolling out per company)'s date is earlier than the scheduled one without confirm_early_order (meta.code early_order_confirmation_required).
+      description: Reactivate a previously cancelled subscription. Without next_bill_date or process_immediately, billing resumes on the plan's next date from today, but never before the end of a cycle the subscription already paid for. Returns 422 when the subscription cannot be reactivated, including when its maximum successful billing-cycle limit is reached, its product variant is no longer available, or the requested date's local day already has billing activity or is before the last billed cycle, or a customer's or a machine credential (a droplet, partner, company API or client token; rolling out per company)'s date is earlier than the scheduled one without confirm_early_order (meta.code early_order_confirmation_required).
       tags:
         - subscriptions
       operationId: commerce_v0_reactivate_subscription
@@ -61216,11 +61425,20 @@ paths:
               schema:
                 $ref: '#/components/schemas/StandardErrorResponse'
         '422':
-          description: Subscription cannot be resumed, including when its maximum successful billing-cycle limit has been reached
+          description: Subscription cannot be resumed, including when its maximum successful billing-cycle limit has been reached. A member of an autoship profile (Subscription Pro) is refused with `meta.code` `subscription_in_autoship_profile`; the error names `POST /api/subscriptions/{token}/profile/resume`, which resumes every member together. Nothing is validated or written.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/StandardErrorResponse'
+              example:
+                error_message: This subscription is part of an autoship profile, so resuming applies to the whole autoship profile. Use POST /api/subscriptions/sb_8f3a2c91d7e4/profile/resume instead.
+                errors:
+                  subscription:
+                    - This subscription is part of an autoship profile, so resuming applies to the whole autoship profile. Use POST /api/subscriptions/sb_8f3a2c91d7e4/profile/resume instead.
+                meta:
+                  request_id: 2e8c5a19-6f3d-4b70-9d41-a7c3e1b5f862
+                  timestamp: '2026-12-04T12:00:00Z'
+                  code: subscription_in_autoship_profile
   /api/subscriptions/{token}/failed-cycle-waiver:
     get:
       summary: Preview a failed-cycle waiver
@@ -61838,7 +62056,7 @@ paths:
   /api/subscriptions/{token}/reprocess:
     post:
       summary: Reprocess a past-due subscription
-      description: 'Queues an immediate billing retry against the subscription''s current payment method and records the authenticated member in the customer audit trail. The subscription must be past due, its billing date must have arrived in its local timezone. Stopped credentials may be queued. Free or fully points-funded renewals can settle, while any remaining cash charge is refused during billing. A reprocess is refused when it can only repeat the last failure: billing already refused a cash charge because NMI stopped recurring charges on the current payment method, or the last charge was a hard decline (invalid card data, or a closed, expired or lost card) on the same card and neither the payment method nor the card changed since.'
+      description: 'Queues an immediate billing retry against the subscription''s current payment method and records the authenticated member in the customer audit trail. The subscription must be past due, its billing date must have arrived in its local timezone. Stopped credentials may be queued. Free or fully points-funded renewals can settle, while any remaining cash charge is refused during billing. A reprocess is refused when it can only repeat the last failure: billing already refused a cash charge because the cardholder stopped recurring charges on the current payment method, or the last charge was a hard decline (invalid card data, or a closed, expired or lost card) on the same card and neither the payment method nor the card changed since.'
       tags:
         - subscriptions
       operationId: commerce_v0_reprocess_subscription
@@ -62125,7 +62343,7 @@ paths:
       x-fluid-audience: company
       x-fluid-lint-exempt: Nested under the existing unversioned /api/subscriptions routes beside /retry and /reprocess, which the fluid-admin subscription page calls; a dated path would need a dated subscriptions controller, a separate change, and the legacy company v0 spec has no top-level tags.
       summary: Process a subscription now
-      description: 'Queues a bill of the subscription''s current cycle now, ahead of its next bill date, and records who asked in the customer audit trail. The early run replaces the current cycle: with a next bill date of 11/8, processing on 11/6 places the order now, the 11/8 run does not happen, and the next bill date becomes 12/8. The billing anchor does not move. A subscription that bills together with siblings (a bundle or autoship profile) bills the whole unit in one order; the response lists every subscription in it. The request is queued, so the order, the new next bill date and the outcome note follow in the background. If the charge declines, or the renewal cannot be priced or created, nothing changes on the subscription: it stays active on its original bill date with no past-due state or dunning, a customer note records why, and the regular run on that date bills it. Refused with 422 when the subscription is not active (a past-due subscription needs reprocess), is disabled or has no next bill date, a billing run already holds it, a subscription that bills with it is paused (resume it first or wait for the bill date), the unit already billed today, or the plan''s billing-cycle limit is reached. Requires a Bearer token with the `subscriptions` retry permission; a customer or rep token is refused.'
+      description: 'Queues a bill of the subscription''s current cycle now, ahead of its next bill date, and records who asked in the customer audit trail. The early run replaces the current cycle: with a next bill date of 11/8, processing on 11/6 places the order now, the 11/8 run does not happen, and the next bill date becomes 12/8. The billing anchor does not move. A subscription that bills together with siblings (a bundle or autoship profile) bills the whole unit in one order; the response lists every subscription in it. The request is queued, so the order, the new next bill date and the outcome note follow in the background. If the charge declines, or the renewal cannot be priced or created, nothing changes on the subscription: it stays active on its original bill date with no past-due state or dunning, a customer note records why, and the regular run on that date bills it. Refused with 422 when the subscription is not active (a past-due subscription needs reprocess), is disabled or has no next bill date, a billing run already holds it, a subscription that bills with it is paused (resume it first or wait for the bill date), the unit already billed today, or the plan''s billing-cycle limit is reached. Send next_bill_date to choose when the subscription bills next. On or before the scheduled date, the order is an extra one and the subscription still bills on the chosen date; after it, the scheduled bill is replaced and the chosen date follows. Without it, the next bill date moves one cycle. Requires a Bearer token with the `subscriptions` retry permission, and also the `subscriptions` update permission when next_bill_date is sent; a customer or rep token is refused.'
       tags:
         - subscriptions
       operationId: commerce_v0_process_subscription_now
@@ -62138,9 +62356,22 @@ paths:
           description: The subscription token.
           schema:
             type: string
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                next_bill_date:
+                  type: string
+                  format: date
+                  description: The date the subscription bills on next, in its own time zone. It must be after today and after the last billed cycle, on a day the merchant allows, and within the furthest date the plan allows. Refused with 422 for a subscription that is due today. A date on or before the scheduled one is also refused when today already has a billed order or when the tax is fixed for one billing period.
+            example:
+              next_bill_date: '2026-11-08'
       responses:
         '202':
-          description: The run was queued. process_now.subscription_ids lists every subscription that bills in the order, sorted by id.
+          description: The run was queued. process_now.subscription_ids lists every subscription that bills in the order, sorted by id. process_now.successful_billing_cycles is the subscription's count before this run; the order is placed once the subscription reports a higher one.
           content:
             application/json:
               schema:
@@ -62156,6 +62387,7 @@ paths:
                   subscription_ids:
                     - 184305
                     - 184306
+                  successful_billing_cycles: 3
                 meta:
                   request_id: f24c7a19-6d3e-4b80-8e52-1c9a5d7f3b06
                   timestamp: '2026-11-06T13:38:55Z'
@@ -62178,7 +62410,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/StandardErrorResponse'
         '422':
-          description: The subscription cannot be processed now (not active, past due, disabled, no next bill date, a billing run holds it, a sibling is paused, already billed today, or the billing-cycle limit is reached)
+          description: The subscription cannot be processed now (not active, past due, disabled, no next bill date, a billing run holds it, a sibling is paused, already billed today, the billing-cycle limit is reached, or next_bill_date is not allowed)
           content:
             application/json:
               schema:
@@ -62457,11 +62689,20 @@ paths:
               schema:
                 $ref: '#/components/schemas/StandardUnauthorizedResponse'
         '422':
-          description: The plan does not allow skipping, the maximum number of skips is reached, a pending skip already exists, or the subscription is past due with a failed payment.
+          description: The plan does not allow skipping, the maximum number of skips is reached, a pending skip already exists, or the subscription is past due with a failed payment. A member of an autoship profile (Subscription Pro) is refused with `meta.code` `subscription_in_autoship_profile`; the error names `POST /api/subscriptions/{token}/profile/skip`, which skips every member together. Nothing is validated or written.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/JsonValue'
+              example:
+                error_message: This subscription is part of an autoship profile, so skipping the next order applies to the whole autoship profile. Use POST /api/subscriptions/sb_8f3a2c91d7e4/profile/skip instead.
+                errors:
+                  subscription:
+                    - This subscription is part of an autoship profile, so skipping the next order applies to the whole autoship profile. Use POST /api/subscriptions/sb_8f3a2c91d7e4/profile/skip instead.
+                meta:
+                  request_id: 2e8c5a19-6f3d-4b70-9d41-a7c3e1b5f862
+                  timestamp: '2026-12-04T12:00:00Z'
+                  code: subscription_in_autoship_profile
   /api/subscriptions/{token}/schedule:
     post:
       summary: Schedule next processing
@@ -62772,23 +63013,37 @@ paths:
               schema:
                 $ref: '#/components/schemas/JsonValue'
         '422':
-          description: Invalid schedule, active local billing date, billing currently in progress, a subscription that has completed its plan's maximum billing cycles, a date on a blackout day, or an earlier date from a machine credential (a droplet, partner, company API or client token; rolling out per company) without `confirm_early_order`. A blackout day sets `meta.code` to `next_bill_date_blackout` and adds `meta.blocked_date`, `meta.blocked_day` and `meta.allowed_date`. An unconfirmed earlier date sets `meta.code` to `early_order_confirmation_required` and adds `meta.scheduled_date`, `meta.requested_date` and `meta.last_bill_date`.
+          description: Invalid schedule, active local billing date, billing currently in progress, a subscription that has completed its plan's maximum billing cycles, a date on a blackout day, or an earlier date from a machine credential (a droplet, partner, company API or client token; rolling out per company) without `confirm_early_order`. A blackout day sets `meta.code` to `next_bill_date_blackout` and adds `meta.blocked_date`, `meta.blocked_day` and `meta.allowed_date`. An unconfirmed earlier date sets `meta.code` to `early_order_confirmation_required` and adds `meta.scheduled_date`, `meta.requested_date` and `meta.last_bill_date`. A member of an autoship profile (Subscription Pro) is refused with `meta.code` `subscription_in_autoship_profile`; the error names `POST /api/subscriptions/{token}/profile/reschedule`, which moves every member together. Nothing is validated or written.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/StandardErrorResponse'
-              example:
-                error_message: schedule 2026-11-30 falls on a blackout day. The nearest allowed date is 2026-11-28.
-                errors:
-                  schedule:
-                    - schedule 2026-11-30 falls on a blackout day. The nearest allowed date is 2026-11-28.
-                meta:
-                  request_id: 2e8c5a19-6f3d-4b70-9d41-a7c3e1b5f862
-                  timestamp: '2026-10-28T12:00:00Z'
-                  code: next_bill_date_blackout
-                  blocked_date: '2026-11-30'
-                  blocked_day: 30
-                  allowed_date: '2026-11-28'
+              examples:
+                next_bill_date_blackout:
+                  summary: The date falls on a blackout day
+                  value:
+                    error_message: schedule 2026-11-30 falls on a blackout day. The nearest allowed date is 2026-11-28.
+                    errors:
+                      schedule:
+                        - schedule 2026-11-30 falls on a blackout day. The nearest allowed date is 2026-11-28.
+                    meta:
+                      request_id: 2e8c5a19-6f3d-4b70-9d41-a7c3e1b5f862
+                      timestamp: '2026-10-28T12:00:00Z'
+                      code: next_bill_date_blackout
+                      blocked_date: '2026-11-30'
+                      blocked_day: 30
+                      allowed_date: '2026-11-28'
+                subscription_in_autoship_profile:
+                  summary: The subscription is a member of an autoship profile
+                  value:
+                    error_message: This subscription is part of an autoship profile, so changing the bill date applies to the whole autoship profile. Use POST /api/subscriptions/sb_8f3a2c91d7e4/profile/reschedule instead.
+                    errors:
+                      subscription:
+                        - This subscription is part of an autoship profile, so changing the bill date applies to the whole autoship profile. Use POST /api/subscriptions/sb_8f3a2c91d7e4/profile/reschedule instead.
+                    meta:
+                      request_id: 2e8c5a19-6f3d-4b70-9d41-a7c3e1b5f862
+                      timestamp: '2026-12-04T12:00:00Z'
+                      code: subscription_in_autoship_profile
   /api/subscriptions/{token}/undo_skip:
     post:
       summary: Undo a pending skip
