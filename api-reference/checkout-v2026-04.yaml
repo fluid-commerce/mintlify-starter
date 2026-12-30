@@ -3253,6 +3253,10 @@ components:
           type: string
           format: date-time
           description: ISO 8601 timestamp when the response was built.
+        code:
+          type: string
+          description: The reason for a refusal, as a stable identifier. Sent only by operations that refuse for a reason a client can act on.
+          example: sealed_lane_required
     SubscriptionProfileShippingMethodChangePreviewResponse:
       description: |
         What an autoship profile's next renewal would charge with another
@@ -4277,6 +4281,8 @@ components:
                 - "$ref": "#/components/schemas/SubscriptionProfile"
                 - type: 'null'
               can_add_item:
+                type: boolean
+              can_change_shipping_method:
                 type: boolean
               can_cancel_profile:
                 type: boolean
@@ -6325,6 +6331,23 @@ components:
           type: boolean
           description: Whether a skipped order is still pending, so undo_skip applies.
           example: false
+        shipping_method:
+          description: |
+            The shipping method the subscription renews with, or `null` when none
+            is stored or nothing ships. Sent only by the list, and only for the
+            link of the email that asks for a shipping method, as are the next
+            two fields.
+          anyOf:
+          - "$ref": "#/components/schemas/SubscriptionProfileCurrentShippingMethod"
+          - type: 'null'
+        can_change_shipping_method:
+          description: Whether the link can change the shipping method now, through `change-shipping-method`.
+          type: boolean
+          example: true
+        shipping_method_required:
+          description: Whether the next order waits until a shipping method is chosen, because the new address is not offered the current one.
+          type: boolean
+          example: true
         item:
           type: object
           additionalProperties: false
@@ -6733,6 +6756,12 @@ components:
               anyOf:
               - "$ref": "#/components/schemas/SubscriptionProfile"
               - type: 'null'
+            can_change_shipping_method:
+              description: |
+                Whether to offer the customer another shipping method, through
+                `POST /subscriptions/{token}/change-shipping-method`. False for
+                any caller but the customer. Show-only.
+              type: boolean
             can_add_item:
               description: |
                 Whether the customer may add an item to this subscription on its
@@ -41481,6 +41510,283 @@ paths:
             application/json:
               schema:
                 "$ref": "#/components/schemas/ErrorResponse"
+  "/api/checkout/v2026-04/manage-link/subscriptions/{token}/shipping-methods":
+    post:
+      x-fluid-audience: company
+      summary: List a manage link subscription's shipping methods
+      tags:
+      - subscription-manage-link
+      operationId: checkout_v2026_04_manage_link_list_shipping_methods
+      description: |
+        Lists the shipping methods the subscription can change to, each priced
+        now for its whole renewal order, to its address and in its currency.
+        Nothing is written. A change covers every subscription billing puts on
+        the same renewal order, listed in `subscription_tokens`, so a bundle is
+        never split into two orders with two shipping charges. It does not
+        need the company to offer Subscription Pro autoship profiles.
+
+        `price_basis` says whether the renewal charges the price shown or
+        quotes it again. It is a POST because the quote builds a working cart.
+        Requires the manage link token of the email that asks for a shipping
+        method; any other manage link token gets `403`.
+      security:
+      - bearer_auth: []
+      parameters:
+      - name: token
+        in: path
+        required: true
+        description: Subscription token, one of the manage link's subscriptions.
+        schema:
+          type: string
+      responses:
+        '200':
+          description: The methods the subscription's renewal order can change to.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/SubscriptionShippingMethodsResponse"
+              example:
+                subscription_tokens:
+                - sb_7Qm2VxK9pRtL4wNc8HzJdF
+                - sb_4Mw9Tc2Kd7Rx5Hb8Lq3Pn
+                shipping_methods:
+                - id: '51833'
+                  title: Standard Shipping
+                  price: '7.95'
+                  delivery_time_estimate: 3-5 business days
+                - id: '51834'
+                  title: Express Shipping
+                  price: '14.95'
+                  delivery_time_estimate: 1-2 business days
+                current_shipping_method_id: '51833'
+                currency_code: USD
+                price_basis: estimated
+                free_shipping: false
+                status: 200
+                meta:
+                  request_uuid: 4e8b2c61-9d7a-4f30-b5e1-3a6c8d2f7b19
+                  timestamp: '2026-12-18T14:05:22Z'
+        '401':
+          description: The token is missing, invalid or expired, or the company no longer runs subscriptions.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        '403':
+          description: The token does not allow this action.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        '404':
+          description: The subscription is not one of the token's, or it is disabled.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ApiErrorResponse"
+        '422':
+          description: Invalid parameters, or the request was refused. Nothing was written; the reason is in `error.message` and `error.details`.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ApiErrorResponse"
+  "/api/checkout/v2026-04/manage-link/subscriptions/{token}/change-shipping-method/preview":
+    post:
+      x-fluid-audience: company
+      summary: Preview a manage link shipping method change
+      tags:
+      - subscription-manage-link
+      operationId: checkout_v2026_04_manage_link_preview_shipping_method_change
+      description: |
+        Prices the subscription's next renewal order with another listed
+        shipping method, with tax and shipping, and signs what it showed.
+        Nothing is written. Only a subscription that renews on the sealed
+        renewal lane previews a change; on the legacy lane the change applies
+        without one, and this answers `422`. If an input of the price changes
+        while it is priced, such as the discounts, the shipping methods and
+        their rates, or the country or currency settings, this answers `409`;
+        preview again. The change reads the subscriptions again and compares
+        them with what the preview signed. Send
+        `preview.confirmation` to `change-shipping-method`.
+        Requires the manage link token of the email that asks for a shipping
+        method; any other manage link token gets `403`.
+      security:
+      - bearer_auth: []
+      parameters:
+      - name: token
+        in: path
+        required: true
+        description: Subscription token, one of the manage link's subscriptions.
+        schema:
+          type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            example:
+              shipping_method_id: '51834'
+            schema:
+              type: object
+              required:
+              - shipping_method_id
+              properties:
+                shipping_method_id:
+                  description: The id of a method `shipping-methods` lists.
+                  type: string
+                  maxLength: 255
+                  pattern: "[^\\u0009-\\u000D\\u0020\\u0085\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000]"
+      responses:
+        '200':
+          description: The next renewal's total with the method, and the confirmation.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/SubscriptionShippingMethodChangePreviewResponse"
+              example:
+                subscription_tokens:
+                - sb_7Qm2VxK9pRtL4wNc8HzJdF
+                preview:
+                  shipping_method:
+                    id: '51834'
+                    title: Express Shipping
+                    price: 14.95
+                    delivery_time_estimate: 1-2 business days
+                  estimate:
+                    subtotal: '54.99'
+                    discount_total: '0.0'
+                    shipping_amount: '14.95'
+                    tax_total: '3.3'
+                    tax_inclusive: false
+                    total: '73.24'
+                    currency_code: USD
+                    calculated_at: '2026-12-18T14:05:21Z'
+                  confirmation: eyJfcmFpbHMiOnsiZGF0YSI6eyJzaGlwcGluZ19tZXRob2RfaWQiOiI1MTgzNCJ9fX0=--3c1f
+                status: 200
+                meta:
+                  request_uuid: 4e8b2c61-9d7a-4f30-b5e1-3a6c8d2f7b19
+                  timestamp: '2026-12-18T14:05:22Z'
+        '401':
+          description: The token is missing, invalid or expired, or the company no longer runs subscriptions.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        '403':
+          description: The token does not allow this action.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        '404':
+          description: The subscription is not one of the token's, or it is disabled.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ApiErrorResponse"
+        '409':
+          description: An input of the price changed while the total was priced, such as the discounts, the shipping methods and their rates, or the country or currency settings. Nothing was written; preview again. The change reads the subscriptions again and compares them with what the preview signed, so a change to them after the preview is refused there.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ApiErrorResponse"
+        '422':
+          description: Invalid parameters, or the request was refused. Nothing was written; the reason is in `error.message` and `error.details`.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ApiErrorResponse"
+  "/api/checkout/v2026-04/manage-link/subscriptions/{token}/change-shipping-method":
+    post:
+      x-fluid-audience: company
+      summary: Change a manage link subscription's shipping method
+      tags:
+      - subscription-manage-link
+      operationId: checkout_v2026_04_manage_link_change_shipping_method
+      description: |
+        Ships every subscription on the subscription's renewal order with a
+        listed method from the next renewal. On the legacy renewal lane the
+        stored shipping snapshot changes at once. On the sealed lane the
+        request needs the `confirmation` a preview returned; a missing one is
+        `422`, and one the rows no longer match is `409`.
+        Requires the manage link token of the email that asks for a shipping
+        method; any other manage link token gets `403`.
+      security:
+      - bearer_auth: []
+      parameters:
+      - name: token
+        in: path
+        required: true
+        description: Subscription token, one of the manage link's subscriptions.
+        schema:
+          type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            example:
+              shipping_method_id: '51834'
+              confirmation: eyJfcmFpbHMiOnsiZGF0YSI6eyJzaGlwcGluZ19tZXRob2RfaWQiOiI1MTgzNCJ9fX0=--3c1f
+            schema:
+              type: object
+              required:
+              - shipping_method_id
+              properties:
+                shipping_method_id:
+                  description: The id of a method `shipping-methods` lists.
+                  type: string
+                  maxLength: 255
+                  pattern: "[^\\u0009-\\u000D\\u0020\\u0085\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000]"
+                confirmation:
+                  description: The `preview.confirmation` a preview returned. Required on the sealed renewal lane.
+                  type: string
+      responses:
+        '200':
+          description: The method every subscription on the renewal order now renews with.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/SubscriptionShippingMethodChangeResponse"
+              example:
+                subscription_tokens:
+                - sb_7Qm2VxK9pRtL4wNc8HzJdF
+                - sb_4Mw9Tc2Kd7Rx5Hb8Lq3Pn
+                shipping_method:
+                  id: '51834'
+                  title: Express Shipping
+                status: 200
+                meta:
+                  request_uuid: 4e8b2c61-9d7a-4f30-b5e1-3a6c8d2f7b19
+                  timestamp: '2026-12-18T14:05:22Z'
+        '401':
+          description: The token is missing, invalid or expired, or the company no longer runs subscriptions.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        '403':
+          description: The token does not allow this action.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        '404':
+          description: The subscription is not one of the token's, or it is disabled.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ApiErrorResponse"
+        '409':
+          description: The preview no longer holds, or the confirmation is not valid for this method. Nothing was written; preview again.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ApiErrorResponse"
+        '422':
+          description: Invalid parameters, or the request was refused. Nothing was written; the reason is in `error.message` and `error.details`.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ApiErrorResponse"
   "/api/checkout/v2026-04/manage-link/payment-method-grant/subscriptions/{token}/payment-methods":
     get:
       summary: List a past-due subscription's saved cards, masked
