@@ -449,11 +449,42 @@ components:
         `scheduled_date`, `requested_date` and, when the subscription has
         billed before, `last_bill_date` as ISO 8601 dates; `last_bill_date`
         is null for a subscription that has never billed. Nothing is written.
+
+        `meta.code` is `subscription_in_autoship_profile` when the subscription
+        is a member of an autoship profile (Subscription Pro) and the request
+        changes a term the profile shares. A write that repeats the
+        subscription's current value changes nothing and passes, so a client
+        may send a whole form. These keys are refused: `next_bill_date` that is
+        blank, not a date, or not the current one (`.../reschedule`);
+        `address_id`, `payment_method_id` or `subscription_plan_id` that is not
+        the current id (`.../change-address`, `.../change-payment-method`,
+        `.../change-frequency`); `status` `paused` on a subscription that is not
+        paused, or any status other than `paused` and `cancelled` on a paused
+        one, and `disabled` `true` on a subscription that is not disabled
+        (`.../pause`, `.../resume`). The error names the `POST
+        /api/checkout/v2026-04/subscription-profiles/...` endpoint that changes
+        every member together. A company admin is sent to `POST
+        /api/subscriptions/{token}/profile/...` instead, because the checkout
+        profile endpoints serve only the customer who owns the profile. A rep
+        acting on another customer's subscription is told to ask a company
+        admin, because neither set of endpoints serves that rep. Every
+        other key passes. Nothing is validated or written.
       content:
         application/json:
           schema:
             "$ref": "#/components/schemas/ErrorResponse"
           examples:
+            subscription_in_autoship_profile:
+              summary: The subscription is a member of an autoship profile
+              value:
+                error_message: This subscription is part of an autoship profile, so changing the bill date applies to the whole autoship profile. Use POST /api/checkout/v2026-04/subscription-profiles/reschedule instead.
+                errors:
+                  subscription:
+                  - This subscription is part of an autoship profile, so changing the bill date applies to the whole autoship profile. Use POST /api/checkout/v2026-04/subscription-profiles/reschedule instead.
+                meta:
+                  request_id: 2e8c5a19-6f3d-4b70-9d41-a7c3e1b5f862
+                  timestamp: '2026-12-29T12:00:00Z'
+                  code: subscription_in_autoship_profile
             tax_quote_unavailable:
               summary: Tax cannot be calculated at renewal
               value:
@@ -2888,6 +2919,7 @@ components:
       - payment_method
       - item
       - confirmation
+      - agreements
       properties:
         outcome:
           description: |
@@ -2981,6 +3013,57 @@ components:
           description: A signed token that binds every term above. It is valid for
             one hour, and only the add for the same customer accepts it.
           type: string
+        agreements:
+          description: |
+            The agreements checkout would show for this item, with the text to
+            show the customer. Send the ones the customer accepts as
+            `accepted_agreement_versions` on the add. Empty when the item owes
+            none.
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            required:
+            - id
+            - title
+            - kind
+            - required
+            - description
+            - content_digest
+            - attachments
+            properties:
+              id:
+                type: integer
+              title:
+                type: string
+              kind:
+                description: What the agreement covers, such as `subscription_terms`. Null when the company set none.
+                type:
+                - string
+                - 'null'
+              required:
+                description: Whether the customer must accept it to add the item.
+                type: boolean
+              description:
+                description: The agreement's text as HTML. Empty string when it has none.
+                type: string
+              content_digest:
+                description: Names this version of the text.
+                type: string
+                pattern: '^[0-9a-f]{64}$'
+              attachments:
+                type: array
+                items:
+                  type: object
+                  additionalProperties: false
+                  required:
+                  - name
+                  - url
+                  properties:
+                    name:
+                      type: string
+                    url:
+                      type: string
     SubscriptionShippingMethodsResponse:
       description: The shipping methods a subscription can change to, for every subscription on its renewal order.
       type: object
@@ -15690,6 +15773,9 @@ components:
           type: boolean
           deprecated: true
           description: Deprecated, always true. Every company's shoppers get the reskinned account pages (/manage); kept for clients that still read it, and removed once none do. Sent only by the store config.
+        account_spaces_enabled:
+          type: boolean
+          description: Whether the account pages (/manage) show the Spaces page and its menu item. True when member sites and the page's release flag are both on for the company. It decides only what the account pages draw, never which sites a shopper may list or open. Sent only by the store config.
       required:
       - bundle_subscriptions
       - checkout_primary_button_color
@@ -31141,6 +31227,7 @@ paths:
                 kount_client_id: null
                 logo_url: https://cdn.fluid.app/companies/1405/logo.png
                 manage_account_reskin_enabled: true
+                account_spaces_enabled: false
                 name: Dunder Mifflin Paper Company
                 order_on_behalf: true
                 primary_domain_hostname: shop.dundermifflin.com
@@ -31761,7 +31848,7 @@ paths:
               schema:
                 "$ref": "#/components/schemas/ErrorResponse"
         '404':
-          description: The company, one or more subscriptions, the address, or the volume rep could not be found.
+          description: The company, one or more subscriptions, the address, the volume rep, or the payment method could not be found.
           content:
             application/json:
               schema:
@@ -31929,6 +32016,9 @@ paths:
                     address_id:
                       type: [integer, string, 'null']
                       description: Integer Address ID, or the address UUID from members/me/addresses while CHECKOUT_MEMBER_SELF_ROUTES is on.
+                    payment_method_id:
+                      type: integer
+                      description: The saved payment method every subscription in the bundle bills from its next renewal. It must be one the caller may use for this customer. The date, address, rep and payment method save together, or none of them does. When omitted, each subscription keeps the payment method it has. A company, partner or droplet token may not set it and gets a 403.
                     next_bill_date:
                       description: ISO 8601 date-time accepted by BundleAction. Subscription bundle responses serialize the resulting grouped local bill date as a date.
                       type: string
@@ -34276,6 +34366,14 @@ paths:
                     total: '180.0'
                     currency_code: USD
                   confirmation: eyJfcmFpbHMiOnsibWVzc2FnZSI6IkJBaDdDVG9KYzNWaWFtVmpkQ0lMY0hKbGRtbGxkdz09In19
+                  agreements:
+                  - id: 912
+                    title: Autoship Terms
+                    kind: subscription_terms
+                    required: true
+                    description: "<p>Your autoship renews every month until you cancel.</p>"
+                    content_digest: 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08
+                    attachments: []
                 meta:
                   request_id: 0d6c3f92-8b1e-4a75-9d2c-4f7e1a5b8c30
                   timestamp: '2026-09-30T14:05:22Z'
@@ -34403,6 +34501,29 @@ paths:
                       product_bundle_group_id:
                         description: The bundle group the pick belongs to.
                         type: integer
+                accepted_agreement_versions:
+                  description: |
+                    The agreements the customer accepted, each as its `id` with
+                    the `content_digest` the preview returned beside the text.
+                    That text is recorded against the new subscription. The add
+                    refuses with `quote_changed` when a required agreement is
+                    missing or a digest no longer names the live text; preview
+                    again and show the new text. Ids that do not apply to the
+                    item are ignored. Always send it, empty when the customer
+                    accepted none: an add without it accepts none.
+                  type: array
+                  items:
+                    type: object
+                    additionalProperties: false
+                    required:
+                    - id
+                    - content_digest
+                    properties:
+                      id:
+                        type: integer
+                      content_digest:
+                        type: string
+                        pattern: '^[0-9a-fA-F]{64}$'
                 request_key:
                   description: Identifies this add. The client generates one per add
                     and sends it again on a retry.
@@ -37861,7 +37982,15 @@ paths:
                   request_id: 9e5b1d7f-4a2c-4e83-b6f1-2d8c4a9e3b57
                   timestamp: '2026-09-30T15:42:10Z'
         '422':
-          description: Unprocessable Entity
+          description: >-
+            The subscription cannot be paused in its current state.
+            A member of an autoship profile (Subscription Pro) is refused with
+            `meta.code` `subscription_in_autoship_profile`; the error names
+            `POST /api/checkout/v2026-04/subscription-profiles/pause`, which
+            pauses every member together (for a company admin, `POST
+            /api/subscriptions/{token}/profile/pause`; a rep acting on another
+            customer's subscription is told to ask a company admin). Nothing is
+            validated or written.
           content:
             application/json:
               schema:
@@ -38614,7 +38743,16 @@ paths:
                   request_id: 7a3f9c5e-1d4b-4a82-8f6c-4e2b9d1a5c76
                   timestamp: '2026-09-30T15:47:05Z'
         '422':
-          description: Subscription cannot be resumed, including when its maximum successful billing-cycle limit has been reached
+          description: >-
+            The subscription cannot be resumed, including when its maximum
+            successful billing-cycle limit has been reached.
+            A member of an autoship profile (Subscription Pro) is refused with
+            `meta.code` `subscription_in_autoship_profile`; the error names
+            `POST /api/checkout/v2026-04/subscription-profiles/resume`, which
+            resumes every member together (for a company admin, `POST
+            /api/subscriptions/{token}/profile/resume`; a rep acting on another
+            customer's subscription is told to ask a company admin). Nothing is
+            validated or written.
           content:
             application/json:
               schema:
@@ -39760,7 +39898,15 @@ paths:
                   request_id: 8b2e6d4a-9f1c-4a73-b5e8-3d9a1f6c2b47
                   timestamp: '2026-09-30T15:55:09Z'
         '422':
-          description: Unprocessable Entity
+          description: >-
+            The next cycle cannot be skipped.
+            A member of an autoship profile (Subscription Pro) is refused with
+            `meta.code` `subscription_in_autoship_profile`; the error names
+            `POST /api/checkout/v2026-04/subscription-profiles/skip`, which
+            skips every member together (for a company admin, `POST
+            /api/subscriptions/{token}/profile/skip`; a rep acting on another
+            customer's subscription is told to ask a company admin). Nothing is
+            validated or written.
           content:
             application/json:
               schema:
@@ -40101,7 +40247,17 @@ paths:
                   request_id: 4c1a7f3e-6d2b-4b95-8a4c-7e3f1b5d9a26
                   timestamp: '2026-09-30T15:58:26Z'
         '422':
-          description: Unprocessable Entity
+          description: >-
+            There is no skip to undo, or the skip cannot be undone now.
+            While every member of an autoship profile (Subscription Pro) can
+            undo the skip together, a member is refused with `meta.code`
+            `subscription_in_autoship_profile`; the error names `POST
+            /api/checkout/v2026-04/subscription-profiles/undo-skip`, which puts
+            every member back together (for a company admin, `POST
+            /api/subscriptions/{token}/profile/undo-skip`; a rep acting on
+            another customer's subscription is told to ask a company admin). A
+            skip that one member holds alone is undone here. Nothing is
+            validated or written.
           content:
             application/json:
               schema:

@@ -2175,6 +2175,9 @@ components:
                           - integer
                           - 'null'
                         description: ID of the charge this refund was paid from.
+            order_edit_settlement_id:
+              type: integer
+              description: ID of the order edit settlement that sent the refund. Absent otherwise.
             paid_outside_fluid:
               type: boolean
               description: True when staff recorded the refund as paid outside Fluid. Absent otherwise.
@@ -8513,7 +8516,7 @@ components:
           type:
             - array
             - 'null'
-          description: Only included if video_shopping_enabled is true and display_comments is true. A comment's contact carries its contact details only for its owner (one who owns it through their member must still be an active rep of its company) or a caller signed in as an admin of the contact's company with the `contacts.view` permission there (an admin, a company or partner token whose role grants it, or a droplet whose scopes reach contacts), as the contacts endpoints require; any other caller gets only who the contact is.
+          description: Only included if video_shopping_enabled is true and display_comments is true. A comment's contact carries its contact details only for its owner (one who owns it through their member must still be an active rep of its company) or a caller signed in as an admin of the contact's company with the `contacts.view` permission there (an admin, a company or partner token whose role grants it, or a droplet whose scopes reach contacts), as the contacts endpoints require; any other caller gets only who the contact is. A comment's author carries `email` only for that author, an admin of the comment's company, or a server credential of that company (a company, partner or droplet token, or a client application with a secret); for any other caller the key is left out.
           items:
             anyOf:
               - type: object
@@ -10929,6 +10932,12 @@ components:
               type:
                 - string
                 - 'null'
+              description: The card's network, for example `visa`. Without it, or `bin`, a card check that needs the network authorizes a small amount and voids it.
+            bin:
+              type:
+                - string
+                - 'null'
+              description: The first 6 to 8 digits of the card number. The network is read from them when `card_network` is absent.
             exp_month:
               type:
                 - integer
@@ -17470,7 +17479,8 @@ components:
             - enrollment
             - login
             - subscription_creation
-          description: Where the agreement was accepted. `subscription_creation` means an admin confirmed it while creating a subscription for the customer.
+            - subscription_item
+          description: Where the agreement was accepted. `subscription_creation` means an admin confirmed it while creating a subscription for the customer. `subscription_item` means the customer accepted it while adding an item to their autoship profile.
         acceptance_method:
           type: string
           enum:
@@ -20294,6 +20304,10 @@ components:
             - object
             - 'null'
           properties:
+            name:
+              type: string
+              minLength: 1
+              description: New name for the role; its slug follows. A built-in role such as Admin keeps its name, and no other role can take one (422).
             permission_keys:
               type: array
               items:
@@ -23933,7 +23947,7 @@ components:
           description: Whether the calling user liked the comment.
         user:
           type: object
-          description: Author user summary (`id`, `first_name`, `last_name`, `full_name`, `active`, `email`, `avatar`, `bio`, `time_zone`, `country`), or an empty object for a contact comment.
+          description: Author user summary (`id`, `first_name`, `last_name`, `full_name`, `active`, `email`, `avatar`, `bio`, `time_zone`, `country`), or an empty object for a contact comment. `email` is present only for the comment's author, an admin of the comment's company, or a server credential of that company (a company, partner or droplet token, or a client application with a secret); for any other caller the key is left out. `bio` is left out where the company's member messaging settings hide it from other members.
         contact:
           type:
             - object
@@ -24975,6 +24989,7 @@ components:
         - payment_method
         - item
         - confirmation
+        - agreements
       properties:
         outcome:
           description: |
@@ -25064,6 +25079,57 @@ components:
         confirmation:
           description: A signed token that binds every term above. It is valid for one hour, and only the add for the same customer accepts it.
           type: string
+        agreements:
+          description: |
+            The agreements checkout would show for this item, with the text to
+            show the customer. Send the ones the customer accepts as
+            `accepted_agreement_versions` on the add. Empty when the item owes
+            none.
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            required:
+              - id
+              - title
+              - kind
+              - required
+              - description
+              - content_digest
+              - attachments
+            properties:
+              id:
+                type: integer
+              title:
+                type: string
+              kind:
+                description: What the agreement covers, such as `subscription_terms`. Null when the company set none.
+                type:
+                  - string
+                  - 'null'
+              required:
+                description: Whether the customer must accept it to add the item.
+                type: boolean
+              description:
+                description: The agreement's text as HTML. Empty string when it has none.
+                type: string
+              content_digest:
+                description: Names this version of the text.
+                type: string
+                pattern: ^[0-9a-f]{64}$
+              attachments:
+                type: array
+                items:
+                  type: object
+                  additionalProperties: false
+                  required:
+                    - name
+                    - url
+                  properties:
+                    name:
+                      type: string
+                    url:
+                      type: string
     SubscriptionShippingMethodsResponse:
       description: The shipping methods a subscription can change to, for every subscription on its renewal order.
       type: object
@@ -40928,7 +40994,7 @@ paths:
       operationId: company_v0_get_api_company_roles_by_id
     put:
       summary: Updates a role
-      description: 'Replaces the permission keys a role grants. Send the complete `permission_keys` list: it overwrites the role''s current keys, and omitting it leaves them unchanged. The role''s name cannot be changed here. Requires a company admin Bearer token with the `roles.update` permission. You can add only permissions you hold yourself; keys already on the role and removals always pass, except that only a platform operator can remove permissions from a full-access system role. Otherwise it returns 403. Returns 404 when the role does not belong to your company and 422 when a permission key is not recognised.'
+      description: 'Replaces the permission keys a role grants. Send the complete `permission_keys` list: it overwrites the role''s current keys, and omitting it leaves them unchanged. Send `name` to rename the role; omitting it leaves the name unchanged. A built-in role such as Admin cannot be renamed (422), and a droplet token cannot rename any role (403). Requires a company admin Bearer token with the `roles.update` permission. You can add only permissions you hold yourself; keys already on the role and removals always pass, except that only a platform operator can remove permissions from a full-access system role. Otherwise it returns 403. Returns 404 when the role does not belong to your company and 422 when a permission key is not recognised.'
       tags:
         - roles
       security:
@@ -40976,6 +41042,12 @@ paths:
                 $ref: '#/components/schemas/UnauthorizedResponse'
         '403':
           description: The caller is not a company admin, lacks the roles.update permission, adds a permission it does not hold, or removes a permission from a full-access system role. When the grant limit refuses the change, `errors.reason` names why and `errors.ungranted_permissions` lists the permission keys the caller does not hold.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StandardErrorResponse'
+        '422':
+          description: The name is blank, belongs to a built-in role, or is already taken by another role.
           content:
             application/json:
               schema:
@@ -44331,6 +44403,8 @@ paths:
                 token_provider: vgs
                 exp_month: 11
                 exp_year: 2029
+                card_network: visa
+                bin: '424242'
               default_payment_method: true
   /api/customers/{customer_id}/payment_methods/vault:
     get:
@@ -49989,6 +50063,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/UnauthorizedResponse'
+        '422':
+          description: The username or theme was refused, and nothing changed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StandardErrorResponse'
       security:
         - bearer_auth: []
   /api/mysite/views:
@@ -54399,6 +54479,9 @@ paths:
                         - integer
                         - 'null'
                       description: Shipping address for the bundle, from the customer's addresses. Required for physical subscriptions.
+                    payment_method_id:
+                      type: integer
+                      description: The saved payment method every subscription in the bundle bills from its next renewal. It must be one the caller may use for this customer. The date, address, rep and payment method save together, or none of them does. When omitted, each subscription keeps the payment method it has.
                     next_bill_date:
                       type: string
                       format: date-time
@@ -54506,6 +54589,12 @@ paths:
                 $ref: '#/components/schemas/StandardForbiddenResponse'
               example:
                 error_message: Not authorized
+        '404':
+          description: A subscription, the address, the volume rep or the payment method could not be found.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StandardErrorResponse'
         '422':
           description: 'The bundle was refused, for example because bundling is not enabled, a subscription cannot be bundled, or `next_bill_date` is in the past, beyond a member plan''s bill-date limit or on a blackout day. A blackout day sets `meta.code` to `next_bill_date_blackout` and adds `meta.blocked_date`, `meta.blocked_day` and `meta.allowed_date`. A customer JWT is never refused for a blackout day: the bundle is saved on the next open day.'
           content:
@@ -55887,7 +55976,7 @@ paths:
                 quantity: 1
                 timezone: America/New_York
                 next_bill_date: '2026-10-02'
-        description: Subscription params. next_bill_date is required and must be a date string in YYYY-MM-DD format.
+        description: Subscription params. next_bill_date is required and must be a date string in YYYY-MM-DD format. When an admin creates the subscription, including with an admin's API token, the customer's existing renewal timezone (see GET /api/subscriptions/renewal-timezone) replaces the timezone sent, so that their subscriptions renew on one order. A customer with no live subscription, and a droplet, partner or company token, keep the timezone sent.
   /api/subscriptions/bulk_cancel:
     post:
       summary: Bulk cancel subscriptions
@@ -56349,6 +56438,7 @@ paths:
           description: |-
             Success. For a caller that is not the customer (an admin, a droplet or another server token), `subscription.subscription_terms_acceptance_id` is the `id` of the subscription-terms acceptance the subscription was created with, or null.
             For a signed-in admin (not a rep, a shopper, a droplet or another server token), `subscription.renewal_bundle` lists every subscription that renews together with this one, because the points are spent against one renewal order; a subscription that renews alone reports itself as the single member. The key is optional and left out for any other caller. `renewal_bundle.auto_apply_points_state` is `all`, `none` or `mixed` across the members, and a `bundle`-scoped `auto_apply_points` write resolves `mixed`. Each member's `auto_apply_points_available` is sent only to a caller that may read the product's settings (admin tier with products.view), as on the subscription itself.
+            `subscription.process_now_next_bill_date` is the next bill date to suggest for a "Process now" order placed today: the scheduled date when it is half a billing cycle away or further, else the date one cycle after it. Null when no date can be chosen.
           content:
             application/json:
               schema:
@@ -56529,6 +56619,7 @@ paths:
                   quantity: 1
                   qv: '40.0'
                   qv_total: '40.0'
+                  process_now_next_bill_date: '2026-11-02'
                   renewal_bundle:
                     auto_apply_points_state: none
                     members:
@@ -57249,6 +57340,66 @@ paths:
                 $ref: '#/components/schemas/StandardErrorResponse'
         '404':
           description: The acceptance is unknown, malformed, or belongs to another company.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StandardErrorResponse'
+  /api/subscriptions/renewal-timezone:
+    get:
+      x-fluid-audience: company
+      x-fluid-lint-exempt: Nested under the existing unversioned /api/subscriptions routes beside /profiles and /sms_consent, which the fluid-admin subscription pages call; a dated path would need a dated subscriptions controller, a separate change.
+      summary: Show the timezone a member's subscriptions renew in
+      description: The timezone of the member's oldest subscription that is set to renew (active, or paused with a resume date). With none, that of their oldest other live one (past due, or paused with no resume date). Disabled subscriptions are ignored. Create a new subscription in it, so that subscriptions due the same day renew on one order. Requires the `subscriptions` view permission; a shopper or a rep is refused.
+      tags:
+        - subscriptions
+      operationId: commerce_v0_show_subscription_renewal_timezone
+      security:
+        - bearer_auth: []
+      parameters:
+        - name: member_id
+          in: query
+          required: true
+          description: The member's UUID.
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - timezone
+                  - meta
+                properties:
+                  timezone:
+                    type:
+                      - string
+                      - 'null'
+                    description: An IANA timezone, or null when the member has no live subscription in the company.
+                  meta:
+                    $ref: '#/components/schemas/Meta'
+              example:
+                timezone: America/Denver
+                meta:
+                  request_id: 3e8b1f2a-6c4d-4a7e-9b10-2d5f8c3a1e67
+                  timestamp: '2026-12-29T19:13:02Z'
+        '401':
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StandardUnauthorizedResponse'
+        '403':
+          description: Missing the subscriptions view permission, or a shopper or a rep.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StandardErrorResponse'
+        '422':
+          description: member_id is missing or is not a UUID
           content:
             application/json:
               schema:
@@ -59568,6 +59719,14 @@ paths:
                     total: '180.0'
                     currency_code: USD
                   confirmation: eyJfcmFpbHMiOnsibWVzc2FnZSI6IkJBaDdDVG9KYzNWaWFtVmpkQ0lMY0hKbGRtbGxkdz09In19
+                  agreements:
+                    - id: 912
+                      title: Autoship Terms
+                      kind: subscription_terms
+                      required: true
+                      description: <p>Your autoship renews every month until you cancel.</p>
+                      content_digest: 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08
+                      attachments: []
                 meta:
                   request_id: 0d6c3f92-8b1e-4a75-9d2c-4f7e1a5b8c30
                   timestamp: '2026-09-30T14:05:22Z'
@@ -60632,7 +60791,7 @@ paths:
   /api/subscriptions/{token}/reactivate:
     post:
       summary: Reactivate a cancelled subscription
-      description: Reactivate a previously cancelled subscription. Without next_bill_date or process_immediately, billing resumes on the plan's next date from today, but never before the end of a cycle the subscription already paid for. Returns 422 when the subscription cannot be reactivated, including when its maximum successful billing-cycle limit is reached, its product variant is no longer available, or the requested date's local day already has billing activity, or a customer's or a machine credential (a droplet, partner, company API or client token; rolling out per company)'s date is earlier than the scheduled one without confirm_early_order (meta.code early_order_confirmation_required).
+      description: Reactivate a previously cancelled subscription. Without next_bill_date or process_immediately, billing resumes on the plan's next date from today, but never before the end of a cycle the subscription already paid for. Returns 422 when the subscription cannot be reactivated, including when its maximum successful billing-cycle limit is reached, its product variant is no longer available, or the requested date's local day already has billing activity or is before the last billed cycle, or a customer's or a machine credential (a droplet, partner, company API or client token; rolling out per company)'s date is earlier than the scheduled one without confirm_early_order (meta.code early_order_confirmation_required).
       tags:
         - subscriptions
       operationId: commerce_v0_reactivate_subscription
@@ -61881,7 +62040,7 @@ paths:
   /api/subscriptions/{token}/reprocess:
     post:
       summary: Reprocess a past-due subscription
-      description: 'Queues an immediate billing retry against the subscription''s current payment method and records the authenticated member in the customer audit trail. The subscription must be past due, its billing date must have arrived in its local timezone. Stopped credentials may be queued. Free or fully points-funded renewals can settle, while any remaining cash charge is refused during billing. A reprocess is refused when it can only repeat the last failure: billing already refused a cash charge because NMI stopped recurring charges on the current payment method, or the last charge was a hard decline (invalid card data, or a closed, expired or lost card) on the same card and neither the payment method nor the card changed since.'
+      description: 'Queues an immediate billing retry against the subscription''s current payment method and records the authenticated member in the customer audit trail. The subscription must be past due, its billing date must have arrived in its local timezone. Stopped credentials may be queued. Free or fully points-funded renewals can settle, while any remaining cash charge is refused during billing. A reprocess is refused when it can only repeat the last failure: billing already refused a cash charge because the cardholder stopped recurring charges on the current payment method, or the last charge was a hard decline (invalid card data, or a closed, expired or lost card) on the same card and neither the payment method nor the card changed since.'
       tags:
         - subscriptions
       operationId: commerce_v0_reprocess_subscription
@@ -62168,7 +62327,7 @@ paths:
       x-fluid-audience: company
       x-fluid-lint-exempt: Nested under the existing unversioned /api/subscriptions routes beside /retry and /reprocess, which the fluid-admin subscription page calls; a dated path would need a dated subscriptions controller, a separate change, and the legacy company v0 spec has no top-level tags.
       summary: Process a subscription now
-      description: 'Queues a bill of the subscription''s current cycle now, ahead of its next bill date, and records who asked in the customer audit trail. The early run replaces the current cycle: with a next bill date of 11/8, processing on 11/6 places the order now, the 11/8 run does not happen, and the next bill date becomes 12/8. The billing anchor does not move. A subscription that bills together with siblings (a bundle or autoship profile) bills the whole unit in one order; the response lists every subscription in it. The request is queued, so the order, the new next bill date and the outcome note follow in the background. If the charge declines, or the renewal cannot be priced or created, nothing changes on the subscription: it stays active on its original bill date with no past-due state or dunning, a customer note records why, and the regular run on that date bills it. Refused with 422 when the subscription is not active (a past-due subscription needs reprocess), is disabled or has no next bill date, a billing run already holds it, a subscription that bills with it is paused (resume it first or wait for the bill date), the unit already billed today, or the plan''s billing-cycle limit is reached. Requires a Bearer token with the `subscriptions` retry permission; a customer or rep token is refused.'
+      description: 'Queues a bill of the subscription''s current cycle now, ahead of its next bill date, and records who asked in the customer audit trail. The early run replaces the current cycle: with a next bill date of 11/8, processing on 11/6 places the order now, the 11/8 run does not happen, and the next bill date becomes 12/8. The billing anchor does not move. A subscription that bills together with siblings (a bundle or autoship profile) bills the whole unit in one order; the response lists every subscription in it. The request is queued, so the order, the new next bill date and the outcome note follow in the background. If the charge declines, or the renewal cannot be priced or created, nothing changes on the subscription: it stays active on its original bill date with no past-due state or dunning, a customer note records why, and the regular run on that date bills it. Refused with 422 when the subscription is not active (a past-due subscription needs reprocess), is disabled or has no next bill date, a billing run already holds it, a subscription that bills with it is paused (resume it first or wait for the bill date), the unit already billed today, or the plan''s billing-cycle limit is reached. Send next_bill_date to choose when the subscription bills next. On or before the scheduled date, the order is an extra one and the subscription still bills on the chosen date; after it, the scheduled bill is replaced and the chosen date follows. Without it, the next bill date moves one cycle. Requires a Bearer token with the `subscriptions` retry permission, and also the `subscriptions` update permission when next_bill_date is sent; a customer or rep token is refused.'
       tags:
         - subscriptions
       operationId: commerce_v0_process_subscription_now
@@ -62181,9 +62340,22 @@ paths:
           description: The subscription token.
           schema:
             type: string
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                next_bill_date:
+                  type: string
+                  format: date
+                  description: The date the subscription bills on next, in its own time zone. It must be after today and after the last billed cycle, on a day the merchant allows, and within the furthest date the plan allows. Refused with 422 for a subscription that is due today. A date on or before the scheduled one is also refused when today already has a billed order or when the tax is fixed for one billing period.
+            example:
+              next_bill_date: '2026-11-08'
       responses:
         '202':
-          description: The run was queued. process_now.subscription_ids lists every subscription that bills in the order, sorted by id.
+          description: The run was queued. process_now.subscription_ids lists every subscription that bills in the order, sorted by id. process_now.successful_billing_cycles is the subscription's count before this run; the order is placed once the subscription reports a higher one.
           content:
             application/json:
               schema:
@@ -62199,6 +62371,7 @@ paths:
                   subscription_ids:
                     - 184305
                     - 184306
+                  successful_billing_cycles: 3
                 meta:
                   request_id: f24c7a19-6d3e-4b80-8e52-1c9a5d7f3b06
                   timestamp: '2026-11-06T13:38:55Z'
@@ -62221,7 +62394,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/StandardErrorResponse'
         '422':
-          description: The subscription cannot be processed now (not active, past due, disabled, no next bill date, a billing run holds it, a sibling is paused, already billed today, or the billing-cycle limit is reached)
+          description: The subscription cannot be processed now (not active, past due, disabled, no next bill date, a billing run holds it, a sibling is paused, already billed today, the billing-cycle limit is reached, or next_bill_date is not allowed)
           content:
             application/json:
               schema:
