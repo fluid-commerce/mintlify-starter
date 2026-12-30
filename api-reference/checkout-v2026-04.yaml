@@ -449,11 +449,42 @@ components:
         `scheduled_date`, `requested_date` and, when the subscription has
         billed before, `last_bill_date` as ISO 8601 dates; `last_bill_date`
         is null for a subscription that has never billed. Nothing is written.
+
+        `meta.code` is `subscription_in_autoship_profile` when the subscription
+        is a member of an autoship profile (Subscription Pro) and the request
+        changes a term the profile shares. A write that repeats the
+        subscription's current value changes nothing and passes, so a client
+        may send a whole form. These keys are refused: `next_bill_date` that is
+        blank, not a date, or not the current one (`.../reschedule`);
+        `address_id`, `payment_method_id` or `subscription_plan_id` that is not
+        the current id (`.../change-address`, `.../change-payment-method`,
+        `.../change-frequency`); `status` `paused` on a subscription that is not
+        paused, or any status other than `paused` and `cancelled` on a paused
+        one, and `disabled` `true` on a subscription that is not disabled
+        (`.../pause`, `.../resume`). The error names the `POST
+        /api/checkout/v2026-04/subscription-profiles/...` endpoint that changes
+        every member together. A company admin is sent to `POST
+        /api/subscriptions/{token}/profile/...` instead, because the checkout
+        profile endpoints serve only the customer who owns the profile. A rep
+        acting on another customer's subscription is told to ask a company
+        admin, because neither set of endpoints serves that rep. Every
+        other key passes. Nothing is validated or written.
       content:
         application/json:
           schema:
             "$ref": "#/components/schemas/ErrorResponse"
           examples:
+            subscription_in_autoship_profile:
+              summary: The subscription is a member of an autoship profile
+              value:
+                error_message: This subscription is part of an autoship profile, so changing the bill date applies to the whole autoship profile. Use POST /api/checkout/v2026-04/subscription-profiles/reschedule instead.
+                errors:
+                  subscription:
+                  - This subscription is part of an autoship profile, so changing the bill date applies to the whole autoship profile. Use POST /api/checkout/v2026-04/subscription-profiles/reschedule instead.
+                meta:
+                  request_id: 2e8c5a19-6f3d-4b70-9d41-a7c3e1b5f862
+                  timestamp: '2026-12-29T12:00:00Z'
+                  code: subscription_in_autoship_profile
             tax_quote_unavailable:
               summary: Tax cannot be calculated at renewal
               value:
@@ -1747,6 +1778,10 @@ components:
                     type: string
                     format: date
                     description: The scheduled date the caller's confirmation showed, sent with confirm_early_order. When the subscription is now scheduled for another day and the requested date is still earlier than that day, the write is refused with 422 and meta.code early_order_confirmation_required, and meta.scheduled_date carries the current one, so the client can ask again. Without it, confirm_early_order confirms an order earlier than whatever date is scheduled now.
+                  expected_next_bill_date:
+                    type: string
+                    format: date-time
+                    description: The next_bill_date the shopper was shown, sent back as it was given. When the subscription is now scheduled for another day in its own timezone, a request that changes next_bill_date is refused with 422 and meta.code next_bill_date_changed, nothing is saved, and meta.current_next_bill_date carries the current schedule. A next_bill_date the subscription already has is never refused, so a retry is safe. Not read without next_bill_date.
                   volume_rep_id:
                     type: [integer, 'null']
                   metadata:
@@ -2241,7 +2276,7 @@ components:
           format: date-time
         code:
           type: string
-          description: Machine code for the refusal, for example `payment_unconfirmed`, `subscription_plan_inactive` (a subscribed line or requested plan is no longer active), `next_bill_date_blackout` when a merchant caller (an admin credential) picks a bill date on a blackout day, `early_order_confirmation_required` when a shopper's earlier date is not confirmed, `late_order_confirmation_required` when an undone skip's billing time has passed and the request did not send `confirm_late_order` set to true, or `resume_date_changed` when a resume with no date picked would bill on another day than `expected_next_bill_date`. A shopper is never refused for a blackout day. Their date is saved on the next open day and the success response carries the saved date.
+          description: Machine code for the refusal, for example `payment_unconfirmed`, `subscription_plan_inactive` (a subscribed line or requested plan is no longer active), `next_bill_date_blackout` when a merchant caller (an admin credential) picks a bill date on a blackout day, `early_order_confirmation_required` when a shopper's earlier date is not confirmed, `late_order_confirmation_required` when an undone skip's billing time has passed and the request did not send `confirm_late_order` set to true, `resume_date_changed` when a resume with no date picked would bill on another day than `expected_next_bill_date`, or `next_bill_date_changed` when an update picks a date but the subscription is no longer scheduled for the day `expected_next_bill_date` names. A shopper is never refused for a blackout day. Their date is saved on the next open day and the success response carries the saved date.
         blocked_date:
           type: string
           format: date
@@ -2285,6 +2320,13 @@ components:
           format: date-time
           description: Present with `resume_date_changed`. The next bill time the resume would set now, the one to show before the shopper confirms again.
           example: '2026-11-14T09:27:31-05:00'
+        current_next_bill_date:
+          type:
+          - string
+          - 'null'
+          format: date-time
+          description: Present with `next_bill_date_changed`. The next bill time the subscription has now, in its own timezone, or null when none is scheduled. Show it before the shopper chooses again.
+          example: '2027-02-14T12:00:00-07:00'
         payment_uuid:
           type: string
           description: Present with `payment_unconfirmed`. The payment to look up before charging again.
@@ -2638,9 +2680,10 @@ components:
         can_change_shipping_method:
           description: |
             Whether the profile's shipping method can change through
-            `change-shipping-method`. False when the profile renews on the
-            sealed renewal lane, ships nothing, or has no address. A client
-            that reads no value shows the action.
+            `change-shipping-method`. False when the profile ships nothing or has
+            no address. A profile that renews on the sealed renewal lane also
+            needs the `confirmation` that `change-shipping-method/preview`
+            returns. A client that reads no value shows the action.
           type: boolean
     SubscriptionProfileWriteResponse:
       description: |
@@ -2876,6 +2919,7 @@ components:
       - payment_method
       - item
       - confirmation
+      - agreements
       properties:
         outcome:
           description: |
@@ -2969,6 +3013,57 @@ components:
           description: A signed token that binds every term above. It is valid for
             one hour, and only the add for the same customer accepts it.
           type: string
+        agreements:
+          description: |
+            The agreements checkout would show for this item, with the text to
+            show the customer. Send the ones the customer accepts as
+            `accepted_agreement_versions` on the add. Empty when the item owes
+            none.
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            required:
+            - id
+            - title
+            - kind
+            - required
+            - description
+            - content_digest
+            - attachments
+            properties:
+              id:
+                type: integer
+              title:
+                type: string
+              kind:
+                description: What the agreement covers, such as `subscription_terms`. Null when the company set none.
+                type:
+                - string
+                - 'null'
+              required:
+                description: Whether the customer must accept it to add the item.
+                type: boolean
+              description:
+                description: The agreement's text as HTML. Empty string when it has none.
+                type: string
+              content_digest:
+                description: Names this version of the text.
+                type: string
+                pattern: '^[0-9a-f]{64}$'
+              attachments:
+                type: array
+                items:
+                  type: object
+                  additionalProperties: false
+                  required:
+                  - name
+                  - url
+                  properties:
+                    name:
+                      type: string
+                    url:
+                      type: string
     SubscriptionShippingMethodsResponse:
       description: The shipping methods a subscription can change to, for every subscription on its renewal order.
       type: object
@@ -3158,6 +3253,10 @@ components:
           type: string
           format: date-time
           description: ISO 8601 timestamp when the response was built.
+        code:
+          type: string
+          description: The reason for a refusal, as a stable identifier. Sent only by operations that refuse for a reason a client can act on.
+          example: sealed_lane_required
     SubscriptionProfileShippingMethodChangePreviewResponse:
       description: |
         What an autoship profile's next renewal would charge with another
@@ -4183,6 +4282,8 @@ components:
                 - type: 'null'
               can_add_item:
                 type: boolean
+              can_change_shipping_method:
+                type: boolean
               can_cancel_profile:
                 type: boolean
               cancel_flow:
@@ -4513,6 +4614,47 @@ components:
           type: string
       required:
       - message
+    BillDateChangePreview:
+      description: |
+        The schedule a next bill date would give. The dates are in the
+        subscription's timezone with its offset, so the first ten characters
+        of each are the day.
+      type: object
+      additionalProperties: false
+      required:
+      - scheduled_bill_date
+      - next_bill_date
+      - following_bill_date
+      - timezone
+      properties:
+        scheduled_bill_date:
+          type: string
+          format: date-time
+          description: The next bill time the subscription has now. Send it back as `expected_next_bill_date` when the shopper saves.
+        next_bill_date:
+          type: string
+          format: date-time
+          description: The next bill time the requested date would save. It is a later day than the one requested when the merchant blocks that day.
+        following_bill_date:
+          type:
+          - string
+          - 'null'
+          format: date-time
+          description: The bill time after `next_bill_date`, once that renewal is paid, or null when that renewal is the plan's last.
+        timezone:
+          type: string
+          description: The subscription's IANA timezone.
+    BillDateChangePreviewResponse:
+      type: object
+      additionalProperties: false
+      required:
+      - bill_date_change
+      - meta
+      properties:
+        bill_date_change:
+          "$ref": "#/components/schemas/BillDateChangePreview"
+        meta:
+          "$ref": "#/components/schemas/CheckoutMeta"
     FailedCycleWaiverPreview:
       description: Authoritative schedule preview for abandoning an exhausted failed cycle.
       type: object
@@ -6189,6 +6331,23 @@ components:
           type: boolean
           description: Whether a skipped order is still pending, so undo_skip applies.
           example: false
+        shipping_method:
+          description: |
+            The shipping method the subscription renews with, or `null` when none
+            is stored or nothing ships. Sent only by the list, and only for the
+            link of the email that asks for a shipping method, as are the next
+            two fields.
+          anyOf:
+          - "$ref": "#/components/schemas/SubscriptionProfileCurrentShippingMethod"
+          - type: 'null'
+        can_change_shipping_method:
+          description: Whether the link can change the shipping method now, through `change-shipping-method`.
+          type: boolean
+          example: true
+        shipping_method_required:
+          description: Whether the next order waits until a shipping method is chosen, because the new address is not offered the current one.
+          type: boolean
+          example: true
         item:
           type: object
           additionalProperties: false
@@ -6597,6 +6756,12 @@ components:
               anyOf:
               - "$ref": "#/components/schemas/SubscriptionProfile"
               - type: 'null'
+            can_change_shipping_method:
+              description: |
+                Whether to offer the customer another shipping method, through
+                `POST /subscriptions/{token}/change-shipping-method`. False for
+                any caller but the customer. Show-only.
+              type: boolean
             can_add_item:
               description: |
                 Whether the customer may add an item to this subscription on its
@@ -15637,6 +15802,9 @@ components:
           type: boolean
           deprecated: true
           description: Deprecated, always true. Every company's shoppers get the reskinned account pages (/manage); kept for clients that still read it, and removed once none do. Sent only by the store config.
+        account_spaces_enabled:
+          type: boolean
+          description: Whether the account pages (/manage) show the Spaces page and its menu item. True when member sites and the page's release flag are both on for the company. It decides only what the account pages draw, never which sites a shopper may list or open. Sent only by the store config.
       required:
       - bundle_subscriptions
       - checkout_primary_button_color
@@ -31088,6 +31256,7 @@ paths:
                 kount_client_id: null
                 logo_url: https://cdn.fluid.app/companies/1405/logo.png
                 manage_account_reskin_enabled: true
+                account_spaces_enabled: false
                 name: Dunder Mifflin Paper Company
                 order_on_behalf: true
                 primary_domain_hostname: shop.dundermifflin.com
@@ -31708,7 +31877,7 @@ paths:
               schema:
                 "$ref": "#/components/schemas/ErrorResponse"
         '404':
-          description: The company, one or more subscriptions, the address, or the volume rep could not be found.
+          description: The company, one or more subscriptions, the address, the volume rep, or the payment method could not be found.
           content:
             application/json:
               schema:
@@ -31876,6 +32045,9 @@ paths:
                     address_id:
                       type: [integer, string, 'null']
                       description: Integer Address ID, or the address UUID from members/me/addresses while CHECKOUT_MEMBER_SELF_ROUTES is on.
+                    payment_method_id:
+                      type: integer
+                      description: The saved payment method every subscription in the bundle bills from its next renewal. It must be one the caller may use for this customer. The date, address, rep and payment method save together, or none of them does. When omitted, each subscription keeps the payment method it has. A company, partner or droplet token may not set it and gets a 403.
                     next_bill_date:
                       description: ISO 8601 date-time accepted by BundleAction. Subscription bundle responses serialize the resulting grouped local bill date as a date.
                       type: string
@@ -34223,6 +34395,14 @@ paths:
                     total: '180.0'
                     currency_code: USD
                   confirmation: eyJfcmFpbHMiOnsibWVzc2FnZSI6IkJBaDdDVG9KYzNWaWFtVmpkQ0lMY0hKbGRtbGxkdz09In19
+                  agreements:
+                  - id: 912
+                    title: Autoship Terms
+                    kind: subscription_terms
+                    required: true
+                    description: "<p>Your autoship renews every month until you cancel.</p>"
+                    content_digest: 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08
+                    attachments: []
                 meta:
                   request_id: 0d6c3f92-8b1e-4a75-9d2c-4f7e1a5b8c30
                   timestamp: '2026-09-30T14:05:22Z'
@@ -34350,6 +34530,29 @@ paths:
                       product_bundle_group_id:
                         description: The bundle group the pick belongs to.
                         type: integer
+                accepted_agreement_versions:
+                  description: |
+                    The agreements the customer accepted, each as its `id` with
+                    the `content_digest` the preview returned beside the text.
+                    That text is recorded against the new subscription. The add
+                    refuses with `quote_changed` when a required agreement is
+                    missing or a digest no longer names the live text; preview
+                    again and show the new text. Ids that do not apply to the
+                    item are ignored. Always send it, empty when the customer
+                    accepted none: an add without it accepts none.
+                  type: array
+                  items:
+                    type: object
+                    additionalProperties: false
+                    required:
+                    - id
+                    - content_digest
+                    properties:
+                      id:
+                        type: integer
+                      content_digest:
+                        type: string
+                        pattern: '^[0-9a-fA-F]{64}$'
                 request_key:
                   description: Identifies this add. The client generates one per add
                     and sends it again on a retry.
@@ -37808,7 +38011,15 @@ paths:
                   request_id: 9e5b1d7f-4a2c-4e83-b6f1-2d8c4a9e3b57
                   timestamp: '2026-09-30T15:42:10Z'
         '422':
-          description: Unprocessable Entity
+          description: >-
+            The subscription cannot be paused in its current state.
+            A member of an autoship profile (Subscription Pro) is refused with
+            `meta.code` `subscription_in_autoship_profile`; the error names
+            `POST /api/checkout/v2026-04/subscription-profiles/pause`, which
+            pauses every member together (for a company admin, `POST
+            /api/subscriptions/{token}/profile/pause`; a rep acting on another
+            customer's subscription is told to ask a company admin). Nothing is
+            validated or written.
           content:
             application/json:
               schema:
@@ -38561,13 +38772,100 @@ paths:
                   request_id: 7a3f9c5e-1d4b-4a82-8f6c-4e2b9d1a5c76
                   timestamp: '2026-09-30T15:47:05Z'
         '422':
-          description: Subscription cannot be resumed, including when its maximum successful billing-cycle limit has been reached
+          description: >-
+            The subscription cannot be resumed, including when its maximum
+            successful billing-cycle limit has been reached.
+            A member of an autoship profile (Subscription Pro) is refused with
+            `meta.code` `subscription_in_autoship_profile`; the error names
+            `POST /api/checkout/v2026-04/subscription-profiles/resume`, which
+            resumes every member together (for a company admin, `POST
+            /api/subscriptions/{token}/profile/resume`; a rep acting on another
+            customer's subscription is told to ask a company admin). Nothing is
+            validated or written.
           content:
             application/json:
               schema:
                 "$ref": "#/components/schemas/ErrorResponse"
         '404':
           description: Not Found
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+  "/api/checkout/v2026-04/subscriptions/{token}/bill-date-change":
+    get:
+      summary: Preview a later bill date
+      description: |
+        Returns the next two bill dates a new next bill date would give, by the
+        same rules the update saves with, and changes nothing. Without
+        `next_bill_date` it returns the current schedule. In a limited release:
+        a company outside it gets a 404.
+      tags:
+      - subscriptions
+      operationId: checkout_v2026_04_bill_date_change_preview
+      x-fluid-audience: company
+      security:
+      - bearer_auth: []
+      parameters:
+      - name: token
+        in: path
+        required: true
+        description: Subscription token
+        schema:
+          type: string
+      - name: next_bill_date
+        in: query
+        required: false
+        description: The day to preview, as an ISO 8601 calendar date in the subscription's timezone.
+        schema:
+          type: string
+          format: date
+        example: '2027-01-21'
+      - name: id
+        in: query
+        required: false
+        deprecated: true
+        description: |
+          Legacy numeric subscription id, still accepted and integer-coerced by the
+          shared subscription params schema. Never used for lookup here.
+        schema:
+          type: integer
+      responses:
+        '200':
+          description: The schedule the date would give
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/BillDateChangePreviewResponse"
+              example:
+                bill_date_change:
+                  scheduled_bill_date: '2027-01-14T12:00:00-07:00'
+                  next_bill_date: '2027-01-21T12:00:00-07:00'
+                  following_bill_date: '2027-02-21T12:00:00-07:00'
+                  timezone: America/Denver
+                meta:
+                  request_id: b4d8f2a6-5c1e-4b39-a7d3-8f1c5e2b9a64
+                  timestamp: '2026-12-24T15:49:18Z'
+        '401':
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/UnauthorizedResponse"
+        '404':
+          description: |
+            The subscription does not exist, it is not visible to the
+            authenticated principal, or the company is outside the release.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        '422':
+          description: |
+            The date cannot be saved, or the subscription has no schedule to
+            move. A date before the scheduled one answers `meta.code`
+            `early_order_confirmation_required`: this preview covers later
+            dates only.
           content:
             application/json:
               schema:
@@ -39629,7 +39927,15 @@ paths:
                   request_id: 8b2e6d4a-9f1c-4a73-b5e8-3d9a1f6c2b47
                   timestamp: '2026-09-30T15:55:09Z'
         '422':
-          description: Unprocessable Entity
+          description: >-
+            The next cycle cannot be skipped.
+            A member of an autoship profile (Subscription Pro) is refused with
+            `meta.code` `subscription_in_autoship_profile`; the error names
+            `POST /api/checkout/v2026-04/subscription-profiles/skip`, which
+            skips every member together (for a company admin, `POST
+            /api/subscriptions/{token}/profile/skip`; a rep acting on another
+            customer's subscription is told to ask a company admin). Nothing is
+            validated or written.
           content:
             application/json:
               schema:
@@ -39970,7 +40276,17 @@ paths:
                   request_id: 4c1a7f3e-6d2b-4b95-8a4c-7e3f1b5d9a26
                   timestamp: '2026-09-30T15:58:26Z'
         '422':
-          description: Unprocessable Entity
+          description: >-
+            There is no skip to undo, or the skip cannot be undone now.
+            While every member of an autoship profile (Subscription Pro) can
+            undo the skip together, a member is refused with `meta.code`
+            `subscription_in_autoship_profile`; the error names `POST
+            /api/checkout/v2026-04/subscription-profiles/undo-skip`, which puts
+            every member back together (for a company admin, `POST
+            /api/subscriptions/{token}/profile/undo-skip`; a rep acting on
+            another customer's subscription is told to ask a company admin). A
+            skip that one member holds alone is undone here. Nothing is
+            validated or written.
           content:
             application/json:
               schema:
@@ -41194,6 +41510,283 @@ paths:
             application/json:
               schema:
                 "$ref": "#/components/schemas/ErrorResponse"
+  "/api/checkout/v2026-04/manage-link/subscriptions/{token}/shipping-methods":
+    post:
+      x-fluid-audience: company
+      summary: List a manage link subscription's shipping methods
+      tags:
+      - subscription-manage-link
+      operationId: checkout_v2026_04_manage_link_list_shipping_methods
+      description: |
+        Lists the shipping methods the subscription can change to, each priced
+        now for its whole renewal order, to its address and in its currency.
+        Nothing is written. A change covers every subscription billing puts on
+        the same renewal order, listed in `subscription_tokens`, so a bundle is
+        never split into two orders with two shipping charges. It does not
+        need the company to offer Subscription Pro autoship profiles.
+
+        `price_basis` says whether the renewal charges the price shown or
+        quotes it again. It is a POST because the quote builds a working cart.
+        Requires the manage link token of the email that asks for a shipping
+        method; any other manage link token gets `403`.
+      security:
+      - bearer_auth: []
+      parameters:
+      - name: token
+        in: path
+        required: true
+        description: Subscription token, one of the manage link's subscriptions.
+        schema:
+          type: string
+      responses:
+        '200':
+          description: The methods the subscription's renewal order can change to.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/SubscriptionShippingMethodsResponse"
+              example:
+                subscription_tokens:
+                - sb_7Qm2VxK9pRtL4wNc8HzJdF
+                - sb_4Mw9Tc2Kd7Rx5Hb8Lq3Pn
+                shipping_methods:
+                - id: '51833'
+                  title: Standard Shipping
+                  price: '7.95'
+                  delivery_time_estimate: 3-5 business days
+                - id: '51834'
+                  title: Express Shipping
+                  price: '14.95'
+                  delivery_time_estimate: 1-2 business days
+                current_shipping_method_id: '51833'
+                currency_code: USD
+                price_basis: estimated
+                free_shipping: false
+                status: 200
+                meta:
+                  request_uuid: 4e8b2c61-9d7a-4f30-b5e1-3a6c8d2f7b19
+                  timestamp: '2026-12-18T14:05:22Z'
+        '401':
+          description: The token is missing, invalid or expired, or the company no longer runs subscriptions.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        '403':
+          description: The token does not allow this action.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        '404':
+          description: The subscription is not one of the token's, or it is disabled.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ApiErrorResponse"
+        '422':
+          description: Invalid parameters, or the request was refused. Nothing was written; the reason is in `error.message` and `error.details`.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ApiErrorResponse"
+  "/api/checkout/v2026-04/manage-link/subscriptions/{token}/change-shipping-method/preview":
+    post:
+      x-fluid-audience: company
+      summary: Preview a manage link shipping method change
+      tags:
+      - subscription-manage-link
+      operationId: checkout_v2026_04_manage_link_preview_shipping_method_change
+      description: |
+        Prices the subscription's next renewal order with another listed
+        shipping method, with tax and shipping, and signs what it showed.
+        Nothing is written. Only a subscription that renews on the sealed
+        renewal lane previews a change; on the legacy lane the change applies
+        without one, and this answers `422`. If an input of the price changes
+        while it is priced, such as the discounts, the shipping methods and
+        their rates, or the country or currency settings, this answers `409`;
+        preview again. The change reads the subscriptions again and compares
+        them with what the preview signed. Send
+        `preview.confirmation` to `change-shipping-method`.
+        Requires the manage link token of the email that asks for a shipping
+        method; any other manage link token gets `403`.
+      security:
+      - bearer_auth: []
+      parameters:
+      - name: token
+        in: path
+        required: true
+        description: Subscription token, one of the manage link's subscriptions.
+        schema:
+          type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            example:
+              shipping_method_id: '51834'
+            schema:
+              type: object
+              required:
+              - shipping_method_id
+              properties:
+                shipping_method_id:
+                  description: The id of a method `shipping-methods` lists.
+                  type: string
+                  maxLength: 255
+                  pattern: "[^\\u0009-\\u000D\\u0020\\u0085\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000]"
+      responses:
+        '200':
+          description: The next renewal's total with the method, and the confirmation.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/SubscriptionShippingMethodChangePreviewResponse"
+              example:
+                subscription_tokens:
+                - sb_7Qm2VxK9pRtL4wNc8HzJdF
+                preview:
+                  shipping_method:
+                    id: '51834'
+                    title: Express Shipping
+                    price: 14.95
+                    delivery_time_estimate: 1-2 business days
+                  estimate:
+                    subtotal: '54.99'
+                    discount_total: '0.0'
+                    shipping_amount: '14.95'
+                    tax_total: '3.3'
+                    tax_inclusive: false
+                    total: '73.24'
+                    currency_code: USD
+                    calculated_at: '2026-12-18T14:05:21Z'
+                  confirmation: eyJfcmFpbHMiOnsiZGF0YSI6eyJzaGlwcGluZ19tZXRob2RfaWQiOiI1MTgzNCJ9fX0=--3c1f
+                status: 200
+                meta:
+                  request_uuid: 4e8b2c61-9d7a-4f30-b5e1-3a6c8d2f7b19
+                  timestamp: '2026-12-18T14:05:22Z'
+        '401':
+          description: The token is missing, invalid or expired, or the company no longer runs subscriptions.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        '403':
+          description: The token does not allow this action.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        '404':
+          description: The subscription is not one of the token's, or it is disabled.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ApiErrorResponse"
+        '409':
+          description: An input of the price changed while the total was priced, such as the discounts, the shipping methods and their rates, or the country or currency settings. Nothing was written; preview again. The change reads the subscriptions again and compares them with what the preview signed, so a change to them after the preview is refused there.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ApiErrorResponse"
+        '422':
+          description: Invalid parameters, or the request was refused. Nothing was written; the reason is in `error.message` and `error.details`.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ApiErrorResponse"
+  "/api/checkout/v2026-04/manage-link/subscriptions/{token}/change-shipping-method":
+    post:
+      x-fluid-audience: company
+      summary: Change a manage link subscription's shipping method
+      tags:
+      - subscription-manage-link
+      operationId: checkout_v2026_04_manage_link_change_shipping_method
+      description: |
+        Ships every subscription on the subscription's renewal order with a
+        listed method from the next renewal. On the legacy renewal lane the
+        stored shipping snapshot changes at once. On the sealed lane the
+        request needs the `confirmation` a preview returned; a missing one is
+        `422`, and one the rows no longer match is `409`.
+        Requires the manage link token of the email that asks for a shipping
+        method; any other manage link token gets `403`.
+      security:
+      - bearer_auth: []
+      parameters:
+      - name: token
+        in: path
+        required: true
+        description: Subscription token, one of the manage link's subscriptions.
+        schema:
+          type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            example:
+              shipping_method_id: '51834'
+              confirmation: eyJfcmFpbHMiOnsiZGF0YSI6eyJzaGlwcGluZ19tZXRob2RfaWQiOiI1MTgzNCJ9fX0=--3c1f
+            schema:
+              type: object
+              required:
+              - shipping_method_id
+              properties:
+                shipping_method_id:
+                  description: The id of a method `shipping-methods` lists.
+                  type: string
+                  maxLength: 255
+                  pattern: "[^\\u0009-\\u000D\\u0020\\u0085\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000]"
+                confirmation:
+                  description: The `preview.confirmation` a preview returned. Required on the sealed renewal lane.
+                  type: string
+      responses:
+        '200':
+          description: The method every subscription on the renewal order now renews with.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/SubscriptionShippingMethodChangeResponse"
+              example:
+                subscription_tokens:
+                - sb_7Qm2VxK9pRtL4wNc8HzJdF
+                - sb_4Mw9Tc2Kd7Rx5Hb8Lq3Pn
+                shipping_method:
+                  id: '51834'
+                  title: Express Shipping
+                status: 200
+                meta:
+                  request_uuid: 4e8b2c61-9d7a-4f30-b5e1-3a6c8d2f7b19
+                  timestamp: '2026-12-18T14:05:22Z'
+        '401':
+          description: The token is missing, invalid or expired, or the company no longer runs subscriptions.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        '403':
+          description: The token does not allow this action.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        '404':
+          description: The subscription is not one of the token's, or it is disabled.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ApiErrorResponse"
+        '409':
+          description: The preview no longer holds, or the confirmation is not valid for this method. Nothing was written; preview again.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ApiErrorResponse"
+        '422':
+          description: Invalid parameters, or the request was refused. Nothing was written; the reason is in `error.message` and `error.details`.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ApiErrorResponse"
   "/api/checkout/v2026-04/manage-link/payment-method-grant/subscriptions/{token}/payment-methods":
     get:
       summary: List a past-due subscription's saved cards, masked
