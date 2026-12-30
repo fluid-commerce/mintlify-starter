@@ -3268,3 +3268,21 @@ From the daily review of fluid PRs merged on 2026-12-12:
   call now means only that the `id` isn't a language) and `-174`.
 - **A regional language is always listed.** `GET /api/settings/languages` lists every regional
   language for every company, so a missing regional tag is no longer a gate signal.
+
+## Portal drop zone and order edit refunds (2026-12-30)
+
+From the daily review of fluid PRs merged on 2026-12-29:
+
+- **The Portal's Subscriptions page has a drop zone** (fluid#44761 to #44764, #44966, #44996;
+  no flag, the drop zone record is the switch). `api/guides/drop-zones.mdx` now names page
+  `portal_subscriptions`, zone `above_list`, and its own frame contract: hidden until the embed
+  sends `fluid:embed:resize` (capped at 600, `0` hides, `settings.height` unused), an
+  activation-gated `fluid:embed:navigate`, and the embed-token handshake only when the zone's
+  **Share verified viewer identity** switch is on. Claims `drop-zones-042` to `-055` are semantic,
+  checked against the Portal SDK drop-zone component and messages, the admin form options and
+  fluid's `docs/portal-embed-context-token.md`. The member route that lists Portal drop zones
+  (`list_portal_drop_zones`) is in no synced spec, so the guide doesn't name it. This extends the
+  CURRENT-2822 list of documented contexts; the management contract is still unpublished.
+- **A refund awaiting settlement doesn't hold `order_edited`** (fluid#44846). A refund the gateway
+  refuses until the payment settles stays requested and is retried hourly for up to three days;
+  the webhook delivers without it and fires again once the refund is sent (`webhooks-133`).
