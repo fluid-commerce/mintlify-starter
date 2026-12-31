@@ -3268,3 +3268,21 @@ From the daily review of fluid PRs merged on 2026-12-12:
   call now means only that the `id` isn't a language) and `-174`.
 - **A regional language is always listed.** `GET /api/settings/languages` lists every regional
   language for every company, so a missing regional tag is no longer a gate signal.
+
+## Video ads, autoship profile refusals and kept email opt-outs (2026-12-31)
+
+From the daily review of fluid PRs merged on 2026-12-30:
+
+- **A Meta ad is an image ad or a video ad.** The synced `admin-v2025-06` Meta launch body now
+  puts `image_url` and `video_url` with `thumbnail_url` in a `oneOf` on each `ads[]` item. The
+  checker's `one_of_title` opens only a top-level body `oneOf`, so `ads-026` became a semantic
+  claim and the guide sentence names both forms. This fixed the `ads-026` failure the spec sync
+  of 2026-12-26 left on `main`.
+- **Single-subscription writes refuse a subscription in an autoship profile** (fluid#45068). A
+  change to a shared term answers `422` with `meta.code` `subscription_in_autoship_profile`,
+  and a write that repeats current values passes. `headless-167` anchors the documented `422`
+  on the single-subscription pause; `headless-168` (semantic) carries the rest, from the
+  checkout spec's descriptions.
+- **Turning email marketing back on keeps an unsubscribe or spam complaint** (fluid#44614).
+  `messaging-107` is semantic: the admin toggle, the customers update and the members `PATCH`
+  no longer delete the opt-out.
