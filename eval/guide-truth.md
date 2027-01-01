@@ -3268,3 +3268,19 @@ From the daily review of fluid PRs merged on 2026-12-12:
   call now means only that the `id` isn't a language) and `-174`.
 - **A regional language is always listed.** `GET /api/settings/languages` lists every regional
   language for every company, so a missing regional tag is no longer a gate signal.
+
+## Daily review of 2026-12-31 merges (2027-01-01)
+
+- **`ads-026` is semantic while Meta ad items are a nested `oneOf`.** The synced `admin-v2025-06`
+  Meta launch (`POST /api/v202506/company/ads/meta/launches`) now draws each `ads[]` item as an
+  **Image ad** branch (requires `image_url`) or a **Video ad** branch (`video_url` with
+  `thumbnail_url`). The checker's `one_of_title` selects only a top-level request `oneOf`, so the
+  mechanical `ads[].image_url` anchor failed after the sync. The guide's "Each Meta ad needs an https
+  `image_url`" stays true: the operation's description says video ads are being turned on company by
+  company, and until then an ad needs an `image_url`. Make the claim mechanical again if the checker
+  learns nested `oneOf` branches. When video ads reach every company, reword the guide to offer both.
+- **Publishable API clients can't hold `forms:read`** (fluid#44798). Creating one with it answers
+  `422`, and a publishable client whose token already carries it gets `403` from the forms reads.
+  Confidential clients, public tokens, droplets, company tokens and people are unchanged, and public
+  tokens still offer **Forms Read**. `api/authentication.mdx` and `help/admin/settings/tokens.mdx`
+  say so.
