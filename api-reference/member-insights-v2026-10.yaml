@@ -2,7 +2,7 @@ openapi: 3.1.0
 info:
   title: Fluid Member API v2026-10 — Statistics
   description: |
-    Numbers about the signed-in member's own activity: a dashboard of MySite, share, contact, credited-order, Team and points totals, the storefront assets the member drove the most visits or shares to, and one asset's statistics. The bearer credential determines the member and company; no path, query or body parameter can widen either. Statistics are read from daily rollups and maintained counters, never counted from raw activity on request. A period is the trailing 7, 30, 90 or 365 UTC days including today, or every day on record (the default), and rollups are recomputed every 15 minutes for today, nightly for the 364 days before today, and weekly for older days. A company's rollup numbers are served only once its statistics rollups are enabled, which is done after its history is backfilled; until then the requests that need them answer 409, never zeros.
+    Numbers about the signed-in member's own activity: a dashboard of MySite, share, contact, credited-order, Team and points totals, the storefront assets the member drove the most visits or shares to, and one asset's statistics. The bearer credential determines the member and company; no path, query or body parameter can widen either. Statistics are read from daily rollups and maintained counters, never counted from raw activity on request. The traffic breakdowns are the exception: they count the member's own attributed visits from the visit log, over a trailing window of at most 90 days, and do not depend on the rollups. A period is the trailing 7, 30, 90 or 365 UTC days including today, or every day on record (the default), and rollups are recomputed every 15 minutes for today, nightly for the 364 days before today, and weekly for older days. A company's rollup numbers are served only once its statistics rollups are enabled, which is done after its history is backfilled; until then the requests that need them answer 409, never zeros.
 
     **Sandbox test companies.** A sandbox test company is linked to a live
     company. While the test company cannot be reached, because sandbox access
@@ -28,6 +28,11 @@ tags:
       The signed-in member's own activity over a period, from daily rollups and maintained counters.
       Asset statistics cover the storefront assets the member's content resources can see.
     x-fluid-section: Members
+  - name: traffic
+    description: >-
+      Where the storefront visits the signed-in member drove came from, by referring site, visitor country and device
+      type. Counts only, from the member's own attributed visits in their own company.
+    x-fluid-section: Members
 components:
   securitySchemes:
     MemberBearer:
@@ -48,8 +53,8 @@ components:
     CacheControl:
       description: >-
         Standard HTTP Cache-Control directive. The dashboard is private for 60 seconds. Asset statistics
-        send max-age=0, so a client revalidates with If-None-Match on every use and an asset that leaves the
-        member's scope is not reused from cache.
+        and traffic breakdowns send max-age=0, so a client revalidates with If-None-Match on every use and an
+        asset or a membership that leaves the member's scope is not reused from cache.
       schema:
         type: string
         example: max-age=60, private
@@ -60,7 +65,21 @@ components:
       description: Trailing UTC days including today (7d, 30d, 90d, 1y), or every day on record (all). Defaults to all.
       schema:
         $ref: '#/components/schemas/Period'
+    TrafficPeriodQuery:
+      name: period
+      in: query
+      description: Trailing UTC days including today (7d, 30d or 90d). Defaults to 30d.
+      schema:
+        $ref: '#/components/schemas/TrafficPeriod'
   responses:
+    TrafficForbidden:
+      description: >-
+        The credential is the shopper session JWT that order and subscription email links carry, the membership
+        cannot share content, or the member's type does not hold the analytics capability.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
     NotModified:
       description: The member's representation matches If-None-Match.
       headers:
@@ -434,6 +453,335 @@ components:
         - status
         - data
         - meta
+    TrafficPeriod:
+      type: string
+      description: Trailing UTC days including today. Defaults to 30d.
+      default: 30d
+      enum:
+        - 7d
+        - 30d
+        - 90d
+    TrafficReferrer:
+      type: object
+      description: The member's visits in one referring site bucket.
+      additionalProperties: false
+      properties:
+        host:
+          type: string
+          description: The referring host, such as www.facebook.com. Never the full referring URL.
+        visits:
+          type: integer
+          minimum: 0
+          description: Visits in this bucket.
+        visitors:
+          type: integer
+          minimum: 0
+          description: Distinct visitor cookies among them. A visit recorded without a cookie counts as a visit only.
+      required:
+        - host
+        - visits
+        - visitors
+    TrafficReferrers:
+      type: object
+      description: The member's visits by referring host.
+      additionalProperties: false
+      properties:
+        period:
+          $ref: '#/components/schemas/TrafficPeriod'
+        since:
+          type: string
+          format: date
+          description: The first UTC day counted.
+        visits:
+          type: integer
+          minimum: 0
+          description: Every visit the member drove in the window.
+        visitors:
+          type: integer
+          minimum: 0
+          description: Distinct visitor cookies among those visits.
+        direct_visits:
+          type: integer
+          minimum: 0
+          description: Visits that arrived with no referring site, such as a typed address, a bookmark or an app that sends no referrer.
+        referrers:
+          type: array
+          maxItems: 25
+          description: Up to 25 buckets, most visits first, ties by key. Buckets past the 25th still count in visits.
+          items:
+            $ref: '#/components/schemas/TrafficReferrer'
+      required:
+        - period
+        - since
+        - visits
+        - visitors
+        - direct_visits
+        - referrers
+    TrafficReferrersEnvelope:
+      type: object
+      description: Success envelope for trafficReferrers.
+      properties:
+        status:
+          type: integer
+          description: HTTP status code (mirrors the response status line).
+        data:
+          $ref: '#/components/schemas/TrafficReferrers'
+        meta:
+          $ref: '#/components/schemas/ResponseMeta'
+      required:
+        - status
+        - data
+        - meta
+    TrafficCountry:
+      type: object
+      description: The member's visits in one visitor country bucket.
+      additionalProperties: false
+      properties:
+        country_code:
+          type: string
+          description: The visitor's ISO 3166-1 alpha-2 country, resolved from the request.
+        visits:
+          type: integer
+          minimum: 0
+          description: Visits in this bucket.
+        visitors:
+          type: integer
+          minimum: 0
+          description: Distinct visitor cookies among them. A visit recorded without a cookie counts as a visit only.
+      required:
+        - country_code
+        - visits
+        - visitors
+    TrafficCountries:
+      type: object
+      description: The member's visits by visitor country.
+      additionalProperties: false
+      properties:
+        period:
+          $ref: '#/components/schemas/TrafficPeriod'
+        since:
+          type: string
+          format: date
+          description: The first UTC day counted.
+        visits:
+          type: integer
+          minimum: 0
+          description: Every visit the member drove in the window.
+        visitors:
+          type: integer
+          minimum: 0
+          description: Distinct visitor cookies among those visits.
+        unknown_country_visits:
+          type: integer
+          minimum: 0
+          description: Visits whose country could not be resolved.
+        countries:
+          type: array
+          maxItems: 25
+          description: Up to 25 buckets, most visits first, ties by key. Buckets past the 25th still count in visits.
+          items:
+            $ref: '#/components/schemas/TrafficCountry'
+      required:
+        - period
+        - since
+        - visits
+        - visitors
+        - unknown_country_visits
+        - countries
+    TrafficCountriesEnvelope:
+      type: object
+      description: Success envelope for trafficCountries.
+      properties:
+        status:
+          type: integer
+          description: HTTP status code (mirrors the response status line).
+        data:
+          $ref: '#/components/schemas/TrafficCountries'
+        meta:
+          $ref: '#/components/schemas/ResponseMeta'
+      required:
+        - status
+        - data
+        - meta
+    TrafficDevice:
+      type: object
+      description: The member's visits in one device type bucket.
+      additionalProperties: false
+      properties:
+        device_type:
+          type: string
+          description: desktop, mobile, tablet or unknown, classified from the visitor's user agent.
+        visits:
+          type: integer
+          minimum: 0
+          description: Visits in this bucket.
+        visitors:
+          type: integer
+          minimum: 0
+          description: Distinct visitor cookies among them. A visit recorded without a cookie counts as a visit only.
+      required:
+        - device_type
+        - visits
+        - visitors
+    TrafficDevices:
+      type: object
+      description: The member's visits by device type.
+      additionalProperties: false
+      properties:
+        period:
+          $ref: '#/components/schemas/TrafficPeriod'
+        since:
+          type: string
+          format: date
+          description: The first UTC day counted.
+        visits:
+          type: integer
+          minimum: 0
+          description: Every visit the member drove in the window.
+        visitors:
+          type: integer
+          minimum: 0
+          description: Distinct visitor cookies among those visits.
+        unrecorded_visits:
+          type: integer
+          minimum: 0
+          description: Visits recorded without a device type.
+        devices:
+          type: array
+          maxItems: 25
+          description: Up to 25 buckets, most visits first, ties by key. Buckets past the 25th still count in visits.
+          items:
+            $ref: '#/components/schemas/TrafficDevice'
+      required:
+        - period
+        - since
+        - visits
+        - visitors
+        - unrecorded_visits
+        - devices
+    TrafficDevicesEnvelope:
+      type: object
+      description: Success envelope for trafficDevices.
+      properties:
+        status:
+          type: integer
+          description: HTTP status code (mirrors the response status line).
+        data:
+          $ref: '#/components/schemas/TrafficDevices'
+        meta:
+          $ref: '#/components/schemas/ResponseMeta'
+      required:
+        - status
+        - data
+        - meta
+    MonthlyMetrics:
+      type: object
+      description: Sums of the member's own daily rollups for the months this object covers.
+      additionalProperties: false
+      required:
+        - orders_credited_count
+        - orders_credited_total
+        - contacts_new
+        - shares_sent
+        - mysite_views
+        - mysite_leads
+      properties:
+        orders_credited_count:
+          type: integer
+          minimum: 0
+          description: Orders credited to the member.
+        orders_credited_total:
+          type: string
+          pattern: "^[0-9]+\\.[0-9]{2}$"
+          description: The credited orders' total in the platform base currency (USD), as a decimal string with two places.
+        contacts_new:
+          type: integer
+          minimum: 0
+          description: Contacts the member added.
+        shares_sent:
+          type: integer
+          minimum: 0
+          description: Shares the member sent.
+        mysite_views:
+          type: integer
+          minimum: 0
+          description: Views of the member's MySite.
+        mysite_leads:
+          type: integer
+          minimum: 0
+          description: Leads the member's MySite captured.
+    MonthlyStats:
+      type: object
+      description: The member's own daily rollups summed per UTC calendar month. Sums only; no order, contact or share is named.
+      additionalProperties: false
+      required:
+        - totals
+        - by_month
+        - computed_through
+      properties:
+        totals:
+          $ref: '#/components/schemas/MonthlyMetrics'
+        by_month:
+          type: array
+          description: One entry per UTC calendar month, oldest first, ending with the current month, which runs up to today. Months with no rollups are present with zeros.
+          items:
+            type: object
+            additionalProperties: false
+            required:
+              - month
+              - orders_credited_count
+              - orders_credited_total
+              - contacts_new
+              - shares_sent
+              - mysite_views
+              - mysite_leads
+            properties:
+              month:
+                type: string
+                pattern: '^[0-9]{4}-[0-9]{2}$'
+                description: The UTC calendar month, as `YYYY-MM`.
+              orders_credited_count:
+                type: integer
+                minimum: 0
+                description: Orders credited to the member in the month.
+              orders_credited_total:
+                type: string
+                pattern: "^[0-9]+\\.[0-9]{2}$"
+                description: Their total in the platform base currency (USD), as a decimal string with two places.
+              contacts_new:
+                type: integer
+                minimum: 0
+                description: Contacts the member added in the month.
+              shares_sent:
+                type: integer
+                minimum: 0
+                description: Shares the member sent in the month.
+              mysite_views:
+                type: integer
+                minimum: 0
+                description: Views of the member's MySite in the month.
+              mysite_leads:
+                type: integer
+                minimum: 0
+                description: Leads the member's MySite captured in the month.
+        computed_through:
+          $ref: '#/components/schemas/ComputedThrough'
+    MonthlyStatsEnvelope:
+      type: object
+      description: The member's own statistics per month.
+      properties:
+        status:
+          type: integer
+          const: 200
+          description: HTTP response status.
+        data:
+          $ref: '#/components/schemas/MonthlyStats'
+        meta:
+          $ref: '#/components/schemas/ResponseMeta'
+      required:
+        - status
+        - data
+        - meta
 paths:
   /api/member/v2026-10/stats:
     get:
@@ -501,6 +849,86 @@ paths:
           $ref: '#/components/responses/NotReconciled'
         '503':
           $ref: '#/components/responses/Unavailable'
+  /api/member/v2026-10/stats/monthly:
+    get:
+      operationId: member_stats_monthly
+      tags:
+        - stats
+      summary: Trend the member's statistics per month
+      x-fluid-audience: member
+      description: >-
+        Returns the member's own daily rollups summed per UTC calendar month, oldest first: the orders
+        credited to them and their total, the contacts they added, the shares they sent, and their MySite's
+        views and leads. These are the rollups the dashboard (`GET /api/member/v2026-10/stats`) sums, read
+        only for the bearer in the bearer's company; no parameter selects another member. Every membership
+        may read its own trend; a member session JWT, the kind order and subscription email links carry, is
+        refused with 403. Responses are private for 60 seconds. The request is 409, never zeros, until the
+        company's statistics rollups are enabled.
+      parameters:
+        - name: months
+          in: query
+          required: false
+          description: How many UTC calendar months to return, ending with the current one. Defaults to 12.
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 24
+            default: 12
+      responses:
+        '200':
+          description: The member's statistics per month.
+          headers:
+            ETag:
+              $ref: '#/components/headers/ETag'
+            Cache-Control:
+              $ref: '#/components/headers/CacheControl'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MonthlyStatsEnvelope'
+              example:
+                status: 200
+                data:
+                  totals:
+                    orders_credited_count: 9
+                    orders_credited_total: '640.25'
+                    contacts_new: 7
+                    shares_sent: 31
+                    mysite_views: 220
+                    mysite_leads: 5
+                  by_month:
+                    - month: '2026-11'
+                      orders_credited_count: 4
+                      orders_credited_total: '310.00'
+                      contacts_new: 3
+                      shares_sent: 14
+                      mysite_views: 98
+                      mysite_leads: 2
+                    - month: '2026-12'
+                      orders_credited_count: 5
+                      orders_credited_total: '330.25'
+                      contacts_new: 4
+                      shares_sent: 17
+                      mysite_views: 122
+                      mysite_leads: 3
+                  computed_through: '2026-12-27T15:00:00Z'
+                meta:
+                  request_uuid: 01a0f4fe-de00-75b3-8d8a-b74b0cde8b07
+                  timestamp: '2026-12-27T15:04:05Z'
+        '304':
+          $ref: '#/components/responses/NotModified'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: The credential is the shopper session JWT that order and subscription email links carry, which cannot read statistics, or the member's type does not hold `member.api`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '422':
+          $ref: '#/components/responses/Invalid'
+        '409':
+          $ref: '#/components/responses/NotReconciled'
   /api/member/v2026-10/stats/top:
     get:
       operationId: member_stats_top
@@ -623,3 +1051,159 @@ paths:
           $ref: '#/components/responses/Invalid'
         '409':
           $ref: '#/components/responses/NotReconciled'
+  /api/member/v2026-10/traffic/referrers:
+    get:
+      operationId: member_traffic_referrers
+      tags:
+        - traffic
+      summary: List where the member's visitors came from
+      x-fluid-audience: member
+      description: >-
+        Returns the visits the member drove in the period by referring host, most visits first, with the visits that came with no referring site. A visit is the member's when it carries the member's attribution or arrived, with no attribution, through
+        a share the member owns, in the member's own company. Bot visits and views of member sites are left out. No
+        parameter selects a member, and no visitor, contact, IP address, city or full referring URL is returned. Only
+        memberships that may share content may read it. Responses are private and sent with max-age=0, so a client revalidates with If-None-Match on every use.
+      parameters:
+        - $ref: '#/components/parameters/TrafficPeriodQuery'
+      responses:
+        '200':
+          description: The breakdown.
+          headers:
+            ETag:
+              $ref: '#/components/headers/ETag'
+            Cache-Control:
+              $ref: '#/components/headers/CacheControl'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TrafficReferrersEnvelope'
+              example:
+                status: 200
+                data:
+                  period: 30d
+                  since: '2026-09-02'
+                  visits: 120
+                  visitors: 84
+                  direct_visits: 31
+                  referrers:
+                    - host: l.facebook.com
+                      visits: 52
+                      visitors: 38
+                    - host: www.instagram.com
+                      visits: 37
+                      visitors: 29
+                meta:
+                  request_uuid: 01a0f4fe-de00-75b3-8d8a-b74b0cde8b07
+                  timestamp: '2026-10-01T15:04:05Z'
+        '304':
+          $ref: '#/components/responses/NotModified'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/TrafficForbidden'
+        '422':
+          $ref: '#/components/responses/Invalid'
+  /api/member/v2026-10/traffic/countries:
+    get:
+      operationId: member_traffic_countries
+      tags:
+        - traffic
+      summary: List the countries of the member's visitors
+      x-fluid-audience: member
+      description: >-
+        Returns the visits the member drove in the period by visitor country, most visits first, with the visits whose country could not be resolved. A visit is the member's when it carries the member's attribution or arrived, with no attribution, through
+        a share the member owns, in the member's own company. Bot visits and views of member sites are left out. No
+        parameter selects a member, and no visitor, contact, IP address, city or full referring URL is returned. Only
+        memberships that may share content may read it. Responses are private and sent with max-age=0, so a client revalidates with If-None-Match on every use.
+      parameters:
+        - $ref: '#/components/parameters/TrafficPeriodQuery'
+      responses:
+        '200':
+          description: The breakdown.
+          headers:
+            ETag:
+              $ref: '#/components/headers/ETag'
+            Cache-Control:
+              $ref: '#/components/headers/CacheControl'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TrafficCountriesEnvelope'
+              example:
+                status: 200
+                data:
+                  period: 30d
+                  since: '2026-09-02'
+                  visits: 120
+                  visitors: 84
+                  unknown_country_visits: 4
+                  countries:
+                    - country_code: US
+                      visits: 98
+                      visitors: 70
+                    - country_code: CA
+                      visits: 18
+                      visitors: 11
+                meta:
+                  request_uuid: 01a0f4fe-de00-75b3-8d8a-b74b0cde8b07
+                  timestamp: '2026-10-01T15:04:05Z'
+        '304':
+          $ref: '#/components/responses/NotModified'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/TrafficForbidden'
+        '422':
+          $ref: '#/components/responses/Invalid'
+  /api/member/v2026-10/traffic/devices:
+    get:
+      operationId: member_traffic_devices
+      tags:
+        - traffic
+      summary: List the devices of the member's visitors
+      x-fluid-audience: member
+      description: >-
+        Returns the visits the member drove in the period by device type, most visits first, with the visits recorded without one. A visit is the member's when it carries the member's attribution or arrived, with no attribution, through
+        a share the member owns, in the member's own company. Bot visits and views of member sites are left out. No
+        parameter selects a member, and no visitor, contact, IP address, city or full referring URL is returned. Only
+        memberships that may share content may read it. Responses are private and sent with max-age=0, so a client revalidates with If-None-Match on every use.
+      parameters:
+        - $ref: '#/components/parameters/TrafficPeriodQuery'
+      responses:
+        '200':
+          description: The breakdown.
+          headers:
+            ETag:
+              $ref: '#/components/headers/ETag'
+            Cache-Control:
+              $ref: '#/components/headers/CacheControl'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TrafficDevicesEnvelope'
+              example:
+                status: 200
+                data:
+                  period: 30d
+                  since: '2026-09-02'
+                  visits: 120
+                  visitors: 84
+                  unrecorded_visits: 2
+                  devices:
+                    - device_type: mobile
+                      visits: 91
+                      visitors: 66
+                    - device_type: desktop
+                      visits: 27
+                      visitors: 17
+                meta:
+                  request_uuid: 01a0f4fe-de00-75b3-8d8a-b74b0cde8b07
+                  timestamp: '2026-10-01T15:04:05Z'
+        '304':
+          $ref: '#/components/responses/NotModified'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/TrafficForbidden'
+        '422':
+          $ref: '#/components/responses/Invalid'
