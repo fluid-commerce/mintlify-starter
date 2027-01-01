@@ -1772,6 +1772,11 @@ profile and enrollment-target request shapes. `email_marketing` remains a valid
 boolean in the profile branch. Do not remove the supported field from the guide,
 hand-edit the synced spec, or downgrade this claim to semantic to silence CI.
 
+`ads-026` is semantic: each Meta launch `ads[]` item is a `oneOf` of an image ad
+(`image_url`) and a video ad (`video_url` with `thumbnail_url`). That union sits
+inside the array items, not at the request body's top level, so `one_of_title`
+can't select it.
+
 ### System screen theme settings and CSS overrides
 
 `themes/member-storefront/system-screen-styling.mdx` documents the existing
